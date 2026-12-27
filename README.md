@@ -2,40 +2,43 @@
 
 Makita is a local Codex agent powered by `openai/gpt-oss-20b` through LM Studio. It can listen for A2A messages in the background or handle a one-off task in your terminal. Its Python scripts use only the standard library.
 
-## Send Makita an A2A message
+## Run the Makita orchestrator
 
-Install Python 3 and make sure `codex` is on your `PATH`. Load `openai/gpt-oss-20b` in LM Studio and start its local server on port `1234`. The A2A listener uses `http://localhost:1234/v1` for inference.
+Install Python 3 and make sure `codex` is on your `PATH`. Load `openai/gpt-oss-20b` in LM Studio and start its local server on port `1234`. The orchestrator and workers use `http://localhost:1234/v1` for inference.
 
-On Linux with a systemd user manager, start Makita in the background. If it is already running, go straight to the sender command.
+On Linux with a systemd user manager, start the orchestrator in the background. If it's already running, go straight to the sender command.
 
 ```bash
 cd ~/dev/agentMakita
-systemd-run --user --unit=agentmakita --property=Restart=on-failure --property=RestartSec=3s \
-  /usr/bin/python3 -B "$PWD/a2a_server.py"
+systemd-run --user --unit=agentmakita-orchestrator --property=Restart=on-failure --property=RestartSec=3s \
+  /usr/bin/python3 -B "$PWD/orchestrator.py"
 ```
 
-Send quoted text or pipe in a longer message. Use `--json` to see the A2A response envelope.
+The text client connects to the orchestrator on port `8766` by default. Send quoted text or pipe in a longer message.
 
 ```bash
 python3 -B send_a2a.py "Explain in one sentence what you can help with."
-printf '%s\n' 'Summarize what disk usage tells me.' | python3 -B send_a2a.py --json
+python3 -B send_a2a.py "Use separate workers to check disk usage and memory usage, then summarize both."
 ```
 
-The service stays up when you close the terminal and restarts on failure while the systemd user manager is running. It is a transient service, so start it again after reboot. LM Studio must remain running for Makita to answer. Use these commands to inspect or stop the service.
+The orchestrator decides whether to answer directly or delegate independent tasks. It starts up to **five** local Makita worker processes on demand, sends each a text task over A2A, then stops the workers and combines their findings. The sender shows progress on stderr, including the worker names and the task text and replies exchanged with each worker. The final answer goes to stdout. Use `--no-progress` for just the answer or `--json` for a single non-streaming A2A response envelope. Progress may display sensitive text in your local terminal.
+
+The service stays up when you close the terminal and restarts on failure while the systemd user manager is running. Start it again after reboot. LM Studio must remain running for Makita to answer.
 
 ```bash
-systemctl --user status agentmakita.service
-journalctl --user -u agentmakita.service -n 30
-systemctl --user stop agentmakita.service
+systemctl --user status agentmakita-orchestrator.service
+systemctl --user stop agentmakita-orchestrator.service
 ```
 
-To run the listener in a terminal instead, use `python3 -B a2a_server.py` and run the sender in a second terminal. If port `8765` is taken, specify the same `--port` on the listener and sender.
+To run in the foreground with a different limit, use `python3 -B orchestrator.py --max-workers 2` in one terminal and the sender in a second terminal. You can also append `--max-workers 2` to the service launch command. If port `8766` is taken, specify the same `--port` on the orchestrator and sender.
 
 ### Connect an A2A client
 
-The [A2A 1.0 JSON-RPC](https://a2a-protocol.org/v1.0.0/specification/#9-json-rpc-protocol-binding) Agent Card is at `http://127.0.0.1:8765/.well-known/agent-card.json`. Use its advertised endpoint for `SendMessage` with text parts. Each request starts a fresh Codex run and returns a direct text message. The service processes one request at a time and supports single-turn request and reply.
+The orchestrator's [A2A 1.0 JSON-RPC](https://a2a-protocol.org/v1.0.0/specification/#9-json-rpc-protocol-binding) Agent Card is at `http://127.0.0.1:8766/.well-known/agent-card.json`. Use its advertised endpoint for `SendMessage` to get a direct text response, or `SendStreamingMessage` for live task updates and a final response. Streamed tasks exist for the duration of the request. The orchestrator handles one user request at a time, and each request starts a fresh Codex run.
 
-The listener binds to `127.0.0.1` and uses the read-only Codex sandbox with web search disabled. Local processes can reach it without credentials, so keep the listener on loopback. If LM Studio is unavailable, the sender reports an error.
+The orchestrator and workers bind to `127.0.0.1` and use local Codex with the read-only sandbox and web search disabled. Local processes can reach the listeners without credentials. If LM Studio is unavailable, the sender reports an error.
+
+For a standalone Makita agent, run `python3 -B a2a_server.py` and send text with `python3 -B send_a2a.py --port 8765 "Your task"`. The standalone listener starts its own Codex run directly and supports `SendMessage`.
 
 ## Run a one-off task
 

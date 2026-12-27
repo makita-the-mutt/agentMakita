@@ -2,19 +2,51 @@
 """Send text to Makita as an A2A message and print its reply."""
 
 import argparse
-from http.client import HTTPConnection, HTTPException
+from contextlib import closing
 import json
 import sys
-from uuid import uuid4
+from unicodedata import category
 
-from a2a_server import INFERENCE_TIMEOUT, MAX_BODY, PORT, RPC_PATH, VERSION
+from a2a_client import A2AClientError, reply_text, send_message, stream_message
+from a2a_server import MAX_BODY
+from orchestrator import PORT, REQUEST_TIMEOUT
+
+
+def terminal_text(text: str) -> str:
+    return "".join(
+        char if char in "\n\t" or category(char) not in {"Cc", "Cf"} else ascii(char)[1:-1]
+        for char in text
+    )
+
+
+def show_stream(port: int, prompt: str) -> str:
+    with closing(stream_message(port, prompt, REQUEST_TIMEOUT)) as messages:
+        for event in messages:
+            if event.get("error", {}).get("code") == -32004:
+                break
+            result = event.get("result", {})
+            if "task" in result:
+                continue
+            if "statusUpdate" not in result:
+                return reply_text(event)
+            status = result["statusUpdate"]["status"]
+            text = reply_text({"result": {"message": status["message"]}})
+            if status["state"] == "TASK_STATE_COMPLETED":
+                return text
+            if status["state"] == "TASK_STATE_FAILED":
+                raise A2AClientError(terminal_text(text))
+            print(terminal_text(text), file=sys.stderr, flush=True)
+        else:
+            raise A2AClientError("The A2A stream ended without a final answer.")
+    return reply_text(send_message(port, prompt, REQUEST_TIMEOUT))
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("text", nargs="?", help="Quoted text, or - to read from stdin")
     parser.add_argument("--port", type=int, default=PORT)
-    parser.add_argument("--json", action="store_true", help="Print the full A2A response")
+    parser.add_argument("--json", action="store_true", help="Print one non-streaming A2A response as JSON")
+    parser.add_argument("--no-progress", action="store_true", help="Print only the final text answer")
     args = parser.parse_args()
     if args.text is None and sys.stdin.isatty():
         parser.error("Provide text or pipe it into this command.")
@@ -22,41 +54,17 @@ def main() -> int:
     if not prompt.strip():
         parser.error("Provide a non-empty message.")
 
-    request_id = str(uuid4())
-    request = {
-        "jsonrpc": "2.0", "id": request_id, "method": "SendMessage",
-        "params": {"message": {
-            "role": "ROLE_USER", "messageId": str(uuid4()), "parts": [{"text": prompt}],
-        }},
-    }
-    body = json.dumps(request, ensure_ascii=False).encode()
-    if len(body) > MAX_BODY:
-        parser.error("The A2A request exceeds 64 KiB. Shorten the message.")
-
-    connection = HTTPConnection("127.0.0.1", args.port, timeout=INFERENCE_TIMEOUT + 15)
     try:
-        connection.request("POST", RPC_PATH, body, {
-            "Content-Type": "application/json", "A2A-Version": VERSION,
-        })
-        response = connection.getresponse()
-        if response.status != 200:
-            raise ValueError(f"HTTP {response.status} {response.reason}")
-        reply = json.load(response)
-        if reply["jsonrpc"] != "2.0" or reply["id"] != request_id:
-            raise ValueError("Unexpected JSON-RPC response.")
         if args.json:
+            reply = send_message(args.port, prompt, REQUEST_TIMEOUT)
             print(json.dumps(reply, indent=2, ensure_ascii=False))
-        if "error" in reply:
-            if not args.json:
-                print(reply["error"]["message"], file=sys.stderr)
-            return 1
-        if not args.json:
-            print("\n".join(part["text"] for part in reply["result"]["message"]["parts"]))
-    except (OSError, HTTPException, ValueError, KeyError, TypeError) as error:
-        print(f"Could not get a reply from Makita ({error}).", file=sys.stderr)
+            return int("error" in reply)
+        answer = (reply_text(send_message(args.port, prompt, REQUEST_TIMEOUT))
+                  if args.no_progress else show_stream(args.port, prompt))
+        print(terminal_text(answer))
+    except (A2AClientError, AttributeError, KeyError, TypeError) as error:
+        print(f"Could not get a reply from Makita ({terminal_text(str(error))}).", file=sys.stderr)
         return 1
-    finally:
-        connection.close()
     return 0
 
 
