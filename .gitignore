@@ -8,3 +8,27 @@ __pycache__/
 *.log
 *.pem
 *.key
+
+# Local settings, credentials, and generated records
+.envrc
+.direnv/
+.ssh/
+.gnupg/
+.config/
+.local/
+credentials
+credentials.*
+secrets/
+private/
+logs/
+transcripts/
+artifacts/
+*.p12
+*.pfx
+*.kdbx
+*.sqlite*
+*.db
+*.jsonl
+*.har
+*.bak
+*.swp
