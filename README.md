@@ -2,6 +2,45 @@
 
 Makita is a local Codex agent powered by `openai/gpt-oss-20b` through LM Studio. It can listen for A2A messages in the background or handle a one-off task in your terminal. Its Python scripts use only the standard library.
 
+## Architecture and data flow
+
+```mermaid
+flowchart LR
+    subgraph machine["Local machine"]
+        user["User terminal"]
+        sender["Text-to-A2A client<br/>send_a2a.py"]
+        orchestrator["A2A orchestrator<br/>orchestrator.py · port 8766"]
+        workers["On-demand A2A workers<br/>a2a_server.py · default limit 5"]
+        standalone["Standalone A2A agent<br/>a2a_server.py · port 8765"]
+        launcher["One-off launcher<br/>run_agent.py"]
+        localCodex["Codex CLI · local inference<br/>Separate runs for each task"]
+        cloudCodex["Codex CLI · cloud profile"]
+        tools["Local commands and file access<br/>Controlled by the Codex sandbox"]
+        lmStudio["LM Studio · localhost:1234/v1<br/>Runs openai/gpt-oss-20b"]
+
+        user <-->|"Text in · progress and answer out"| sender
+        sender <-->|"A2A request · streamed updates and final reply"| orchestrator
+        sender <-->|"Optional A2A request and reply"| standalone
+        orchestrator <-->|"A2A subtasks and worker replies"| workers
+        orchestrator <-->|"Planning and final synthesis"| localCodex
+        workers <-->|"Worker prompts and findings"| localCodex
+        standalone <-->|"Prompt and answer"| localCodex
+
+        user <-->|"One-off prompt and output"| launcher
+        launcher <-->|"Local mode or first run in auto mode"| localCodex
+        launcher <-->|"Cloud mode or confirmed auto rerun"| cloudCodex
+        localCodex <-->|"Inference requests and model responses"| lmStudio
+        localCodex <-->|"Tool calls and results"| tools
+        cloudCodex <-->|"Tool calls and results"| tools
+    end
+
+    cloudCodex <-->|"Inference requests and model responses"| openai["OpenAI cloud"]
+```
+
+The orchestrator can answer directly or start workers when its plan calls for delegation. It streams the worker names, tasks, and replies back to the text client.
+
+LM Studio hosts `openai/gpt-oss-20b` and serves inference at `http://localhost:1234/v1`. Codex sends local inference requests to LM Studio and uses its model responses to answer or decide which sandboxed tools to call. The orchestrator, workers, standalone agent, and local one-off runs all use this path. Only the one-off launcher offers the cloud route.
+
 ## Run the Makita orchestrator
 
 Install Python 3 and make sure `codex` is on your `PATH`. Load `openai/gpt-oss-20b` in LM Studio and start its local server on port `1234`. The orchestrator and workers use `http://localhost:1234/v1` for inference.
