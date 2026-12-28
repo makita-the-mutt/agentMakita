@@ -15,6 +15,7 @@ __pycache__/
 .ssh/
 .gnupg/
 .config/
+config.toml
 .local/
 credentials
 credentials.*

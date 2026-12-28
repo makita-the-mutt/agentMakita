@@ -1,0 +1,28 @@
+# Copy to ~/.config/agentmakita/config.toml. Use model IDs available to you.
+# Omitted model settings use MAKITA_LOCAL_MODEL or MAKITA_CLOUD_MODEL.
+
+[orchestrator]
+port = 8766
+max_workers = 5
+mode = "local"
+# model = "<LM Studio model ID>"
+
+[workers.defaults]
+mode = "local"
+# model = "<LM Studio model ID>"
+
+# Optional override for the second delegated task.
+# [workers.slots."2"]
+# mode = "cloud"
+# model = "<OpenAI model ID>"
+
+[standalone.default]
+port = 8765
+mode = "local"
+# model = "<LM Studio model ID>"
+
+[one_off.local]
+# model = "<LM Studio model ID>"
+
+[one_off.cloud]
+# model = "<OpenAI model ID>"

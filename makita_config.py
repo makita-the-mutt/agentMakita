@@ -1,0 +1,76 @@
+"""Load and validate the operator's Makita settings."""
+
+from argparse import ArgumentParser, Namespace
+from pathlib import Path
+import tomllib
+
+
+CONFIG_PATH = Path.home() / ".config" / "agentmakita" / "config.toml"
+
+
+def add_config_argument(parser: ArgumentParser) -> None:
+    parser.add_argument("--config", type=Path, help="Settings file (default: ~/.config/agentmakita/config.toml)")
+
+
+def table(value: object, name: str, keys: set[str] | None = None) -> dict:
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be a table")
+    if keys is not None and (unknown := value.keys() - keys):
+        raise ValueError(f"{name} has unknown setting(s): {', '.join(sorted(unknown))}")
+    return value
+
+
+def backend(value: object, name: str, *extra: str, with_mode: bool = True) -> None:
+    keys = {"model", *extra}
+    if with_mode:
+        keys.add("mode")
+    settings = table(value, name, keys)
+    if "mode" in settings and settings["mode"] not in ("local", "cloud"):
+        raise ValueError(f"{name}.mode must be local or cloud")
+    if "model" in settings and (not isinstance(settings["model"], str) or not settings["model"].strip()):
+        raise ValueError(f"{name}.model must be a non-empty string")
+    if "port" in settings and (type(settings["port"]) is not int or not 0 <= settings["port"] <= 65535):
+        raise ValueError(f"{name}.port must be an integer from 0 through 65535")
+    if "max_workers" in settings and (type(settings["max_workers"]) is not int or settings["max_workers"] < 1):
+        raise ValueError(f"{name}.max_workers must be a positive integer")
+
+
+def validate(config: dict) -> None:
+    table(config, "config", {"orchestrator", "workers", "standalone", "one_off"})
+    backend(config.get("orchestrator", {}), "orchestrator", "port", "max_workers")
+    workers = table(config.get("workers", {}), "workers", {"defaults", "slots"})
+    backend(workers.get("defaults", {}), "workers.defaults")
+    for slot, settings in table(workers.get("slots", {}), "workers.slots").items():
+        if not slot.isascii() or not slot.isdecimal() or slot.startswith("0"):
+            raise ValueError("workers.slots keys must be positive slot numbers")
+        backend(settings, f"workers.slots.{slot}")
+    for name, settings in table(config.get("standalone", {}), "standalone").items():
+        backend(settings, f"standalone.{name}", "port")
+    for mode, settings in table(config.get("one_off", {}), "one_off", {"local", "cloud"}).items():
+        backend(settings, f"one_off.{mode}", with_mode=False)
+
+
+def load_config(parser: ArgumentParser, args: Namespace) -> dict:
+    path = args.config.expanduser() if args.config is not None else CONFIG_PATH
+    try:
+        with path.open("rb") as source:
+            config = tomllib.load(source)
+        validate(config)
+    except FileNotFoundError:
+        if args.config is None:
+            return {}
+        parser.error(f"Settings file does not exist: {path}")
+    except (OSError, ValueError) as error:
+        parser.error(f"Cannot use settings file {path}: {error}")
+    return config
+
+
+def select_backend(
+    settings: dict, mode: str | None, model: str | None, *,
+    default_mode: str = "local", configured_default_mode: str = "local",
+) -> tuple[str, str | None]:
+    configured_mode = settings.get("mode", configured_default_mode)
+    selected_mode = mode or settings.get("mode", default_mode)
+    if model is None and selected_mode == configured_mode:
+        model = settings.get("model")
+    return selected_mode, model

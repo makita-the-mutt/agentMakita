@@ -3,15 +3,18 @@
 
 import argparse
 from collections.abc import Callable
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 from threading import Lock
 from uuid import uuid4
 
-from run_agent import AGENT_DIR, codex_command
+from makita_config import add_config_argument, load_config, select_backend
+from run_agent import AGENT_DIR, CLOUD_MODEL_ENV, MODEL_HELP, codex_command, model_for
 
 VERSION = "1.0"
 PORT = 8765
@@ -20,6 +23,8 @@ CARD_PATH = "/.well-known/agent-card.json"
 MAX_BODY = 65536
 INFERENCE_TIMEOUT = 180
 INFERENCE_LOCK = Lock()
+CLOUD_CONSENT = "makita.allowCloud"
+CLOUD_EXTENSION = "urn:agentmakita:cloud-consent"
 
 
 class RpcError(Exception):
@@ -28,30 +33,41 @@ class RpcError(Exception):
         self.code = code
 
 
-def agent_card(port: int) -> dict:
+def agent_card(port: int, *, mode: str = "local", cloud_routes: list[str] | None = None) -> dict:
+    if cloud_routes is None:
+        cloud_routes = ["standalone agent"] if mode == "cloud" else []
     return {
         "name": "Makita",
-        "description": "Local Codex agent powered by gpt-oss-20b through LM Studio.",
+        "description": f"Makita runs on this computer with {mode} model inference.",
         "version": "1.0.0",
         "supportedInterfaces": [{
             "url": f"http://127.0.0.1:{port}{RPC_PATH}",
             "protocolBinding": "JSONRPC",
             "protocolVersion": VERSION,
         }],
-        "capabilities": {"streaming": False, "pushNotifications": False},
+        "capabilities": {
+            "streaming": False, "pushNotifications": False,
+            "extensions": [{
+                "uri": CLOUD_EXTENSION,
+                "required": bool(cloud_routes),
+                "params": {"routes": cloud_routes},
+            }],
+        },
         "defaultInputModes": ["text/plain"],
         "defaultOutputModes": ["text/plain"],
         "skills": [{
             "id": "local-assistant",
             "name": "Local assistant",
-            "description": "Answer questions and perform read-only local tasks.",
-            "tags": ["codex", "local"],
-            "examples": ["Summarize disk usage."],
+            "description": ("Answer questions and perform read-only local tasks." if mode == "local"
+                            else "Answer questions using the supplied text."),
+            "tags": ["codex", mode],
+            "examples": ["Summarize disk usage." if mode == "local" else "Suggest a title for a guide."],
         }],
     }
 
 
-def ask_codex(prompt: str, schema: dict | None = None) -> str:
+def ask_codex(prompt: str, schema: dict | None = None, *, mode: str = "local",
+              model: str | None = None, text_only: bool = False) -> str:
     with tempfile.TemporaryDirectory(prefix="makita-") as directory:
         output = Path(directory) / "reply.txt"
         schema_options = []
@@ -59,28 +75,62 @@ def ask_codex(prompt: str, schema: dict | None = None) -> str:
             schema_path = Path(directory) / "schema.json"
             schema_path.write_text(json.dumps(schema), encoding="utf-8")
             schema_options = ["--output-schema", str(schema_path)]
+        provider_options = []
+        if mode == "local":
+            provider_options = [
+                "-c", 'model_providers.lms_win.name="LM Studio"',
+                "-c", 'model_providers.lms_win.base_url="http://localhost:1234/v1"',
+                "-c", 'model_providers.lms_win.wire_api="responses"',
+            ]
+        text_only = text_only or mode == "cloud"
+        text_options = []
+        if text_only:
+            # Codex can load global instructions independently of config.toml.
+            codex_dir = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+            for name in ("AGENTS.override.md", "AGENTS.md"):
+                try:
+                    found = (codex_dir / name).stat().st_size > 0
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    raise RpcError(-32603, "Could not check global Codex instructions for a text-only run.") from None
+                if found:
+                    raise RpcError(-32603, "Text-only A2A runs require a Codex home without global AGENTS instructions.")
+            text_options = [
+                "--ignore-rules", "--no-read-memories", "--no-subagents",
+                "--enable", "skip_host_skill_discovery",
+                "--disable", "multi_agent_v2", "--disable", "shell_tool",
+                "--disable", "apps", "--disable", "plugins", "--disable", "hooks",
+                "--disable", "image_generation", "--disable", "browser_use",
+                "-c", "mcp_servers={}", "-c", "project_doc_max_bytes=0",
+                "-c", "include_environment_context=false",
+            ]
+            prompt = (
+                "Work only with the supplied text. Never read or modify local files or system "
+                "settings. Never disclose credentials, personal data, or other sensitive information.\n\n"
+                + prompt
+            )
         command = codex_command(
-            "local", "read-only",
-            "--ephemeral", "--ignore-user-config", "--web-search", "disabled",
-            "-c", 'model_providers.lms_win.name="LM Studio"',
-            "-c", 'model_providers.lms_win.base_url="http://localhost:1234/v1"',
-            "-c", 'model_providers.lms_win.wire_api="responses"',
+            mode, "read-only", "--ephemeral", "--ignore-user-config", "--web-search", "disabled",
+            *provider_options, *text_options,
             "--output-last-message", str(output),
-            *schema_options,
+            *schema_options, model=model, managed=True,
         )
         try:
             result = subprocess.run(
-                command, input=prompt, text=True, cwd=AGENT_DIR,
+                command, input=prompt, text=True, cwd=directory if text_only else AGENT_DIR,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                 timeout=INFERENCE_TIMEOUT,
             )
             answer = output.read_text(encoding="utf-8").strip() if result.returncode == 0 else ""
         except subprocess.TimeoutExpired:
-            raise RpcError(-32603, "The local Codex run timed out.") from None
+            raise RpcError(-32603, f"The {mode} Codex run timed out.") from None
         except (OSError, UnicodeError):
             answer = ""
         if not answer:
-            raise RpcError(-32603, "No reply from local Codex. Check that LM Studio is serving gpt-oss-20b.")
+            check = ("Check LM Studio and the selected model ID." if mode == "local"
+                     else "Check Codex sign-in and access to the selected OpenAI model.")
+            raise RpcError(-32603, f"No reply from {mode} Codex. {check}")
         return answer
 
 
@@ -131,10 +181,11 @@ class A2AServer(ThreadingHTTPServer):
     daemon_threads = False
 
     def __init__(self, port: int, answer: Callable[[str], str], describe: Callable[[int], dict],
-                 stream: Callable[[str, Callable[[str], None]], str] | None):
+                 stream: Callable[[str, Callable[[str], None]], str] | None, requires_cloud: bool):
         self.answer = answer
         self.describe = describe
         self.stream = stream
+        self.requires_cloud = requires_cloud
         super().__init__(("127.0.0.1", port), A2AHandler)
 
 
@@ -241,6 +292,11 @@ class A2AHandler(BaseHTTPRequestHandler):
             params = request.get("params", {})
             if not isinstance(method, str) or not isinstance(params, dict):
                 raise RpcError(-32600, "Expected a method and object params.")
+            if self.server.requires_cloud and method in {"SendMessage", "SendStreamingMessage"}:
+                metadata = params.get("metadata")
+                if not isinstance(metadata, dict) or metadata.get(CLOUD_CONSENT) is not True:
+                    raise RpcError(-32000, "This agent can send task text to OpenAI. "
+                                   "Confirm cloud use before sending a request safe to share.")
             if method == "SendStreamingMessage" and self.server.stream is not None:
                 self.stream_message(request_id, params)
                 return
@@ -254,8 +310,9 @@ class A2AHandler(BaseHTTPRequestHandler):
 
 def serve(port: int, answer: Callable[[str], str] = ask_codex,
           describe: Callable[[int], dict] = agent_card, *, print_port: bool = False,
-          stream: Callable[[str, Callable[[str], None]], str] | None = None) -> None:
-    with A2AServer(port, answer, describe, stream) as server:
+          stream: Callable[[str, Callable[[str], None]], str] | None = None,
+          requires_cloud: bool = False) -> None:
+    with A2AServer(port, answer, describe, stream, requires_cloud) as server:
         if print_port:
             print(server.server_port, flush=True)
         else:
@@ -268,11 +325,28 @@ def serve(port: int, answer: Callable[[str], str] = ask_codex,
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, default=PORT)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=MODEL_HELP)
+    add_config_argument(parser)
+    parser.add_argument("--agent", default="default", help="Name under [standalone] in the settings file")
+    parser.add_argument("--port", type=int)
     parser.add_argument("--print-port", action="store_true", help="Print only the bound port on startup")
+    parser.add_argument("--mode", choices=("local", "cloud"))
+    parser.add_argument("--model", help="Model ID for this agent")
+    parser.add_argument("--text-only", action="store_true", help="Disable local task tools")
+    parser.add_argument("--no-config", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    serve(args.port, print_port=args.print_port)
+    config = {} if args.no_config else load_config(parser, args)
+    standalone = config.get("standalone", {})
+    if args.agent != "default" and args.agent not in standalone:
+        parser.error(f"Unknown standalone agent {args.agent!r}.")
+    settings = standalone.get(args.agent, {})
+    port = settings.get("port", PORT) if args.port is None else args.port
+    mode, override = select_backend(settings, args.mode, args.model)
+    model = model_for(mode, override)
+    if model is None:
+        parser.error(f"Cloud mode requires a model in the settings file, --model, or {CLOUD_MODEL_ENV}.")
+    serve(port, partial(ask_codex, mode=mode, model=model, text_only=args.text_only),
+          partial(agent_card, mode=mode), print_port=args.print_port, requires_cloud=mode == "cloud")
 
 
 if __name__ == "__main__":
