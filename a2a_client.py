@@ -5,7 +5,7 @@ from http.client import HTTPConnection, HTTPException
 import json
 from uuid import uuid4
 
-from a2a_server import CARD_PATH, CLOUD_CONSENT, CLOUD_EXTENSION, MAX_BODY, RPC_PATH, VERSION
+from a2a_server import CARD_PATH, CLOUD_CONSENT, CLOUD_EXTENSION, DIAGNOSTIC_PART, MAX_BODY, RPC_PATH, VERSION
 
 
 class A2AClientError(Exception):
@@ -89,13 +89,28 @@ def stream_message(port: int, prompt: str, timeout: float, *, allow_cloud: bool 
                 data.clear()
 
 
-def reply_text(reply: dict) -> str:
+def reply_text(reply: dict, *, diagnostics: list[str] | None = None) -> str:
     try:
         if "error" in reply:
             raise A2AClientError(reply["error"]["message"])
         message = reply["result"]["message"]
         if message["role"] != "ROLE_AGENT":
             raise ValueError
-        return "\n".join(part["text"] for part in message["parts"])
-    except (KeyError, TypeError, ValueError):
+        texts = []
+        notes = []
+        for part in message["parts"]:
+            text = part["text"]
+            if not isinstance(text, str):
+                raise ValueError
+            part_notes = part.get("metadata", {}).get(DIAGNOSTIC_PART)
+            if diagnostics is not None and isinstance(part_notes, list) and all(
+                isinstance(note, str) for note in part_notes
+            ):
+                notes.extend(part_notes)
+            else:
+                texts.append(text)
+        if diagnostics is not None:
+            diagnostics.extend(notes)
+        return "\n".join(texts)
+    except (AttributeError, KeyError, TypeError, ValueError):
         raise A2AClientError("Unexpected A2A message.") from None

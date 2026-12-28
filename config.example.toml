@@ -2,7 +2,23 @@
 # Omitted model settings use MAKITA_LOCAL_MODEL or MAKITA_CLOUD_MODEL.
 
 [a2a]
-web_search = "live"  # Use "disabled" to keep web search off.
+web_search = "live"  # Built-in search across domains when supported by the provider.
+
+# Local A2A prefers shell curl for known public HTTPS endpoints within its configured scope.
+# To opt in to direct HTTPS lookups across public domains, uncomment this line alone.
+# shell_network_domains = ["*"]
+
+# To allow web lookups only on specific hosts, set web_search = "disabled" above.
+# Then uncomment the list below and keep only the exact hostnames you want.
+# This list replaces the built-in shell allowlist. Leaving it commented uses the defaults.
+# Use shell_network_domains = [] to disable all direct shell requests.
+# Remove any --web-search or --allow-network-domain launch flags, then restart Makita.
+# shell_network_domains = [
+#     "query1.finance.yahoo.com",
+#     "query2.finance.yahoo.com",
+#     "data.sec.gov",
+#     "api.weather.gov",
+# ]
 
 [orchestrator]
 port = 8766

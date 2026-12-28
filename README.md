@@ -15,6 +15,8 @@ Makita runs Codex as an always-on agent or a one-off terminal command. The orche
 - [Run a one-off task](#run-a-one-off-task)
 - [Permissions and sensitive data](#permissions-and-sensitive-data)
   - [A2A web search](#a2a-web-search)
+  - [Local A2A network access](#local-a2a-network-access)
+  - [Lock down A2A network access](#lock-down-a2a-network-access)
   - [Confirm cloud use for each request](#confirm-cloud-use-for-each-request)
 - [Codex setup for one-off tasks](#codex-setup-for-one-off-tasks)
   - [LM Studio](#lm-studio)
@@ -95,21 +97,34 @@ flowchart LR
 Run your first task locally using the included `config.example.toml`.
 
 1. Make sure Python 3.11 or newer and the Codex CLI are on your `PATH`. In [LM Studio](https://lmstudio.ai/docs/integrations/codex), load a model that supports the Responses API, start the local server on port `1234`, and copy the exact model ID from `curl -fsS http://localhost:1234/v1/models`. Choose a model with tool-calling support if your tasks use tools.
-2. From the repository directory, start the orchestrator. Replace `<LM Studio model ID>` with the exact ID you copied.
+2. From the repository directory, choose one way to start the orchestrator. If Makita is already running, [stop the existing listener](#restart-makita) before switching launch methods so the new instance can use port `8766`. In either command, replace `<LM Studio model ID>` with the exact ID you copied.
+
+   **In a terminal** — Keep this terminal open while Makita runs. Press `Ctrl+C` there to stop it.
 
    ```bash
    MAKITA_LOCAL_MODEL='<LM Studio model ID>' python3 -B orchestrator.py --config config.example.toml
    ```
 
-   The example file leaves the model settings commented out, so the orchestrator and its local workers both use `MAKITA_LOCAL_MODEL` for this launch.
+   **As a Linux systemd user service** — Run these commands to start Makita in the background and check its status.
 
-3. Open a second terminal in the same directory and send a prompt to the example configuration’s port, `8766`.
+   ```bash
+   systemd-run --user --unit=agentmakita-orchestrator --property=Restart=on-failure --property=RestartSec=3s \
+     --setenv="PATH=$PATH" --setenv='MAKITA_LOCAL_MODEL=<LM Studio model ID>' \
+     "$(command -v python3)" -B "$PWD/orchestrator.py" --config "$PWD/config.example.toml"
+   systemctl --user status agentmakita-orchestrator.service
+   ```
+
+   Both commands use the same example settings and model ID for the orchestrator and its local workers. Keep the LM Studio server running.
+
+3. Send a prompt from the repository directory to the example configuration’s port, `8766`. If Makita is running in the foreground, use a second terminal.
 
    ```bash
    python3 -B send_a2a.py --config config.example.toml "Explain in one sentence what you can help with."
    ```
 
-Press `Ctrl+C` in the first terminal to stop the orchestrator. See [Run the Makita orchestrator](#run-the-makita-orchestrator) to keep it running in the background.
+The systemd service survives closing the terminal. To stop it, run `systemctl --user stop agentmakita-orchestrator.service`. See [Run the Makita orchestrator](#run-the-makita-orchestrator) for using saved settings and [Restart Makita](#restart-makita) for applying changes.
+
+Makita enables live web search by default when the selected provider supports Codex’s built-in search tool. Local shell requests use a separate hostname allowlist. See [Limit A2A web lookups](#limit-a2a-web-lookups) to restrict either form of access.
 
 ## Full `config.toml` example
 
@@ -126,7 +141,9 @@ This example runs the orchestrator, worker slot 1, and the default standalone ag
 
 ```toml
 [a2a]
-web_search = "live"
+web_search = "live"  # Search across domains when supported by the provider.
+# To restrict all lookups to listed hosts, set web_search = "disabled" above and uncomment this list.
+# shell_network_domains = ["api.weather.gov"]
 
 [orchestrator]
 port = 8766
@@ -163,7 +180,7 @@ model = "<OpenAI model ID for one-off tasks>"
 
 | TOML table | What to set |
 | --- | --- |
-| `[a2a]` | `web_search` for the orchestrator, its workers, and standalone listeners. The default is `live`. See [A2A web search](#a2a-web-search). |
+| `[a2a]` | `web_search` defaults to `live`. `shell_network_domains` replaces the built-in host list for local A2A shell lookups. See [A2A web search](#a2a-web-search) and [Local A2A network access](#local-a2a-network-access). |
 | `[orchestrator]` | `mode` and `model` for planning and synthesis. `port` defaults to 8766, and `max_workers` defaults to 5. |
 | `[workers.defaults]` | Default `mode` and `model` for workers. The default mode is `local`, independent of the orchestrator. |
 | `[workers.slots."2"]` | `mode` and `model` for the second delegated task. Replace `"2"` to configure a different slot. Slots above the current `max_workers` are inactive. |
@@ -238,11 +255,11 @@ python3 -B run_agent.py auto "Draft a generic disk-usage troubleshooting checkli
 
 [AGENTS.md](AGENTS.md) tells Makita to leave system settings alone and keep sensitive information local. A2A runs use the read-only sandbox. One-off runs are read-only by default. Add `--edit` to a one-off run to allow project file changes.
 
-Keep credentials, private logs, personal data, and confidential material out of requests that use cloud inference or web search. Use all-local inference with web search disabled for private files and machine diagnostics. Progress can show task text and findings in your terminal.
+Keep credentials, private logs, personal data, and confidential material out of requests that use cloud inference, web search, or shell network access. For private files and machine diagnostics, use the [all-local configuration with both lookup paths disabled](#lock-down-a2a-network-access). Progress can show task text and findings in your terminal.
 
 ### A2A web search
 
-Makita requests Codex’s built-in live web search for A2A by default. Search queries may leave your machine even when inference is local. The selected model provider must support the built-in tool. An LM Studio connection that supports ordinary function calls may still be unable to run it. [Codex web search modes](https://developers.openai.com/codex/config-basic#web-search-mode) · [LM Studio tool use](https://lmstudio.ai/docs/developer/openai-compat/tools)
+Makita’s default `web_search = "live"` lets Codex search across domains when the selected model provider supports the built-in search tool. Omit the setting to use this default, or pass `--web-search live` to override saved settings for one launch. Search queries may leave your machine even when inference is local. An LM Studio connection that supports ordinary function calls may still be unable to run built-in search. [Codex web search modes](https://developers.openai.com/codex/config-basic#web-search-mode) · [LM Studio tool use](https://lmstudio.ai/docs/developer/openai-compat/tools)
 
 To keep web search off, set this in your Makita `config.toml` and [restart the listener](#restart-makita).
 
@@ -252,6 +269,123 @@ web_search = "disabled"
 ```
 
 You can also launch either listener with `--web-search disabled` to override its config. The orchestrator passes the same setting to its workers for every request. Choose `cached` to use indexed results, which can be stale and still send queries to a search service. Use `live` for fresh public information when the provider supports it.
+
+### Local A2A network access
+
+Local A2A uses the Codex shell tool with `curl` as its default method for public HTTPS lookups when it knows a suitable endpoint within the configured scope. You can ask for fresh information directly. Built-in web search can help find a source or serve as a fallback if the provider supports it and the search setting permits it.
+
+The shell runs on the machine hosting the A2A listener, inside Codex’s read-only sandbox and network proxy. With Bash on the listener host, Codex can run commands through Bash. The A2A client only sends the task text.
+
+Makita supplies these hosts when `[a2a].shell_network_domains` is omitted, including when you launch with the starter config.
+
+| Default host | Service |
+| --- | --- |
+| `query1.finance.yahoo.com` | Yahoo Finance market data. The service may rate-limit requests. |
+| `query2.finance.yahoo.com` | Alternate Yahoo Finance host. Yahoo may rate-limit either host. |
+| `data.sec.gov` | Public SEC EDGAR filings and financial statements. [SEC EDGAR API](https://www.sec.gov/search-filings/edgar-application-programming-interfaces) |
+| `api.weather.gov` | Public U.S. forecasts, observations, and alerts from the National Weather Service. [NWS API](https://www.weather.gov/documentation/services-web-api) |
+
+Makita's shell lookup mode runs without API credentials and asks the model to make public HTTPS GET requests. Using Twelve Data (`api.twelvedata.com`), Alpha Vantage (`www.alphavantage.co`), or Google Maps, Routes, Geolocation, and Weather APIs requires a separate authenticated integration. [Twelve Data API](https://twelvedata.com/docs/introduction/libraries) · [Alpha Vantage API](https://www.alphavantage.co/documentation/) · [Google Maps authentication](https://developers.google.com/maps/get-started/)
+
+GPS requires a local receiver and client integration. The A2A client does not collect device location. Keep device identifiers and precise personal locations out of outbound requests. For a U.S. weather lookup, give Makita a town or ZIP code.
+
+To test internet access through the running Makita listener without supplying a location, ask it to make a public request and report the HTTP status.
+
+```bash
+python3 -B send_a2a.py 'Skip delegation. Use the shell to run curl -fsS --max-time 10 -o /dev/null -w "%{http_code}" https://api.weather.gov/ and report the observed HTTP status.'
+```
+
+For weather, include a public place in the prompt, such as `Get the National Weather Service forecast for Central Park, New York, NY`. The weather lookup and device location are separate capabilities.
+
+#### Lookup and subprocess errors
+
+A2A replies include a Diagnostics section when Makita observes a recognized failure. It can show a Codex exit status or timeout, a shell lookup’s HTTP status, a proxy rejection, or a provider connection error. Worker diagnostics appear with the final answer, including in `--no-progress` mode. Makita captures subprocess output locally for this extraction and displays only safe summaries. For service-specific errors inside an HTTP success response, Makita asks the model to report the public error code when available.
+
+#### Allow all public domains
+
+For direct HTTPS lookups across public domains, set this in the existing `[a2a]` section of `~/.config/agentmakita/config.toml` or the file selected by `--config`, then [restart Makita](#restart-makita).
+
+```toml
+[a2a]
+shell_network_domains = ["*"]
+```
+
+For one launch, use `python3 -B orchestrator.py --allow-network-domain '*'`. Quote the star so your shell passes it literally. The wildcard must be the only entry. The orchestrator passes it to local workers in all-local workflows. The read-only sandbox and the proxy's private-network restrictions still apply. Built-in web search is set separately by `web_search`.
+
+To verify the wildcard with the updated listener, ask Makita to run this public request to a host outside its default list and report the observed HTTP status.
+
+```bash
+python3 -B send_a2a.py 'Skip delegation. Use the shell to run curl -fsS --max-time 10 -o /dev/null -w "%{http_code}" https://example.com/ and report the observed HTTP status.'
+```
+
+#### Add or remove hosts
+
+Set `shell_network_domains` in the existing `[a2a]` section of Makita’s `config.toml`. The list replaces all defaults, so include every default host you want to keep and add any new ones. The following example keeps only Yahoo Finance and the National Weather Service.
+
+```toml
+[a2a]
+shell_network_domains = ["query1.finance.yahoo.com", "api.weather.gov"]
+```
+
+Use exact hostnames and list each required subdomain explicitly. IP addresses, ports, URLs, paths, and patterns such as `*.example.com` are invalid. Remove the setting to restore the defaults. Set `shell_network_domains = []` to disable all shell network access. An explicit list in an existing config still takes precedence after an upgrade. [Restart Makita](#restart-makita) after editing the file.
+
+For a single launch, pass `--allow-network-domain` once for each desired host. These flags override both the config list and the defaults. Both `orchestrator.py` and `a2a_server.py` accept them.
+
+```bash
+python3 -B orchestrator.py --allow-network-domain query1.finance.yahoo.com --allow-network-domain api.weather.gov
+```
+
+With an exact-host list, every direct shell request must target a listed hostname. Built-in web search follows `web_search` and can search across domains regardless of the shell list.
+
+This mode requires a Codex CLI with permission profile and network proxy support. The setting applies to local standalone listeners and to the orchestrator and its workers in all-local A2A workflows. Cloud-enabled workflows keep shell tools disabled. Makita applies the following Codex settings at launch. The Makita config and launch flags above control when the profile is used. [Codex permissions](https://learn.chatgpt.com/docs/permissions)
+
+| Codex settings | Effective policy |
+| --- | --- |
+| `default_permissions = "public-fetch"` | Selects Makita’s read-only profile in a temporary workspace. The profile uses read access for `:minimal` and the temporary workspace root. |
+| `features.network_proxy = true` and the profile’s `network.enabled = true` | Turns on the managed proxy with the host list or global allow rule in the profile’s `network.domains` setting. |
+| Profile `network.allow_local_binding = false` | Keeps the proxy's local and private-network restrictions in effect. |
+| Profile `network.allow_upstream_proxy = false` | Disables upstream proxy use. |
+| `shell_environment_policy.inherit = "none"` and `allow_login_shell = false` | Runs commands without an inherited shell environment or login shell, with `PATH` set to `/usr/bin:/bin`. |
+| `approval_policy = "never"` | Disables approval prompts for sandbox escalation. |
+
+#### Limit A2A web lookups
+
+Edit the existing `[a2a]` section in `~/.config/agentmakita/config.toml` or the file specified by `--config`. Set `web_search = "disabled"` to turn off search across domains, then set `shell_network_domains` to the exact hosts you want. For example, these settings allow direct lookups at the National Weather Service only.
+
+```toml
+[a2a]
+web_search = "disabled"
+shell_network_domains = ["api.weather.gov"]
+```
+
+Use `shell_network_domains = []` to turn off direct shell lookups as well. To keep built-in live search and turn off direct shell lookups, use `web_search = "live"` with that empty list.
+
+Remove any `--web-search` and `--allow-network-domain` flags from the launch command to use the saved settings, then [restart Makita](#restart-makita). To also keep inference on your machine, follow the local-mode settings below.
+
+### Lock down A2A network access
+
+To disable both lookup paths and keep inference local, set the following keys in your Makita `config.toml`. Keep your existing local model IDs, ports, and worker limits in the corresponding tables.
+
+```toml
+[a2a]
+web_search = "disabled"
+shell_network_domains = []
+
+[orchestrator]
+mode = "local"
+
+[workers.defaults]
+mode = "local"
+
+[standalone.default]
+mode = "local"
+```
+
+Remove any cloud overrides under `[workers.slots]` or set those slots to local with a local model ID. If you run a named standalone listener, set its `[standalone.NAME]` table to local as well. Remove cloud overrides from the launch command, including `--mode cloud`, `--worker-mode cloud`, and per-slot cloud flags.
+
+For either listener, remove every `--allow-network-domain` flag from its launch command so the empty saved list takes effect. Remove any `--web-search live` or `--web-search cached` override. You can use `--web-search disabled` to explicitly disable provider search at launch. If you use `--config PATH`, edit that file.
+
+[Restart each affected listener](#restart-makita) to apply the changes. For a terminal launch, press `Ctrl+C` and rerun the launch command with the updated flags. For the systemd user service, run `systemctl --user restart agentmakita-orchestrator.service` after saving the settings. If you originally passed override flags to the transient unit, stop it and recreate it with the updated launch command.
 
 ### Confirm cloud use for each request
 

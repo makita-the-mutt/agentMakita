@@ -27,7 +27,7 @@ def model_for(mode: str, override: str | None = None) -> str | None:
     return (override or "").strip() or os.environ.get(variable, "").strip() or default
 
 
-def codex_command(mode: str, sandbox: str, *options: str, model: str | None = None,
+def codex_command(mode: str, sandbox: str | None, *options: str, model: str | None = None,
                   managed: bool = False) -> list[str]:
     if mode == "local":
         backend_args = ["-c", 'model_provider="lms_win"']
@@ -38,11 +38,12 @@ def codex_command(mode: str, sandbox: str, *options: str, model: str | None = No
     selected_model = model_for(mode, model)
     if selected_model:
         backend_args.extend(("--model", selected_model))
+    sandbox_args = ["--sandbox", sandbox] if sandbox is not None else []
     return [
         "codex",
         "exec",
         "-c", 'approval_policy="never"',
-        "--sandbox", sandbox,
+        *sandbox_args,
         "--skip-git-repo-check",
         *backend_args,
         *options,

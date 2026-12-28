@@ -2,20 +2,57 @@
 
 from argparse import ArgumentParser, Namespace
 from pathlib import Path
+import re
 import tomllib
 
 
 CONFIG_PATH = Path.home() / ".config" / "agentmakita" / "config.toml"
 DEFAULT_WEB_SEARCH = "live"
 WEB_SEARCH_MODES = ("live", "cached", "disabled")
+DEFAULT_SHELL_NETWORK_DOMAINS = (
+    "query1.finance.yahoo.com",
+    "query2.finance.yahoo.com",
+    "data.sec.gov",
+    "api.weather.gov",
+)
+DOMAIN = re.compile(
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?",
+    re.ASCII | re.IGNORECASE,
+)
 
 
 def add_config_argument(parser: ArgumentParser) -> None:
     parser.add_argument("--config", type=Path, help="Settings file (default: ~/.config/agentmakita/config.toml)")
 
 
-def add_a2a_web_search_argument(parser: ArgumentParser) -> None:
+def add_a2a_arguments(parser: ArgumentParser) -> None:
     parser.add_argument("--web-search", choices=WEB_SEARCH_MODES, help="A2A web search mode (default: live)")
+    parser.add_argument("--allow-network-domain", action="append", metavar="DOMAIN",
+                        help="Allow local A2A shell lookups to an exact host, or use '*' alone for all public "
+                             "domains. CLI values replace the saved list.")
+
+
+def a2a_network_domains(parser: ArgumentParser, args: Namespace, config: dict) -> tuple[str, ...]:
+    domains = args.allow_network_domain
+    if domains is None:
+        domains = config.get("a2a", {}).get("shell_network_domains")
+    if domains is None:
+        return DEFAULT_SHELL_NETWORK_DOMAINS
+    try:
+        validate_network_domains(domains)
+    except ValueError as error:
+        parser.error(str(error))
+    return tuple(dict.fromkeys(domain.lower() for domain in domains))
+
+
+def validate_network_domains(domains: object) -> None:
+    if domains == ["*"]:
+        return
+    if not isinstance(domains, list) or any(
+        not isinstance(domain, str) or len(domain) > 253 or not DOMAIN.fullmatch(domain)
+        for domain in domains
+    ):
+        raise ValueError("Use exact A2A shell network hostnames or ['*'] alone to allow all public domains.")
 
 
 def table(value: object, name: str, keys: set[str] | None = None) -> dict:
@@ -43,9 +80,10 @@ def backend(value: object, name: str, *extra: str, with_mode: bool = True) -> No
 
 def validate(config: dict) -> None:
     table(config, "config", {"a2a", "orchestrator", "workers", "standalone", "one_off"})
-    a2a = table(config.get("a2a", {}), "a2a", {"web_search"})
+    a2a = table(config.get("a2a", {}), "a2a", {"web_search", "shell_network_domains"})
     if a2a.get("web_search", DEFAULT_WEB_SEARCH) not in WEB_SEARCH_MODES:
         raise ValueError("a2a.web_search must be live, cached, or disabled")
+    validate_network_domains(a2a.get("shell_network_domains", []))
     backend(config.get("orchestrator", {}), "orchestrator", "port", "max_workers")
     workers = table(config.get("workers", {}), "workers", {"defaults", "slots"})
     backend(workers.get("defaults", {}), "workers.defaults")
