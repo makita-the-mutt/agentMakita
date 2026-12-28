@@ -4,42 +4,55 @@ Makita is a local Codex agent powered by `openai/gpt-oss-20b` through LM Studio.
 
 ## Architecture and data flow
 
+### A2A request through the orchestrator
+
 ```mermaid
-flowchart LR
-    subgraph machine["Local machine"]
-        user["User terminal"]
-        sender["Text-to-A2A client<br/>send_a2a.py"]
-        orchestrator["A2A orchestrator<br/>orchestrator.py · port 8766"]
-        workers["On-demand A2A workers<br/>a2a_server.py · default limit 5"]
-        standalone["Standalone A2A agent<br/>a2a_server.py · port 8765"]
-        launcher["One-off launcher<br/>run_agent.py"]
-        localCodex["Codex CLI · local inference<br/>Separate runs for each task"]
-        cloudCodex["Codex CLI · cloud profile"]
-        tools["Local commands and file access<br/>Controlled by the Codex sandbox"]
-        lmStudio["LM Studio · localhost:1234/v1<br/>Runs openai/gpt-oss-20b"]
+---
+config:
+  theme: base
+  themeVariables:
+    fontSize: "22px"
+---
+flowchart TB
+    write["1. Write a request in your terminal"]
+    send["2. send_a2a.py wraps the text in A2A<br/>and sends it to the orchestrator on port 8766"]
+    plan["3. The orchestrator asks Codex to plan<br/>Codex uses GPT-OSS 20B in LM Studio"]
+    delegate["4. The orchestrator starts workers<br/>and sends each an A2A subtask · default limit 5"]
+    work["5. Workers run Codex with LM Studio<br/>and use read-only tools when needed"]
+    collect["6. Workers return findings over A2A<br/>The orchestrator stops each worker"]
+    combine["7. The orchestrator combines findings<br/>with another local Codex run"]
+    reply["8. The orchestrator returns the final A2A reply<br/>send_a2a.py prints it in your terminal"]
 
-        user <-->|"Text in · progress and answer out"| sender
-        sender <-->|"A2A request · streamed updates and final reply"| orchestrator
-        sender <-->|"Optional A2A request and reply"| standalone
-        orchestrator <-->|"A2A subtasks and worker replies"| workers
-        orchestrator <-->|"Planning and final synthesis"| localCodex
-        workers <-->|"Worker prompts and findings"| localCodex
-        standalone <-->|"Prompt and answer"| localCodex
-
-        user <-->|"One-off prompt and output"| launcher
-        launcher <-->|"Local mode or first run in auto mode"| localCodex
-        launcher <-->|"Cloud mode or confirmed auto rerun"| cloudCodex
-        localCodex <-->|"Inference requests and model responses"| lmStudio
-        localCodex <-->|"Tool calls and results"| tools
-        cloudCodex <-->|"Tool calls and results"| tools
-    end
-
-    cloudCodex <-->|"Inference requests and model responses"| openai["OpenAI cloud"]
+    write --> send --> plan
+    plan -->|"Delegate"| delegate --> work --> collect --> combine --> reply
+    plan -->|"Answer directly · skip steps 4–7"| reply
 ```
 
-The orchestrator can answer directly or start workers when its plan calls for delegation. It streams the worker names, tasks, and replies back to the text client.
+The orchestrator streams progress back to the terminal as work happens. During delegation, the stream includes worker names, outgoing subtask text, and incoming replies.
 
-LM Studio hosts `openai/gpt-oss-20b` and serves inference at `http://localhost:1234/v1`. Codex sends local inference requests to LM Studio and uses its model responses to answer or decide which sandboxed tools to call. The orchestrator, workers, standalone agent, and local one-off runs all use this path. Only the one-off launcher offers the cloud route.
+### Standalone and one-off requests
+
+```mermaid
+---
+config:
+  theme: base
+  themeVariables:
+    fontSize: "22px"
+---
+flowchart TB
+    user["1. Enter a prompt in your terminal"]
+    standalone["2a. send_a2a.py sends an A2A message<br/>to a2a_server.py on port 8765"]
+    launcher["2b. run_agent.py passes the prompt<br/>to Codex for a one-off run"]
+    localCodex["3a. Local Codex exchanges prompts and responses<br/>with LM Studio · localhost:1234/v1<br/>LM Studio runs GPT-OSS 20B"]
+    cloudCodex["3b. Cloud Codex exchanges prompts and responses<br/>with OpenAI using the cloud profile"]
+    answer["4. Read the answer in your terminal"]
+
+    user --> standalone --> localCodex --> answer
+    user --> launcher -->|"Local or first run in auto mode"| localCodex
+    launcher -->|"Cloud or confirmed rerun in auto mode"| cloudCodex --> answer
+```
+
+Both Codex modes can use local tools within the configured sandbox. LM Studio serves the local model at `http://localhost:1234/v1`.
 
 ## Run the Makita orchestrator
 
