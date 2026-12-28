@@ -2,9 +2,9 @@
 
 > **Disclaimer** — This is my personal exploratory work and is not associated with my employer.
 
-Makita orchestrates multiple Codex agents in parallel, combines their results, and manages access by giving every brokered action a short-lived identity tied to its agent role and checking it with Open Policy Agent (OPA).
+agentMakita orchestrates multiple Codex agents in parallel, combines their results, and manages access by giving every brokered action a short-lived identity tied to its agent role and checking it with Open Policy Agent (OPA).
 
-Makita always uses OPA to authorize public HTTPS lookups across the orchestrator, workers, standalone listener, and one-off command. It uses local inference through [LM Studio](https://lmstudio.ai/), and the orchestrator delegates over [A2A (Agent2Agent)](https://a2a-protocol.org/) by default.
+agentMakita always uses OPA to authorize public HTTPS lookups across the orchestrator, workers, standalone listener, and one-off command. It uses local inference through [LM Studio](https://lmstudio.ai/), and the orchestrator delegates over [A2A (Agent2Agent)](https://a2a-protocol.org/) by default.
 
 ## Table of contents
 
@@ -13,8 +13,8 @@ Makita always uses OPA to authorize public HTTPS lookups across the orchestrator
 - [Getting started](#getting-started)
 - [Full config.toml example](#full-configtoml-example)
   - [Model IDs and defaults](#model-ids-and-defaults)
-- [Run the Makita orchestrator](#run-the-makita-orchestrator)
-  - [Restart Makita](#restart-makita)
+- [Run the agentMakita orchestrator](#run-the-agentmakita-orchestrator)
+  - [Restart agentMakita](#restart-agentmakita)
     - [Restart individual listeners](#restart-individual-listeners)
 - [A2A client and standalone agent](#a2a-client-and-standalone-agent)
 - [Run a one-off task](#run-a-one-off-task)
@@ -25,7 +25,7 @@ Makita always uses OPA to authorize public HTTPS lookups across the orchestrator
 
 ## Workflow and architecture
 
-The agents and Codex CLI run on your computer, and A2A messages travel over loopback. Makita brokers public lookups for every entry point and checks OPA before each outbound request.
+The agents and Codex CLI run on your computer, and A2A messages travel over loopback. agentMakita brokers public lookups for every entry point and checks OPA before each outbound request.
 
 ```mermaid
 ---
@@ -46,7 +46,7 @@ flowchart LR
         standalone["Standalone agent<br/>a2a_server.py · :8765"]
         launcher["One-off launcher<br/>run_agent.py"]
         codex["Local Codex CLI"]
-        broker["Makita action broker<br/>One identity per action"]
+        broker["agentMakita action broker<br/>One identity per action"]
         opa["Open Policy Agent · 127.0.0.1:8181<br/>Rego allow or deny decision"]
 
         subgraph lmstudio["LM Studio"]
@@ -94,22 +94,22 @@ flowchart LR
 ## Getting started
 
 1. Install Python 3.11 or newer, the Codex CLI, and [OPA 1.x](https://www.openpolicyagent.org/docs#running-opa) on your `PATH`. In [LM Studio](https://lmstudio.ai/docs/integrations/codex), load a model that supports structured JSON through the Responses API, start the local server on port `1234`, and copy the exact model ID from `curl -fsS http://127.0.0.1:1234/v1/models`.
-2. Start OPA in its own terminal from the repository root. The bundled API policy permits health checks and evaluation of Makita's decision rule.
+2. Start OPA in its own terminal from the repository root. The bundled API policy permits health checks and evaluation of agentMakita's decision rule.
 
    ```bash
    opa check --strict policies
    opa run --server --addr=127.0.0.1:8181 --authorization=basic policies
    ```
 
-3. Start the orchestrator using one of the commands below. Replace `<LM Studio model ID>` with the ID from step 1. If Makita is already running, [stop the existing listener](#restart-individual-listeners) before switching launch methods.
+3. Start the orchestrator using one of the commands below. Replace `<LM Studio model ID>` with the ID from step 1. If agentMakita is already running, [stop the existing listener](#restart-individual-listeners) before switching launch methods.
 
-   **In a terminal** — Keep this terminal open while Makita runs. Press `Ctrl+C` there to stop it.
+   **In a terminal** — Keep this terminal open while agentMakita runs. Press `Ctrl+C` there to stop it.
 
    ```bash
    MAKITA_LOCAL_MODEL='<LM Studio model ID>' python3 -B orchestrator.py --config config.example.toml
    ```
 
-   **As a Linux systemd user service** — Run these commands to start Makita in the background and check its status.
+   **As a Linux systemd user service** — Run these commands to start agentMakita in the background and check its status.
 
    ```bash
    systemd-run --user --unit=agentmakita-orchestrator --property=Restart=on-failure --property=RestartSec=3s \
@@ -120,22 +120,22 @@ flowchart LR
 
    Both commands use the same example settings and model ID for the orchestrator and its local workers. Keep the LM Studio server running.
 
-4. Send a prompt from the repository directory to the example configuration’s port, `8766`. If Makita is running in the foreground, use a second terminal.
+4. Send a prompt from the repository directory to the example configuration’s port, `8766`. If agentMakita is running in the foreground, use a second terminal.
 
    ```bash
    python3 -B send_a2a.py --config config.example.toml \
      'Fetch the public NWS point metadata at https://api.weather.gov/points/47.6062,-122.3321 and cite the source.'
    ```
 
-The systemd service survives closing the terminal. To stop it, run `systemctl --user stop agentmakita-orchestrator.service`. See [Run the Makita orchestrator](#run-the-makita-orchestrator) for using saved settings and [Restart Makita](#restart-makita) for applying changes.
+The systemd service survives closing the terminal. To stop it, run `systemctl --user stop agentmakita-orchestrator.service`. See [Run the agentMakita orchestrator](#run-the-agentmakita-orchestrator) for using saved settings and [Restart agentMakita](#restart-agentmakita) for applying changes.
 
 ## Full `config.toml` example
 
-Makita reads `~/.config/agentmakita/config.toml` by default. Copy [config.example.toml](config.example.toml) to get started, or pass `--config PATH` to use another file.
+agentMakita reads `~/.config/agentmakita/config.toml` by default. Copy [config.example.toml](config.example.toml) to get started, or pass `--config PATH` to use another file.
 
 | Table | Settings |
 | --- | --- |
-| `[a2a]` | `opa_port` sets the loopback OPA port for all Makita entry points. The default is `8181`. |
+| `[a2a]` | `opa_port` sets the loopback OPA port for all agentMakita entry points. The default is `8181`. |
 | `[orchestrator]` | `port` defaults to `8766`, `max_workers` defaults to `5`, and `model` selects the planner and synthesizer model. |
 | `[workers.defaults]` | `model` selects the default worker model. |
 | `[workers.slots."2"]` | `model` overrides the model for the second worker slot. Use any positive slot number within `max_workers`. |
@@ -146,7 +146,7 @@ Makita reads `~/.config/agentmakita/config.toml` by default. Copy [config.exampl
 
 Use the exact model ID reported by LM Studio. An explicit `--model` takes precedence over the entry point's configured model. The orchestrator also accepts `--worker-model MODEL` for the default worker model and `--worker SLOT:MODEL` for individual slots. An unset model falls back to `MAKITA_LOCAL_MODEL` and then `openai/gpt-oss-20b`.
 
-## Run the Makita orchestrator
+## Run the agentMakita orchestrator
 
 The orchestrator starts up to five worker processes per request by default. Set `max_workers` in TOML or pass `--max-workers 2` to change the limit. If the port is occupied, set `[orchestrator].port` in TOML or pass the same `--port` to the orchestrator and text client.
 
@@ -160,7 +160,7 @@ systemd-run --user --unit=agentmakita-orchestrator --property=Restart=on-failure
 
 The service survives terminal closure and restarts on failure while the user manager is running. Start it again after reboot. Keep [LM Studio](https://lmstudio.ai/) running for local agents.
 
-### Restart Makita
+### Restart agentMakita
 
 On Linux with a systemd user manager, run [the restart script](restart_makita.sh) from the repository root.
 
@@ -168,19 +168,19 @@ On Linux with a systemd user manager, run [the restart script](restart_makita.sh
 ./restart_makita.sh
 ```
 
-The script starts the LM Studio API on port `1234` using `lms.exe` or `lms`, restarting it if the API is already responding. It starts stopped OPA and Makita services, restarts running ones, and prints which action it takes for each component. It checks the local endpoints as they come up. The next request starts fresh orchestrator workers automatically.
+The script starts the LM Studio API on port `1234` using `lms.exe` or `lms`, restarting it if the API is already responding. It starts stopped OPA and agentMakita services, restarts running ones, and prints which action it takes for each component. It checks the local endpoints as they come up. The next request starts fresh orchestrator workers automatically.
 
-When a Makita user unit is missing, the script creates it as a transient unit and launches the corresponding listener with its saved configuration and the listener and OPA ports selected by the script. If a listener is already answering on that port outside its user unit, stop it in its original terminal before retrying.
+When an agentMakita user unit is missing, the script creates it as a transient unit and launches the corresponding listener with its saved configuration and the listener and OPA ports selected by the script. If a listener is already answering on that port outside its user unit, stop it in its original terminal before retrying.
 
-Watch the terminal for command stdout and stderr. At the end, the script prints the captured LM Studio server log and the OPA and Makita entries from the user journal. If that journal returns no entries, it checks the shared journal for the same user services and reports when neither query yields entries.
+Watch the terminal for command stdout and stderr. At the end, the script prints the captured LM Studio server log and the OPA and agentMakita entries from the user journal. If that journal returns no entries, it checks the shared journal for the same user services and reports when neither query yields entries.
 
 The script checks OPA on port `8181`, the orchestrator on `8766`, and the standalone listener on `8765`. Set `OPA_PORT`, `MAKITA_PORT`, or `MAKITA_STANDALONE_PORT` to match a custom setup. By default, the script manages OPA as `agentmakita-opa.service` and starts it with the repository policies if the unit is absent. Set `OPA_UNIT` if you already run OPA under a different systemd user unit. If OPA is running in a terminal, stop that instance before running the script. Set `LM_STUDIO_CLI` to select a specific CLI executable, or run `./restart_makita.sh --help` for the list of overrides.
 
 #### Restart individual listeners
 
-Restart the listener after changing Makita’s code or settings. If you started Makita in a terminal, press `Ctrl+C` in the terminal running `orchestrator.py` and run its launch command again. For example, from the repository directory with saved settings, run `python3 -B orchestrator.py`.
+Restart the listener after changing agentMakita’s code or settings. If you started agentMakita in a terminal, press `Ctrl+C` in the terminal running `orchestrator.py` and run its launch command again. For example, from the repository directory with saved settings, run `python3 -B orchestrator.py`.
 
-If you started Makita with the systemd command above, restart the user service and check its status.
+If you started agentMakita with the systemd command above, restart the user service and check its status.
 
 ```bash
 systemctl --user restart agentmakita-orchestrator.service
@@ -211,15 +211,15 @@ The answer goes to stdout and lookup diagnostics go to stderr.
 
 ## Permissions and sensitive data
 
-Keep credentials, private logs, personal data, and confidential material out of lookup URLs. Progress can show task text and findings in your terminal. Makita runs Codex with shell access, built-in web search, MCP, and other direct tools disabled. Local file inspection, system diagnostics, workspace edits, and cloud inference are unavailable in Makita.
+Keep credentials, private logs, personal data, and confidential material out of lookup URLs. Progress can show task text and findings in your terminal. agentMakita runs Codex with shell access, built-in web search, MCP, and other direct tools disabled. Local file inspection, system diagnostics, workspace edits, and cloud inference are unavailable in agentMakita.
 
 ### OPA authorization
 
 Edit [policies/makita.rego](policies/makita.rego) to control which public hosts, paths, and agent roles may use the broker. The supplied policy defaults to deny and allows workers and standalone invocations to fetch National Weather Service point metadata and grid forecasts. For a text-only deployment, use a policy that always denies. Run `opa check --strict policies` and restart OPA after editing the rules. Keep the decision at `data.makita.allow` and retain [the API access policy](policies/server.rego).
 
-The planner assigns public lookups to workers. A worker, synthesizer, standalone listener, or one-off invocation can propose up to two distinct URLs. Makita submits each action to `POST /v1/data/makita/allow` on the loopback OPA listener. Only an explicit Boolean `true` permits the GET. A denial, malformed response, timeout, or unavailable OPA blocks the fetch. Text-only answers can still run because they make no brokered requests. Use `--opa-port PORT` or `[a2a].opa_port` if OPA uses a different loopback port.
+The planner assigns public lookups to workers. A worker, synthesizer, standalone listener, or one-off invocation can propose up to two distinct URLs. agentMakita submits each action to `POST /v1/data/makita/allow` on the loopback OPA listener. Only an explicit Boolean `true` permits the GET. A denial, malformed response, timeout, or unavailable OPA blocks the fetch. Text-only answers can still run because they make no brokered requests. Use `--opa-port PORT` or `[a2a].opa_port` if OPA uses a different loopback port.
 
-OPA receives `run_id`, `invocation_id`, `action_id`, `role` (`worker`, `synthesizer`, or `standalone`), `tool` (`fetch_public_url`), `method` (`GET`), `resource` (`scheme`, `host`, `path`), and `expires_at_ns`. Makita shares a run ID across stages of a request, generates a fresh action ID for each attempted lookup, and reports the ID and outcome in diagnostics. The listener and OPA endpoint assume trusted local operators.
+OPA receives `run_id`, `invocation_id`, `action_id`, `role` (`worker`, `synthesizer`, or `standalone`), `tool` (`fetch_public_url`), `method` (`GET`), `resource` (`scheme`, `host`, `path`), and `expires_at_ns`. agentMakita shares a run ID across stages of a request, generates a fresh action ID for each attempted lookup, and reports the ID and outcome in diagnostics. The listener and OPA endpoint assume trusted local operators.
 
 The broker supports public HTTPS GET on port 443 with plain paths and returns up to 64 KiB of text or JSON. It verifies TLS and rejects nonpublic addresses, redirects, URL credentials, query strings, and fragments. The decision and fetch share a 12-second deadline.
 
