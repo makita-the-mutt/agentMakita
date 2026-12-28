@@ -1,6 +1,6 @@
 # agentMakita
 
-Makita runs Codex as an always-on agent or a one-off terminal command. Send a text prompt and the orchestrator can answer directly or delegate over A2A (Agent2Agent). Each agent can use a Codex-compatible model through [LM Studio](https://lmstudio.ai/) or an OpenAI cloud model. The starter configuration uses local inference.
+Makita runs Codex as an always-on agent or a one-off terminal command. The orchestrator delegates to multiple workers over A2A (Agent2Agent) by default. Each agent can use a Codex-compatible model through [LM Studio](https://lmstudio.ai/) or an OpenAI cloud model. The starter configuration uses local inference.
 
 ## Table of contents
 
@@ -10,9 +10,11 @@ Makita runs Codex as an always-on agent or a one-off terminal command. Send a te
 - [Full config.toml example](#full-configtoml-example)
   - [Model IDs and defaults](#model-ids-and-defaults)
 - [Run the Makita orchestrator](#run-the-makita-orchestrator)
+  - [Restart Makita](#restart-makita)
 - [A2A client and standalone agent](#a2a-client-and-standalone-agent)
 - [Run a one-off task](#run-a-one-off-task)
 - [Permissions and sensitive data](#permissions-and-sensitive-data)
+  - [A2A web search](#a2a-web-search)
   - [Confirm cloud use for each request](#confirm-cloud-use-for-each-request)
 - [Codex setup for one-off tasks](#codex-setup-for-one-off-tasks)
   - [LM Studio](#lm-studio)
@@ -74,7 +76,7 @@ flowchart LR
 | --- | --- | --- |
 | 1 | Terminal → Text client | You enter or pipe in a prompt. |
 | 2 | Text client ↔ Orchestrator | The client reads the Agent Card, asks for permission if any route uses OpenAI, then sends the A2A request. |
-| 3 | Orchestrator ↔ Codex | Codex plans the work or returns a direct answer. A direct answer skips to step 8. |
+| 3 | Orchestrator ↔ Codex | Codex plans two or more independent worker tasks by default, up to `max_workers`. If the limit is one, it plans one task. If you ask to skip delegation, it answers directly and skips to step 8. |
 | 4 | Orchestrator → Workers | The orchestrator starts workers on demand and sends each an A2A subtask. |
 | 5 | Workers ↔ Codex | Each worker runs its subtask with its configured model. |
 | 6 | Workers → Orchestrator | Workers return findings over A2A. The orchestrator stops each worker as it finishes. |
@@ -123,6 +125,9 @@ For a persistent all-local setup, set `model` to your exact model ID in both `[o
 This example runs the orchestrator, worker slot 1, and the default standalone agent through [LM Studio](https://lmstudio.ai/). Worker slot 2 and the named standalone agent `research` use OpenAI. Replace each placeholder with a model ID available to that route. To switch an A2A agent between local and cloud, change both its `mode` and its `model`.
 
 ```toml
+[a2a]
+web_search = "live"
+
 [orchestrator]
 port = 8766
 max_workers = 2
@@ -158,6 +163,7 @@ model = "<OpenAI model ID for one-off tasks>"
 
 | TOML table | What to set |
 | --- | --- |
+| `[a2a]` | `web_search` for the orchestrator, its workers, and standalone listeners. The default is `live`. See [A2A web search](#a2a-web-search). |
 | `[orchestrator]` | `mode` and `model` for planning and synthesis. `port` defaults to 8766, and `max_workers` defaults to 5. |
 | `[workers.defaults]` | Default `mode` and `model` for workers. The default mode is `local`, independent of the orchestrator. |
 | `[workers.slots."2"]` | `mode` and `model` for the second delegated task. Replace `"2"` to configure a different slot. Slots above the current `max_workers` are inactive. |
@@ -187,13 +193,22 @@ systemd-run --user --unit=agentmakita-orchestrator --property=Restart=on-failure
 
 The service survives terminal closure and restarts on failure while the user manager is running. Start it again after reboot. Keep [LM Studio](https://lmstudio.ai/) running for local agents.
 
+To try the mixed configuration, save the example TOML with valid model IDs and start or restart the orchestrator. Then run `python3 -B send_a2a.py "Suggest titles for a gardening guide and a baking guide."` and confirm cloud use if prompted.
+
+### Restart Makita
+
+Restart the listener after changing Makita’s code or settings. If you started Makita in a terminal, press `Ctrl+C` in the terminal running `orchestrator.py` and run the same launch command again. For example, from the repository directory with saved settings, run `python3 -B orchestrator.py`. If you started with the example config or other launch flags, use the same flags and environment variables.
+
+If you started Makita with the systemd command above, restart the user service and check its status.
+
 ```bash
-systemctl --user status agentmakita-orchestrator.service
 systemctl --user restart agentmakita-orchestrator.service
-systemctl --user stop agentmakita-orchestrator.service
+systemctl --user status agentmakita-orchestrator.service
 ```
 
-To try the mixed configuration, save the example TOML with valid model IDs and start or restart the orchestrator. Then run `python3 -B send_a2a.py "Delegate two tasks to suggest titles for a gardening guide and a baking guide."` and confirm cloud use if prompted.
+If the service is missing, run the `systemd-run` command above again. To stop the service, run `systemctl --user stop agentmakita-orchestrator.service`.
+
+If you run a standalone listener, press `Ctrl+C` in its terminal and rerun its `python3 -B a2a_server.py` command with the same flags. The next request starts fresh orchestrator workers automatically.
 
 ## A2A client and standalone agent
 
@@ -208,9 +223,9 @@ To run the standalone agent, start `python3 -B a2a_server.py` and send a prompt 
 From the project directory, run a task after [setting up Codex for the selected mode](#codex-setup-for-one-off-tasks).
 
 ```bash
-python3 run_agent.py local "Check CPU load, memory, and disk usage."
-python3 run_agent.py cloud "Draft a checklist for documenting a Python CLI."
-python3 run_agent.py auto "Draft a generic disk-usage troubleshooting checklist."
+python3 -B run_agent.py local "Check CPU load, memory, and disk usage."
+python3 -B run_agent.py cloud "Draft a checklist for documenting a Python CLI."
+python3 -B run_agent.py auto "Draft a generic disk-usage troubleshooting checklist."
 ```
 
 | Mode | Behavior |
@@ -221,9 +236,22 @@ python3 run_agent.py auto "Draft a generic disk-usage troubleshooting checklist.
 
 ## Permissions and sensitive data
 
-[AGENTS.md](AGENTS.md) tells Makita to leave system settings alone and keep sensitive information local. A2A runs use the read-only sandbox with web search disabled. One-off runs are read-only by default. Add `--edit` to a one-off run to allow project file changes.
+[AGENTS.md](AGENTS.md) tells Makita to leave system settings alone and keep sensitive information local. A2A runs use the read-only sandbox. One-off runs are read-only by default. Add `--edit` to a one-off run to allow project file changes.
 
-Keep credentials, private logs, personal data, and confidential material out of prompts you approve for cloud inference. Use all-local inference for private files and machine diagnostics. Progress can show task text and findings in your terminal.
+Keep credentials, private logs, personal data, and confidential material out of requests that use cloud inference or web search. Use all-local inference with web search disabled for private files and machine diagnostics. Progress can show task text and findings in your terminal.
+
+### A2A web search
+
+Makita requests Codex’s built-in live web search for A2A by default. Search queries may leave your machine even when inference is local. The selected model provider must support the built-in tool. An LM Studio connection that supports ordinary function calls may still be unable to run it. [Codex web search modes](https://developers.openai.com/codex/config-basic#web-search-mode) · [LM Studio tool use](https://lmstudio.ai/docs/developer/openai-compat/tools)
+
+To keep web search off, set this in your Makita `config.toml` and [restart the listener](#restart-makita).
+
+```toml
+[a2a]
+web_search = "disabled"
+```
+
+You can also launch either listener with `--web-search disabled` to override its config. The orchestrator passes the same setting to its workers for every request. Choose `cached` to use indexed results, which can be stale and still send queries to a search service. Use `live` for fresh public information when the provider supports it.
 
 ### Confirm cloud use for each request
 
@@ -231,7 +259,7 @@ The text client reads the running listener's Agent Card before sending the task.
 
 A cloud orchestrator can receive the original request and worker results. A cloud worker receives the subtask and any context the orchestrator includes. Keep credentials, private logs, confidential text, and personal data out of these requests.
 
-Cloud-enabled A2A routes use text-only Codex runs with shell, web search, and configured integrations disabled across the workflow. Use a current Codex CLI and a Codex home without a global `AGENTS.md` or `AGENTS.override.md` containing instructions. Makita checks for these files because Codex can load them separately from its user config. Use an all-local listener for machine diagnostics or private files.
+Cloud-enabled A2A routes disable shell tools and configured integrations across the workflow. Built-in web search follows the A2A setting above. Use a current Codex CLI and a Codex home without a global `AGENTS.md` or `AGENTS.override.md` containing instructions. Makita checks for these files because Codex can load them separately from its user config.
 
 ## Codex setup for one-off tasks
 
@@ -264,14 +292,14 @@ Install the privacy hooks once per clone, using a GitHub-provided noreply addres
 ```bash
 git config --local user.name '<public GitHub handle>'
 git config --local user.email '<GitHub noreply address>'
-python3 git_privacy.py install
+python3 -B git_privacy.py install
 ```
 
 The installer copies the guard into Git's local hooks directory. It refuses to overwrite a different hook or install alongside a custom hook path. When updating the guard, review any existing hooks before replacing them with the new version. Keep these hooks enabled in every clone that can push.
 
 The commit hook scans the index, including previously tracked and force-staged files. The commit message hook checks the message, and the push hook scans every commit reachable from each outgoing branch, including older snapshots and author and committer metadata. These checks run offline and report rule names without showing matched values. The allowed paths are listed in [git_privacy.py](git_privacy.py). Review a new path before adding it to the list.
 
-Before staging, review the files locally for personal or confidential material and scan them with `python3 git_privacy.py files README.md`, substituting the exact paths you intend to stage. Git writes content into its local object database as soon as you stage it. Stage files by explicit path, then review the exact staged diff, commit message, and destination before pushing. In a trusted terminal using local inference, run `git diff --cached --no-ext-diff --no-textconv`, `python3 git_privacy.py index`, and `python3 git_privacy.py history`. Automated patterns can miss confidential prose, identifiers, and encoded or unfamiliar secrets. Keep all such material outside the checkout. Git hooks run on this clone and can be bypassed by other clients. Use GitHub's repository push protection if it is available for the repository. [GitHub push protection](https://docs.github.com/en/code-security/concepts/secret-security/push-protection)
+Before staging, review the files locally for personal or confidential material and scan them with `python3 -B git_privacy.py files README.md`, substituting the exact paths you intend to stage. Git writes content into its local object database as soon as you stage it. Stage files by explicit path, then review the exact staged diff, commit message, and destination before pushing. In a trusted terminal using local inference, run `git diff --cached --no-ext-diff --no-textconv`, `python3 -B git_privacy.py index`, and `python3 -B git_privacy.py history`. Automated patterns can miss confidential prose, identifiers, and encoded or unfamiliar secrets. Keep all such material outside the checkout. Git hooks run on this clone and can be bypassed by other clients. Use GitHub's repository push protection if it is available for the repository. [GitHub push protection](https://docs.github.com/en/code-security/concepts/secret-security/push-protection)
 
 ### Codex during privacy review
 

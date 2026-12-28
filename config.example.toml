@@ -1,6 +1,9 @@
 # Copy to ~/.config/agentmakita/config.toml. Use model IDs available to you.
 # Omitted model settings use MAKITA_LOCAL_MODEL or MAKITA_CLOUD_MODEL.
 
+[a2a]
+web_search = "live"  # Use "disabled" to keep web search off.
+
 [orchestrator]
 port = 8766
 max_workers = 5

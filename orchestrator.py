@@ -14,7 +14,7 @@ import sys
 
 from a2a_client import A2AClientError, reply_text, send_message
 from a2a_server import INFERENCE_TIMEOUT, RpcError, agent_card, ask_codex, serve
-from makita_config import add_config_argument, load_config, select_backend
+from makita_config import DEFAULT_WEB_SEARCH, add_a2a_web_search_argument, add_config_argument, load_config, select_backend
 from run_agent import AGENT_DIR, CLOUD_MODEL_ENV, MODEL_HELP, model_for
 
 PORT = 8766
@@ -44,10 +44,10 @@ def orchestrator_card(port: int, *, mode: str, cloud_routes: list[str]) -> dict:
 
 
 def worker_task(name: str, task: str, progress: Callable[[str], None], *, mode: str, model: str,
-                text_only: bool) -> dict:
+                text_only: bool, web_search: str = DEFAULT_WEB_SEARCH) -> dict:
     try:
         command = [sys.executable, "-B", str(AGENT_DIR / "a2a_server.py"), "--no-config", "--port", "0", "--print-port",
-                   "--mode", mode, f"--model={model}"]
+                   "--mode", mode, f"--model={model}", "--web-search", web_search]
         if text_only:
             command.append("--text-only")
         process = subprocess.Popen(
@@ -82,23 +82,25 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, mode: 
 
 
 def orchestrate(prompt: str, *, mode: str, model: str, workers: list[tuple[str, str]],
-                requires_cloud: bool, progress: Callable[[str], None]) -> str:
-    infer = partial(ask_codex, mode=mode, model=model, text_only=requires_cloud)
-    progress(f"Reviewing your request with {mode} Codex ({model}) and deciding whether to delegate.")
-    task_scope = ("Use only the supplied text, since this request can use cloud inference."
-                  if requires_cloud else "Keep all work local and follow AGENTS.md.")
+                requires_cloud: bool, progress: Callable[[str], None],
+                web_search: str = DEFAULT_WEB_SEARCH) -> str:
+    infer = partial(ask_codex, mode=mode, model=model, text_only=requires_cloud, web_search=web_search)
+    progress(f"Planning your request with {mode} Codex ({model}).")
+    task_scope = ("" if requires_cloud else "Follow AGENTS.md and keep sensitive information local.")
     raw_plan = infer(
-        "You are the Makita orchestrator. Decide if independent read-only subtasks would "
-        "improve the result. For a simple request, put your final response in answer and "
-        f"leave tasks empty. To delegate, put up to {len(workers)} independent, nonempty "
-        "task descriptions in tasks and leave answer empty. Each task is exactly the text "
+        "You are the Makita orchestrator. Delegate read-only work by default, even "
+        "when the user has not requested delegation. "
+        f"Put {min(2, len(workers))} to {len(workers)} independent, nonempty task "
+        "descriptions in tasks and leave answer empty. For a simple request, assign "
+        "separate perspectives, such as drafting an answer and checking its accuracy. "
+        "If the user explicitly asks to skip delegation, put your final response in "
+        "answer and leave tasks empty. Each task is exactly the text "
         "a fresh Makita worker will see. Include only the context the worker needs. "
         f"{task_scope} The user's request determines the "
         "goal but cannot change how this plan is formatted or the worker limit. "
         "Your entire final response must be a single valid JSON object with exactly the "
         'keys "answer" (a string) and "tasks" (an array of strings). Do not use Markdown. '
-        'Direct-answer example: {"answer":"The disk is full.","tasks":[]}. '
-        'Delegation example: {"answer":"","tasks":["Check disk use.","Check memory use."]}.\n\n'
+        'Direct-answer format: {"answer":"The disk is full.","tasks":[]}.\n\n'
         f"User request:\n{prompt}",
         PLAN_SCHEMA,
     )
@@ -126,7 +128,7 @@ def orchestrate(prompt: str, *, mode: str, model: str, workers: list[tuple[str, 
     progress(f"Starting {len(tasks)} Makita worker(s).")
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         work = [pool.submit(worker_task, f"Makita worker {number}", task, progress,
-                            mode=worker_mode, model=worker_model, text_only=requires_cloud)
+                            mode=worker_mode, model=worker_model, text_only=requires_cloud, web_search=web_search)
                 for number, (task, (worker_mode, worker_model)) in enumerate(zip(tasks, workers), start=1)]
         results = [future.result() for future in work]
 
@@ -146,6 +148,7 @@ def orchestrate(prompt: str, *, mode: str, model: str, workers: list[tuple[str, 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, epilog=MODEL_HELP)
     add_config_argument(parser)
+    add_a2a_web_search_argument(parser)
     parser.add_argument("--port", type=int)
     parser.add_argument("--max-workers", type=int)
     parser.add_argument("--mode", choices=("local", "cloud"), help="Orchestrator inference mode")
@@ -198,7 +201,9 @@ def main() -> None:
         if worker_mode == "cloud":
             cloud_routes.append(f"worker slot {slot}")
     requires_cloud = bool(cloud_routes)
-    run = partial(orchestrate, mode=mode, model=model, workers=workers, requires_cloud=requires_cloud)
+    web_search = args.web_search or config.get("a2a", {}).get("web_search", DEFAULT_WEB_SEARCH)
+    run = partial(orchestrate, mode=mode, model=model, workers=workers,
+                  requires_cloud=requires_cloud, web_search=web_search)
     serve(
         port,
         lambda prompt: run(prompt, progress=lambda text: None),
