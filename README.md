@@ -1,6 +1,6 @@
 # agentMakita
 
-Makita runs Codex as an always-on agent or a one-off terminal command. The orchestrator delegates to multiple workers over A2A (Agent2Agent) by default. The starter configuration uses [LM Studio](https://lmstudio.ai/) and standard A2A access, which uses Codex's existing shell and web search controls. You can also opt into Open Policy Agent (OPA) for all-local A2A workflows. In OPA mode, Makita gives each brokered HTTPS action a short-lived identity and gets a policy decision before making the request. Standard mode supports both local and OpenAI cloud inference.
+Makita runs [Codex](https://en.wikipedia.org/wiki/OpenAI_Codex) as an always-on agent or a one-off terminal command. The orchestrator delegates to multiple workers over [A2A (Agent2Agent)](https://en.wikipedia.org/wiki/Agent2Agent) by default. The starter configuration uses [LM Studio](https://lmstudio.ai/) and standard A2A access, which uses Codex's existing shell and web search controls. You can also opt into [Open Policy Agent (OPA)](https://en.wikipedia.org/wiki/Cloud_Native_Computing_Foundation#Projects) for all-local A2A workflows. In OPA mode, Makita gives each brokered HTTPS action a short-lived identity and gets a policy decision before making the request. Standard mode supports both local and [OpenAI](https://en.wikipedia.org/wiki/OpenAI) cloud inference.
 
 ## Table of contents
 
@@ -402,7 +402,7 @@ For either listener, remove every `--allow-network-domain` flag from its launch 
 
 ### OPA authorization for A2A
 
-OPA mode uses the same Codex CLI with an LM Studio model that can return structured JSON through the Responses API. Codex runs with its shell, built-in web search, and MCP servers disabled. Codex proposes a public HTTPS URL in its response, then Makita checks OPA and performs the GET if allowed. Each planning, worker, synthesis, or standalone invocation can attempt up to two lookups. The main listener applies the same policy mode to planning, workers, and synthesis. A standalone listener can use the same broker. One-off tasks continue to use their own Codex settings.
+OPA mode uses the same Codex CLI with an LM Studio model that can return structured JSON through the Responses API. Codex runs with its shell, built-in web search, and MCP servers disabled. The planner assigns public lookups to workers. For worker, synthesis, and standalone invocations, Codex can propose up to two public HTTPS URLs. Makita checks OPA for each request and performs the GET if allowed. One-off tasks continue to use their own Codex settings.
 
 #### Start OPA and Makita
 
@@ -441,7 +441,7 @@ OPA mode uses the same Codex CLI with an LM Studio model that can return structu
 
 The [example Rego policy](policies/makita.rego) allows workers and standalone agents to read National Weather Service point metadata and grid forecasts. All other actions are denied by default. Edit the rules to allow the hosts, paths, and roles your workflow needs, then run `opa check --strict policies` and restart OPA to load the changes. Keep the rule at `data.makita.allow` and keep [the API access policy](policies/server.rego) when loading your own rules. OPA's decision endpoint is `POST /v1/data/makita/allow` on the local OPA listener. [OPA Data API](https://www.openpolicyagent.org/docs/rest-api)
 
-The broker supplies `run_id`, `invocation_id`, `action_id`, `role` (`planner`, `worker`, `synthesizer`, or `standalone`), `tool` (`fetch_public_url`), `method` (`GET`), `resource` (`scheme`, `host`, `path`), and `expires_at_ns`. It generates these identities in Makita and shares the run ID across the stages of a request. A decision applies to just one request and cannot be reused. The broker enforces a 12-second deadline for the decision and request together. Missing, malformed, or unavailable decisions block the request. These are Makita-generated action identities for a trusted local host. The A2A entry point and OPA listener assume trusted local operators, and enterprise caller authentication or external credential issuance would need its own integration.
+The broker supplies `run_id`, `invocation_id`, `action_id`, `role` (`worker`, `synthesizer`, or `standalone`), `tool` (`fetch_public_url`), `method` (`GET`), `resource` (`scheme`, `host`, `path`), and `expires_at_ns`. It generates these identities in Makita and shares the run ID across the stages of a request. A decision applies to just one request and cannot be reused. The broker enforces a 12-second deadline for the decision and request together. Missing, malformed, or unavailable decisions block the request. These are Makita-generated action identities for a trusted local host. The A2A entry point and OPA listener assume trusted local operators, and enterprise caller authentication or external credential issuance would need its own integration.
 
 The broker accepts public hostnames and plain paths over HTTPS on port 443. It validates TLS and rejects nonpublic addresses, redirects, URL credentials, query strings, and fragments. Add only public routes with no personal or sensitive values in their paths. A successful response can contain up to 64 KiB of text or JSON.
 

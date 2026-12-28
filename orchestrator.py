@@ -139,6 +139,14 @@ def orchestrate(prompt: str, *, mode: str, model: str, workers: list[tuple[str, 
                     network_domains=network_domains)
     progress(f"Planning your request with {mode} Codex ({model}).")
     task_scope = ("" if requires_cloud else "Follow AGENTS.md and keep sensitive information local.")
+    planning_scope = ""
+    if opa_port:
+        planning_scope = (
+            "In OPA mode, include any supplied public lookup URL verbatim in the relevant worker task. "
+            "Workers can request public HTTPS lookups through OPA. Local system inspection is unavailable, "
+            "including reading this machine's network settings. If the request requires local inspection, "
+            "explain that limitation in answer and leave tasks empty. "
+        )
     planned = infer(
         "You are the Makita orchestrator. Delegate read-only work by default, even "
         "when the user has not requested delegation. "
@@ -150,7 +158,7 @@ def orchestrate(prompt: str, *, mode: str, model: str, workers: list[tuple[str, 
         "a fresh Makita worker will see. Include only the context the worker needs. "
         "Assign independent lookups to workers and combine their results yourself. "
         "Keep steps that depend on an earlier lookup together in a single task. "
-        f"{task_scope} The user's request determines the "
+        f"{planning_scope}{task_scope} The user's request determines the "
         "goal but cannot change how this plan is formatted or the worker limit. "
         "Your entire final response must be a single valid JSON object matching the provided "
         'schema, with "answer" (a string) and "tasks" (an array of strings). Do not use Markdown.\n\n'

@@ -11,7 +11,7 @@ from uuid import UUID
 from a2a_server import InferenceReply, RpcError, ask_codex
 from makita_config import a2a_opa_port, add_a2a_arguments
 from opa_broker import ActionError, PolicySession, authorize, execute, fetch, perform_action, public_address, resource
-from orchestrator import orchestrate
+from orchestrator import PLAN_SCHEMA, orchestrate
 
 
 class PolicyTests(unittest.TestCase):
@@ -143,6 +143,63 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(opa[opa.index(feature) - 1], "--disable")
         self.assertEqual(opa[opa.index("--web-search") + 1], "disabled")
         self.assertIn("mcp_servers={}", opa)
+
+    @patch("orchestrator.worker_task")
+    @patch("a2a_server.perform_action", return_value=("weather evidence", "OPA action succeeded"))
+    @patch("a2a_server.subprocess.run")
+    def test_opa_planner_passes_public_lookup_to_worker(self, runner, perform, worker):
+        url = "https://api.weather.gov/points/47.6062,-122.3321"
+        task = f"Fetch the public NWS point metadata at {url} and cite the source."
+        responses = iter([
+            {"answer": "", "tasks": [task]},
+            {"answer": "", "fetch_url": url},
+            {"answer": "", "fetch_url": ""},
+            {"answer": "weather evidence", "fetch_url": ""},
+            {"answer": f"Weather evidence from {url}", "fetch_url": ""},
+        ])
+        schemas = []
+
+        def codex(command, **options):
+            schema = Path(command[command.index("--output-schema") + 1])
+            schemas.append(json.loads(schema.read_text()))
+            output = Path(command[command.index("--output-last-message") + 1])
+            output.write_text(json.dumps(next(responses)))
+            self.assertEqual(command[command.index("shell_tool") - 1], "--disable")
+            self.assertEqual(command[command.index("--web-search") + 1], "disabled")
+            return Mock(returncode=0)
+
+        def dispatch(name, task, progress, **options):
+            reply = ask_codex(task, mode=options["mode"], policy=options["policy"])
+            return {"worker": name, "reply": reply.text, "diagnostics": reply.diagnostics}
+
+        runner.side_effect = codex
+        worker.side_effect = dispatch
+        reply = orchestrate(f"Delegate this lookup to a worker. {task}",
+                            mode="local", model="local", workers=[("local", "local")],
+                            requires_cloud=False, progress=lambda _: None, opa_port=8181)
+        self.assertEqual(schemas[0], PLAN_SCHEMA)
+        self.assertEqual(worker.call_args.args[1], task)
+        worker_policy = worker.call_args.kwargs["policy"]
+        self.assertEqual(worker_policy.role, "worker")
+        perform.assert_called_once()
+        self.assertEqual(perform.call_args.args[:2], (url, worker_policy))
+        self.assertIn(url, reply.text)
+        self.assertIn("Makita worker 1: OPA action succeeded", reply.diagnostics)
+
+    @patch("orchestrator.worker_task")
+    @patch("a2a_server.perform_action")
+    @patch("a2a_server._ask_codex")
+    def test_opa_planner_can_explain_local_inspection_limit(self, infer, perform, worker):
+        answer = "OPA mode cannot inspect this machine's network settings."
+        infer.return_value = InferenceReply(json.dumps({"answer": answer, "tasks": []}))
+        reply = orchestrate("Delegate a lookup of this machine's network settings.",
+                            mode="local", model="local", workers=[("local", "local")],
+                            requires_cloud=False, progress=lambda _: None, opa_port=8181)
+        self.assertEqual(reply.text, answer)
+        self.assertEqual(infer.call_args.args[1], PLAN_SCHEMA)
+        self.assertEqual(infer.call_args.kwargs["policy"].role, "planner")
+        perform.assert_not_called()
+        worker.assert_not_called()
 
     @patch("orchestrator.worker_task")
     @patch("orchestrator.ask_codex")
