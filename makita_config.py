@@ -9,6 +9,8 @@ import tomllib
 CONFIG_PATH = Path.home() / ".config" / "agentmakita" / "config.toml"
 DEFAULT_WEB_SEARCH = "live"
 WEB_SEARCH_MODES = ("live", "cached", "disabled")
+ACCESS_MODES = ("standard", "opa")
+DEFAULT_OPA_PORT = 8181
 DEFAULT_SHELL_NETWORK_DOMAINS = (
     "query1.finance.yahoo.com",
     "query2.finance.yahoo.com",
@@ -26,10 +28,28 @@ def add_config_argument(parser: ArgumentParser) -> None:
 
 
 def add_a2a_arguments(parser: ArgumentParser) -> None:
+    parser.add_argument("--access-mode", choices=ACCESS_MODES, help="A2A tool access mode (default: standard)")
+    parser.add_argument("--opa-port", type=int, help="Local OPA listener port (default: 8181)")
     parser.add_argument("--web-search", choices=WEB_SEARCH_MODES, help="A2A web search mode (default: live)")
     parser.add_argument("--allow-network-domain", action="append", metavar="DOMAIN",
                         help="Allow local A2A shell lookups to an exact host, or use '*' alone for all public "
                              "domains. CLI values replace the saved list.")
+
+
+def a2a_opa_port(parser: ArgumentParser, args: Namespace, config: dict, *, text_only: bool) -> int | None:
+    settings = config.get("a2a", {})
+    if (args.access_mode or settings.get("access_mode", "standard")) == "standard":
+        if args.opa_port is not None:
+            parser.error("--opa-port requires OPA mode.")
+        return None
+    if text_only:
+        parser.error("OPA mode requires all-local A2A inference without --text-only.")
+    if args.web_search not in (None, "disabled") or args.allow_network_domain is not None:
+        parser.error("OPA mode disables built-in search and shell networking. Configure tool access in Rego.")
+    port = settings.get("opa_port", DEFAULT_OPA_PORT) if args.opa_port is None else args.opa_port
+    if not 1 <= port <= 65535:
+        parser.error("--opa-port must be from 1 through 65535.")
+    return port
 
 
 def a2a_network_domains(parser: ArgumentParser, args: Namespace, config: dict) -> tuple[str, ...]:
@@ -80,7 +100,12 @@ def backend(value: object, name: str, *extra: str, with_mode: bool = True) -> No
 
 def validate(config: dict) -> None:
     table(config, "config", {"a2a", "orchestrator", "workers", "standalone", "one_off"})
-    a2a = table(config.get("a2a", {}), "a2a", {"web_search", "shell_network_domains"})
+    a2a = table(config.get("a2a", {}), "a2a", {"web_search", "shell_network_domains", "access_mode", "opa_port"})
+    if a2a.get("access_mode", "standard") not in ACCESS_MODES:
+        raise ValueError("a2a.access_mode must be standard or opa")
+    port = a2a.get("opa_port", DEFAULT_OPA_PORT)
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError("a2a.opa_port must be an integer from 1 through 65535")
     if a2a.get("web_search", DEFAULT_WEB_SEARCH) not in WEB_SEARCH_MODES:
         raise ValueError("a2a.web_search must be live, cached, or disabled")
     validate_network_domains(a2a.get("shell_network_domains", []))

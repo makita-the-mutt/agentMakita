@@ -1,6 +1,6 @@
 # agentMakita
 
-Makita runs Codex as an always-on agent or a one-off terminal command. The orchestrator delegates to multiple workers over A2A (Agent2Agent) by default. Each agent can use a Codex-compatible model through [LM Studio](https://lmstudio.ai/) or an OpenAI cloud model. The starter configuration uses local inference.
+Makita runs Codex as an always-on agent or a one-off terminal command. The orchestrator delegates to multiple workers over A2A (Agent2Agent) by default. The starter configuration uses [LM Studio](https://lmstudio.ai/) and standard A2A access, which uses Codex's existing shell and web search controls. You can also opt into Open Policy Agent (OPA) for all-local A2A workflows. In OPA mode, Makita gives each brokered HTTPS action a short-lived identity and gets a policy decision before making the request. Standard mode supports both local and OpenAI cloud inference.
 
 ## Table of contents
 
@@ -17,6 +17,7 @@ Makita runs Codex as an always-on agent or a one-off terminal command. The orche
   - [A2A web search](#a2a-web-search)
   - [Local A2A network access](#local-a2a-network-access)
   - [Lock down A2A network access](#lock-down-a2a-network-access)
+  - [OPA authorization for A2A](#opa-authorization-for-a2a)
   - [Confirm cloud use for each request](#confirm-cloud-use-for-each-request)
 - [Codex setup for one-off tasks](#codex-setup-for-one-off-tasks)
   - [LM Studio](#lm-studio)
@@ -26,7 +27,7 @@ Makita runs Codex as an always-on agent or a one-off terminal command. The orche
 
 ## Workflow and architecture
 
-The agents and Codex CLI run on your computer. A2A messages travel over loopback. Each agent's model settings determine whether Codex sends inference input to [LM Studio](https://lmstudio.ai/) or OpenAI.
+The agents and Codex CLI run on your computer, and A2A messages travel over loopback. The A2A listener selects one tool-access mode for the whole workflow, including its workers.
 
 ```mermaid
 ---
@@ -46,7 +47,10 @@ flowchart LR
         workers["Worker agents<br/>a2a_server.py · up to 5 by default"]
         standalone["Standalone agent<br/>a2a_server.py · :8765"]
         launcher["One-off launcher<br/>run_agent.py"]
-        codex["Local Codex CLI<br/>Sandboxed tools"]
+        codex["Local Codex CLI"]
+        standard["Standard A2A access<br/>Codex shell sandbox and search settings"]
+        broker["OPA A2A access · local models only<br/>Makita action broker · one identity per action"]
+        opa["Open Policy Agent · 127.0.0.1:8181<br/>Rego allow or deny decision"]
 
         subgraph lmstudio["LM Studio"]
             inference["localhost:1234/v1<br/>Configured local model"]
@@ -63,13 +67,19 @@ flowchart LR
         standalone <--> codex
         terminal <--> launcher
         launcher <--> codex
+        codex -->|"A2A · standard mode (default)"| standard
+        codex -->|"A2A · structured lookup request (OPA opt-in)"| broker
+        broker <-->|"Evaluate each action"| opa
     end
 
     subgraph cloud["OpenAI cloud"]
         openai["OpenAI model"]
     end
 
-    codex <-->|"Cloud inference<br/>for selected agents"| openai
+    public_web["Public web"]
+    standard -->|"Configured shell lookups or built-in search"| public_web
+    broker -->|"Approved HTTPS GET"| public_web
+    codex <-->|"Cloud inference<br/>standard A2A or one-off"| openai
 ```
 
 ### Request flows
@@ -94,7 +104,7 @@ flowchart LR
 
 ## Getting started
 
-Run your first task locally using the included `config.example.toml`.
+Run your first task locally in standard mode using the included `config.example.toml`. For per-action authorization, see [OPA authorization for A2A](#opa-authorization-for-a2a) after getting the standard setup running.
 
 1. Make sure Python 3.11 or newer and the Codex CLI are on your `PATH`. In [LM Studio](https://lmstudio.ai/docs/integrations/codex), load a model that supports the Responses API, start the local server on port `1234`, and copy the exact model ID from `curl -fsS http://localhost:1234/v1/models`. Choose a model with tool-calling support if your tasks use tools.
 2. From the repository directory, choose one way to start the orchestrator. If Makita is already running, [stop the existing listener](#restart-makita) before switching launch methods so the new instance can use port `8766`. In either command, replace `<LM Studio model ID>` with the exact ID you copied.
@@ -141,6 +151,7 @@ This example runs the orchestrator, worker slot 1, and the default standalone ag
 
 ```toml
 [a2a]
+access_mode = "standard"
 web_search = "live"  # Search across domains when supported by the provider.
 # To restrict all lookups to listed hosts, set web_search = "disabled" above and uncomment this list.
 # shell_network_domains = ["api.weather.gov"]
@@ -180,7 +191,7 @@ model = "<OpenAI model ID for one-off tasks>"
 
 | TOML table | What to set |
 | --- | --- |
-| `[a2a]` | `web_search` defaults to `live`. `shell_network_domains` replaces the built-in host list for local A2A shell lookups. See [A2A web search](#a2a-web-search) and [Local A2A network access](#local-a2a-network-access). |
+| `[a2a]` | `access_mode` defaults to `standard`, which uses `web_search` and `shell_network_domains`. Select `opa` for per-action authorization and optionally set `opa_port` (default `8181`). See [A2A web search](#a2a-web-search), [Local A2A network access](#local-a2a-network-access), and [OPA authorization for A2A](#opa-authorization-for-a2a). |
 | `[orchestrator]` | `mode` and `model` for planning and synthesis. `port` defaults to 8766, and `max_workers` defaults to 5. |
 | `[workers.defaults]` | Default `mode` and `model` for workers. The default mode is `local`, independent of the orchestrator. |
 | `[workers.slots."2"]` | `mode` and `model` for the second delegated task. Replace `"2"` to configure a different slot. Slots above the current `max_workers` are inactive. |
@@ -258,6 +269,8 @@ python3 -B run_agent.py auto "Draft a generic disk-usage troubleshooting checkli
 Keep credentials, private logs, personal data, and confidential material out of requests that use cloud inference, web search, or shell network access. For private files and machine diagnostics, use the [all-local configuration with both lookup paths disabled](#lock-down-a2a-network-access). Progress can show task text and findings in your terminal.
 
 ### A2A web search
+
+This section and the shell network settings below apply to standard A2A mode. Use `access_mode = "standard"` in the existing `[a2a]` table or launch with `--access-mode standard` to select it explicitly.
 
 Makita’s default `web_search = "live"` lets Codex search across domains when the selected model provider supports the built-in search tool. Omit the setting to use this default, or pass `--web-search live` to override saved settings for one launch. Search queries may leave your machine even when inference is local. An LM Studio connection that supports ordinary function calls may still be unable to run built-in search. [Codex web search modes](https://developers.openai.com/codex/config-basic#web-search-mode) · [LM Studio tool use](https://lmstudio.ai/docs/developer/openai-compat/tools)
 
@@ -386,6 +399,53 @@ Remove any cloud overrides under `[workers.slots]` or set those slots to local w
 For either listener, remove every `--allow-network-domain` flag from its launch command so the empty saved list takes effect. Remove any `--web-search live` or `--web-search cached` override. You can use `--web-search disabled` to explicitly disable provider search at launch. If you use `--config PATH`, edit that file.
 
 [Restart each affected listener](#restart-makita) to apply the changes. For a terminal launch, press `Ctrl+C` and rerun the launch command with the updated flags. For the systemd user service, run `systemctl --user restart agentmakita-orchestrator.service` after saving the settings. If you originally passed override flags to the transient unit, stop it and recreate it with the updated launch command.
+
+### OPA authorization for A2A
+
+OPA mode uses the same Codex CLI with an LM Studio model that can return structured JSON through the Responses API. Codex runs with its shell, built-in web search, and MCP servers disabled. Codex proposes a public HTTPS URL in its response, then Makita checks OPA and performs the GET if allowed. Each planning, worker, synthesis, or standalone invocation can attempt up to two lookups. The main listener applies the same policy mode to planning, workers, and synthesis. A standalone listener can use the same broker. One-off tasks continue to use their own Codex settings.
+
+#### Start OPA and Makita
+
+1. Make sure OPA 1.x is available on your `PATH`. From the repository directory, check the included policies, then start OPA in its own terminal. The API policy permits health checks and decision requests and denies policy management over HTTP. Keep the listener bound to loopback. [OPA installation](https://www.openpolicyagent.org/docs#running-opa)
+
+   ```bash
+   opa check --strict policies
+   opa run --server --addr=127.0.0.1:8181 --authorization=basic policies
+   ```
+
+2. Keep LM Studio running. Stop the existing Makita listener if it owns the intended port. Launch the orchestrator from another terminal with your model ID. The starter config uses local inference for the orchestrator and all workers.
+
+   ```bash
+   MAKITA_LOCAL_MODEL='<LM Studio model ID>' python3 -B orchestrator.py \
+     --config config.example.toml --access-mode opa
+   ```
+
+   For a saved setup, set the following in the **existing** `[a2a]` section of `~/.config/agentmakita/config.toml` or your selected config file. Set the orchestrator and every configured worker to local as in [Getting started](#getting-started). If port 8181 is in use, change the OPA bind address and `opa_port` to the same free port. For a one-launch override use `--opa-port PORT`.
+
+   ```toml
+   [a2a]
+   access_mode = "opa"
+   opa_port = 8181
+   ```
+
+   [Restart Makita](#restart-makita) to apply saved changes. If your user service specifies `--config`, edit that file. A launch flag such as `--access-mode standard` takes precedence over the file. Remove `--allow-network-domain`, `--web-search live`, and `--web-search cached` flags when switching to OPA. Saved `shell_network_domains` and `web_search` settings apply in standard mode. For a standalone agent, launch `python3 -B a2a_server.py --access-mode opa` with a local agent configuration and send requests with `send_a2a.py --port 8765`.
+
+3. Try an endpoint included in the example policy. Each attempted lookup returns an action ID and the actual outcome in the A2A diagnostics.
+
+   ```bash
+   python3 -B send_a2a.py --port 8766 \
+     'Look up the public NWS point metadata at https://api.weather.gov/points/47.6062,-122.3321 and cite the source.'
+   ```
+
+#### Change or integrate the policy
+
+The [example Rego policy](policies/makita.rego) allows workers and standalone agents to read National Weather Service point metadata and grid forecasts. All other actions are denied by default. Edit the rules to allow the hosts, paths, and roles your workflow needs, then run `opa check --strict policies` and restart OPA to load the changes. Keep the rule at `data.makita.allow` and keep [the API access policy](policies/server.rego) when loading your own rules. OPA's decision endpoint is `POST /v1/data/makita/allow` on the local OPA listener. [OPA Data API](https://www.openpolicyagent.org/docs/rest-api)
+
+The broker supplies `run_id`, `invocation_id`, `action_id`, `role` (`planner`, `worker`, `synthesizer`, or `standalone`), `tool` (`fetch_public_url`), `method` (`GET`), `resource` (`scheme`, `host`, `path`), and `expires_at_ns`. It generates these identities in Makita and shares the run ID across the stages of a request. A decision applies to just one request and cannot be reused. The broker enforces a 12-second deadline for the decision and request together. Missing, malformed, or unavailable decisions block the request. These are Makita-generated action identities for a trusted local host. The A2A entry point and OPA listener assume trusted local operators, and enterprise caller authentication or external credential issuance would need its own integration.
+
+The broker accepts public hostnames and plain paths over HTTPS on port 443. It validates TLS and rejects nonpublic addresses, redirects, URL credentials, query strings, and fragments. Add only public routes with no personal or sensitive values in their paths. A successful response can contain up to 64 KiB of text or JSON.
+
+To switch back, set `access_mode = "standard"` and restart the listener, or launch with `--access-mode standard`. Standard mode then uses the saved `web_search` and `shell_network_domains` settings. Stop OPA when no listener uses it.
 
 ### Confirm cloud use for each request
 

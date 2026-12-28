@@ -13,7 +13,8 @@ import sys
 PUBLIC_PATHS = {
     b".gitignore", b"AGENTS.md", b"README.md", b"a2a_client.py",
     b"a2a_server.py", b"config.example.toml", b"git_privacy.py", b"makita_config.py", b"orchestrator.py",
-    b"run_agent.py", b"send_a2a.py",
+    b"opa_broker.py", b"policies/makita.rego", b"policies/server.rego", b"run_agent.py", b"send_a2a.py",
+    b"tests/test_opa.py",
 }
 HOOKS = ("pre-commit", "commit-msg", "pre-push")
 MAX_BYTES = 512 * 1024

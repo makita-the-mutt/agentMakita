@@ -2,6 +2,9 @@
 # Omitted model settings use MAKITA_LOCAL_MODEL or MAKITA_CLOUD_MODEL.
 
 [a2a]
+access_mode = "standard"  # Use "opa" for all-local, per-action authorization (see README).
+# opa_port = 8181  # Loopback OPA port. Used only in OPA mode.
+# The remaining [a2a] settings govern web access in standard mode.
 web_search = "live"  # Built-in search across domains when supported by the provider.
 
 # Local A2A prefers shell curl for known public HTTPS endpoints within its configured scope.

@@ -1,0 +1,179 @@
+"""Authorize and execute a single public HTTPS action."""
+
+import argparse
+from dataclasses import dataclass
+from http.client import HTTPConnection, HTTPSConnection, HTTPException
+import ipaddress
+import json
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import time
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from makita_config import DOMAIN
+
+
+TOOL = "fetch_public_url"
+ACTION_SECONDS = 12
+MAX_BODY = 64 * 1024
+PUBLIC_PATH = re.compile(r"/[a-zA-Z0-9._~,/+-]*")
+IPV6_UNICAST = ipaddress.IPv6Network("2000::/3")
+
+
+@dataclass(frozen=True)
+class PolicySession:
+    port: int
+    run_id: str
+    role: str
+
+
+class ActionError(Exception):
+    pass
+
+
+def resource(url: object) -> dict:
+    if not isinstance(url, str) or len(url) > 2048 or not url.startswith("https://"):
+        raise ActionError("Use a public HTTPS URL.")
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        raise ActionError("Invalid HTTPS URL.") from None
+    host = parts.hostname
+    path = parts.path or "/"
+    if (not host or not DOMAIN.fullmatch(host) or len(host) > 253
+            or parts.netloc.lower() != host
+            or not PUBLIC_PATH.fullmatch(path) or "//" in path
+            or any(segment in {".", ".."} for segment in path.split("/"))
+            or url != f"https://{parts.netloc}{parts.path}"):
+        raise ActionError("Use a hostname and plain path without credentials, ports, queries, or fragments.")
+    return {"scheme": "https", "host": host, "path": path}
+
+
+def authorize(port: int, action: dict) -> None:
+    connection = HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        connection.request("POST", "/v1/data/makita/allow", json.dumps({"input": action}),
+                           {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise ActionError(f"OPA decision endpoint returned HTTP {response.status}.")
+        body = response.read(MAX_BODY + 1)
+        if len(body) > MAX_BODY:
+            raise ActionError("OPA decision exceeded 64 KiB.")
+        decision = json.loads(body)
+    except (OSError, HTTPException, ValueError, RecursionError):
+        raise ActionError("OPA decision unavailable or invalid. Check the local OPA service and policy.") from None
+    finally:
+        connection.close()
+    if not isinstance(decision, dict) or type(decision.get("result")) is not bool:
+        raise ActionError("OPA did not return a boolean decision. Check that data.makita.allow is loaded.")
+    if not decision["result"]:
+        raise ActionError("OPA denied this action.")
+
+
+def public_address(address: tuple) -> bool:
+    ip = ipaddress.ip_address(address[0])
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.scope_id or (len(address) > 3 and address[3]):
+            return False
+        if ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        elif ip not in IPV6_UNICAST or ip.sixtofour or ip.teredo:
+            return False
+    return ip.is_global and not (ip.is_multicast or ip.is_reserved)
+
+
+def fetch(target: dict) -> str:
+    host = target["host"]
+    try:
+        addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+    except socket.gaierror:
+        raise ActionError("Public HTTPS hostname resolution failed.") from None
+    if not addresses or any(not public_address(address) for _, _, _, _, address in addresses):
+        raise ActionError("The hostname did not resolve exclusively to public addresses.")
+
+    def connect(_address, timeout, _source_address):
+        # Connect to a vetted address directly. HTTPSConnection still verifies TLS for host.
+        for family, kind, protocol, _, address in addresses:
+            connection = socket.socket(family, kind, protocol)
+            try:
+                connection.settimeout(timeout)
+                connection.connect(address)
+                return connection
+            except OSError:
+                connection.close()
+        raise OSError("connection failed")
+
+    connection = HTTPSConnection(host, timeout=5)
+    connection._create_connection = connect
+    try:
+        connection.request("GET", target["path"], headers={"User-Agent": "agentMakita/OPA",
+                                                           "Accept": "application/json, text/*"})
+        response = connection.getresponse()
+        if not 200 <= response.status < 300:
+            raise ActionError(f"Public endpoint returned HTTP {response.status}.")
+        content_type = response.headers.get_content_type()
+        if not (content_type.startswith("text/") or content_type == "application/json"
+                or content_type.endswith("+json")):
+            raise ActionError("The public endpoint did not return text or JSON.")
+        data = response.read(MAX_BODY + 1)
+        if len(data) > MAX_BODY:
+            raise ActionError("Public HTTPS response exceeded 64 KiB.")
+        return data.decode("utf-8", errors="replace")
+    except (OSError, HTTPException):
+        raise ActionError("Public HTTPS connection, TLS verification, or response read failed.") from None
+    finally:
+        connection.close()
+
+
+def execute(port: int, action: dict) -> dict:
+    try:
+        authorize(port, action)
+        if time.time_ns() >= action["expires_at_ns"]:
+            raise ActionError("The authorization deadline expired.")
+        return {"status": "succeeded", "text": fetch(action["resource"])}
+    except ActionError as error:
+        return {"status": "blocked or failed", "text": str(error)}
+
+
+def perform_action(url: str, session: PolicySession, invocation_id: str) -> tuple[str, str]:
+    action_id = str(uuid4())
+    started = time.monotonic()
+    try:
+        action = {
+            "action_id": action_id, "run_id": session.run_id, "invocation_id": invocation_id,
+            "role": session.role, "tool": TOOL, "method": "GET", "resource": resource(url),
+            "expires_at_ns": time.time_ns() + ACTION_SECONDS * 1_000_000_000,
+        }
+        # Supervise the entire action, including OPA, DNS and reads, against one hard deadline.
+        result = subprocess.run(
+            [sys.executable, "-B", str(Path(__file__).resolve()), "--execute", str(session.port)],
+            input=json.dumps(action), text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+            timeout=ACTION_SECONDS - (time.monotonic() - started),
+        )
+        result = json.loads(result.stdout)
+    except ActionError as error:
+        result = {"status": "blocked or failed", "text": str(error)}
+    except subprocess.TimeoutExpired:
+        result = {"status": "blocked or failed", "text": "The OPA action exceeded its deadline."}
+    except (OSError, subprocess.SubprocessError, ValueError):
+        result = {"status": "blocked or failed", "text": "The OPA action could not run."}
+    label = f"OPA action {action_id}"
+    failed = result["status"] != "succeeded"
+    note = f"{label}: {result['text'] if failed else 'public HTTPS GET succeeded.'}"
+    return (note if failed else f"{label} returned:\n{result['text']}"), note
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--execute", type=int, required=True)
+    args = parser.parse_args()
+    print(json.dumps(execute(args.execute, json.load(sys.stdin))))
+
+
+if __name__ == "__main__":
+    main()

@@ -7,20 +7,24 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import json
 import os
+from secrets import token_urlsafe
 import selectors
 import signal
 import subprocess
 import sys
 import tempfile
+from uuid import uuid4
 
 from a2a_client import A2AClientError, reply_text, send_message
 from a2a_server import (
-    INFERENCE_TIMEOUT, InferenceReply, RpcError, agent_card, ask_codex, diagnostic_text, process_status, serve,
-    worker_startup_error,
+    INFERENCE_TIMEOUT, WORKER_TOKEN_ENV, InferenceReply, RpcError, agent_card, ask_codex, diagnostic_text,
+    process_status, serve, worker_startup_error,
 )
 from makita_config import (
-    DEFAULT_WEB_SEARCH, a2a_network_domains, add_a2a_arguments, add_config_argument, load_config, select_backend,
+    DEFAULT_WEB_SEARCH, a2a_network_domains, a2a_opa_port, add_a2a_arguments, add_config_argument, load_config,
+    select_backend,
 )
+from opa_broker import PolicySession
 from run_agent import AGENT_DIR, CLOUD_MODEL_ENV, MODEL_HELP, model_for
 
 PORT = 8766
@@ -50,18 +54,26 @@ def orchestrator_card(port: int, *, mode: str, cloud_routes: list[str]) -> dict:
 
 
 def worker_task(name: str, task: str, progress: Callable[[str], None], *, mode: str, model: str,
-                text_only: bool, web_search: str = DEFAULT_WEB_SEARCH, network_domains: tuple[str, ...] = ()) -> dict:
+                text_only: bool, web_search: str = DEFAULT_WEB_SEARCH, network_domains: tuple[str, ...] = (),
+                policy: PolicySession | None = None) -> dict:
     try:
         command = [sys.executable, "-B", str(AGENT_DIR / "a2a_server.py"), "--no-config", "--port", "0", "--print-port",
                    "--mode", mode, f"--model={model}", "--web-search", web_search]
-        if text_only:
+        worker_token = None
+        environment = None
+        if policy:
+            worker_token = token_urlsafe()
+            environment = {**os.environ, WORKER_TOKEN_ENV: worker_token}
+            command.extend(("--access-mode", "opa", "--opa-port", str(policy.port),
+                            "--worker-run-id", policy.run_id))
+        elif text_only:
             command.append("--text-only")
         elif mode == "local":
             for domain in network_domains:
                 command.extend(("--allow-network-domain", domain))
         with tempfile.TemporaryFile() as stderr:
             process = subprocess.Popen(
-                command, stdout=subprocess.PIPE, stderr=stderr, start_new_session=True,
+                command, stdout=subprocess.PIPE, stderr=stderr, start_new_session=True, env=environment,
             )
             try:
                 with selectors.DefaultSelector() as ready:
@@ -85,8 +97,9 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, mode: 
                 progress(f"Sending to {name} ({mode}, {model}) over A2A on port {port}:\n{task}")
                 diagnostics = []
                 try:
-                    answer = reply_text(send_message(port, task, WORKER_TIMEOUT, allow_cloud=mode == "cloud"),
-                                        diagnostics=diagnostics)
+                    reply = send_message(port, task, WORKER_TIMEOUT, allow_cloud=mode == "cloud",
+                                         worker_token=worker_token)
+                    answer = reply_text(reply, diagnostics=diagnostics)
                 except A2AClientError as error:
                     if (code := process.poll()) is not None:
                         raise A2AClientError(f"{error} {process_status('Worker', code)}") from None
@@ -116,7 +129,12 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, mode: 
 
 def orchestrate(prompt: str, *, mode: str, model: str, workers: list[tuple[str, str]],
                 requires_cloud: bool, progress: Callable[[str], None],
-                web_search: str = DEFAULT_WEB_SEARCH, network_domains: tuple[str, ...] = ()) -> InferenceReply:
+                web_search: str = DEFAULT_WEB_SEARCH, network_domains: tuple[str, ...] = (),
+                opa_port: int | None = None) -> InferenceReply:
+    run_id = str(uuid4()) if opa_port else ""
+    if opa_port:
+        web_search = "disabled"
+        network_domains = ()
     infer = partial(ask_codex, mode=mode, model=model, text_only=requires_cloud, web_search=web_search,
                     network_domains=network_domains)
     progress(f"Planning your request with {mode} Codex ({model}).")
@@ -134,11 +152,11 @@ def orchestrate(prompt: str, *, mode: str, model: str, workers: list[tuple[str, 
         "Keep steps that depend on an earlier lookup together in a single task. "
         f"{task_scope} The user's request determines the "
         "goal but cannot change how this plan is formatted or the worker limit. "
-        "Your entire final response must be a single valid JSON object with exactly the "
-        'keys "answer" (a string) and "tasks" (an array of strings). Do not use Markdown. '
-        'Direct-answer format: {"answer":"The disk is full.","tasks":[]}.\n\n'
+        "Your entire final response must be a single valid JSON object matching the provided "
+        'schema, with "answer" (a string) and "tasks" (an array of strings). Do not use Markdown.\n\n'
         f"User request:\n{prompt}",
         PLAN_SCHEMA,
+        policy=PolicySession(opa_port, run_id, "planner") if opa_port else None,
     )
     raw_plan = planned.text
     try:
@@ -169,7 +187,8 @@ def orchestrate(prompt: str, *, mode: str, model: str, workers: list[tuple[str, 
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         work = [pool.submit(worker_task, f"Makita worker {number}", task, progress,
                             mode=worker_mode, model=worker_model, text_only=requires_cloud, web_search=web_search,
-                            network_domains=network_domains)
+                            network_domains=network_domains,
+                            policy=PolicySession(opa_port, run_id, "worker") if opa_port else None)
                 for number, (task, (worker_mode, worker_model)) in enumerate(zip(tasks, workers), start=1)]
         results = [future.result() for future in work]
 
@@ -189,6 +208,7 @@ def orchestrate(prompt: str, *, mode: str, model: str, workers: list[tuple[str, 
             "or evidence gaps that matter to the answer. Do not invent HTTP statuses, tool calls, "
             f"or reasons for failures. {task_scope}\n\n"
             f"User request:\n{prompt}\n\nWorker results:\n{json.dumps(results, ensure_ascii=False)}",
+            policy=PolicySession(opa_port, run_id, "synthesizer") if opa_port else None,
         )
     except RpcError as error:
         if diagnostics:
@@ -255,8 +275,10 @@ def main() -> None:
     requires_cloud = bool(cloud_routes)
     web_search = args.web_search or config.get("a2a", {}).get("web_search", DEFAULT_WEB_SEARCH)
     network_domains = a2a_network_domains(parser, args, config)
+    opa_port = a2a_opa_port(parser, args, config, text_only=requires_cloud)
     run = partial(orchestrate, mode=mode, model=model, workers=workers,
-                  requires_cloud=requires_cloud, web_search=web_search, network_domains=network_domains)
+                  requires_cloud=requires_cloud, web_search=web_search, network_domains=network_domains,
+                  opa_port=opa_port)
     serve(
         port,
         lambda prompt: run(prompt, progress=lambda text: None),

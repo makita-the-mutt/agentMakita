@@ -35,7 +35,8 @@ def cloud_routes(port: int) -> list[str]:
 
 
 @contextmanager
-def request_message(port: int, prompt: str, timeout: float, method: str, *, allow_cloud: bool = False):
+def request_message(port: int, prompt: str, timeout: float, method: str, *, allow_cloud: bool = False,
+                    worker_token: str | None = None):
     request_id = str(uuid4())
     request = {
         "jsonrpc": "2.0", "id": request_id, "method": method,
@@ -44,6 +45,8 @@ def request_message(port: int, prompt: str, timeout: float, method: str, *, allo
         }},
     }
     headers = {"Content-Type": "application/json", "A2A-Version": VERSION}
+    if worker_token:
+        headers["Authorization"] = f"Bearer {worker_token}"
     if allow_cloud:
         request["params"]["metadata"] = {CLOUD_CONSENT: True}
         headers["A2A-Extensions"] = CLOUD_EXTENSION
@@ -70,8 +73,10 @@ def check_envelope(reply: dict, request_id: str) -> dict:
     return reply
 
 
-def send_message(port: int, prompt: str, timeout: float, *, allow_cloud: bool = False) -> dict:
-    with request_message(port, prompt, timeout, "SendMessage", allow_cloud=allow_cloud) as (response, request_id):
+def send_message(port: int, prompt: str, timeout: float, *, allow_cloud: bool = False,
+                 worker_token: str | None = None) -> dict:
+    with request_message(port, prompt, timeout, "SendMessage", allow_cloud=allow_cloud,
+                         worker_token=worker_token) as (response, request_id):
         return check_envelope(json.load(response), request_id)
 
 
