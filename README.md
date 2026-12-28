@@ -4,7 +4,7 @@
 
 Makita orchestrates multiple Codex agents in parallel, combines their results, and manages access by giving every brokered action a short-lived identity tied to its agent role and checking it with Open Policy Agent (OPA).
 
-Makita uses local inference through [LM Studio](https://lmstudio.ai/). The orchestrator delegates over [A2A (Agent2Agent)](https://a2a-protocol.org/) by default. The orchestrator, workers, standalone listener, and one-off command all use the same OPA authorization for public HTTPS lookups.
+Makita always uses OPA to authorize public HTTPS lookups across the orchestrator, workers, standalone listener, and one-off command. It uses local inference through [LM Studio](https://lmstudio.ai/), and the orchestrator delegates over [A2A (Agent2Agent)](https://a2a-protocol.org/) by default.
 
 ## Table of contents
 
@@ -15,6 +15,7 @@ Makita uses local inference through [LM Studio](https://lmstudio.ai/). The orche
   - [Model IDs and defaults](#model-ids-and-defaults)
 - [Run the Makita orchestrator](#run-the-makita-orchestrator)
   - [Restart Makita](#restart-makita)
+    - [Restart individual listeners](#restart-individual-listeners)
 - [A2A client and standalone agent](#a2a-client-and-standalone-agent)
 - [Run a one-off task](#run-a-one-off-task)
 - [Permissions and sensitive data](#permissions-and-sensitive-data)
