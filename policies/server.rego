@@ -4,10 +4,14 @@ import rego.v1
 
 default allow := false
 
-# With --authorization=basic, only expose the read-only decision and health endpoints.
+# With --authorization=basic, only expose the read-only policy and health endpoints.
 allow if {
     input.method == "POST"
-    input.path == ["v1", "data", "makita", "allow"]
+    input.path in {
+        ["v1", "data", "makita", "allow"],
+        ["v1", "data", "makita", "allow_destinations"],
+        ["v1", "data", "makita", "sources"],
+    }
 }
 
 allow if {

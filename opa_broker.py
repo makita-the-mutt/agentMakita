@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import socket
@@ -54,10 +55,10 @@ def resource(url: object) -> dict:
     return {"scheme": "https", "host": host, "path": path}
 
 
-def authorize(port: int, action: dict) -> None:
+def policy_query(port: int, rule: str, inputs: dict) -> object:
     connection = HTTPConnection("127.0.0.1", port, timeout=3)
     try:
-        connection.request("POST", "/v1/data/makita/allow", json.dumps({"input": action}),
+        connection.request("POST", f"/v1/data/makita/{rule}", json.dumps({"input": inputs}),
                            {"Content-Type": "application/json"})
         response = connection.getresponse()
         if response.status != 200:
@@ -70,10 +71,39 @@ def authorize(port: int, action: dict) -> None:
         raise ActionError("OPA decision unavailable or invalid. Check the local OPA service and policy.") from None
     finally:
         connection.close()
-    if not isinstance(decision, dict) or type(decision.get("result")) is not bool:
-        raise ActionError("OPA did not return a boolean decision. Check that data.makita.allow is loaded.")
-    if not decision["result"]:
+    return decision.get("result") if isinstance(decision, dict) else None
+
+
+def authorize(port: int, action: dict, *, rule: str = "allow") -> None:
+    decision = policy_query(port, rule, action)
+    if type(decision) is not bool:
+        raise ActionError(f"OPA did not return a boolean decision. Check that data.makita.{rule} is loaded.")
+    if not decision:
+        if rule == "allow_destinations":
+            raise ActionError("OPA denied the resolved destinations. A country is blocked or unknown, "
+                              "or the URL authorization is no longer valid.")
         raise ActionError("OPA denied this action.")
+
+
+def source_guidance(session: PolicySession) -> str:
+    role = "worker" if session.role == "planner" else session.role
+    try:
+        sources = policy_query(session.port, "sources", {"role": role})
+    except ActionError:
+        sources = None
+    if not isinstance(sources, dict):
+        return ("OPA source preferences are unavailable. Do not guess a provider. "
+                "A URL supplied by the user still requires OPA authorization.\n")
+    return (
+        f"OPA source catalog for role {role}, grouped by capability (highest preference first):\n"
+        f"{json.dumps(sources)}\n"
+        "Match the required capability first and prefer the first source whose URL can be constructed "
+        "with known inputs or successful lookup results. Carry the selected URL templates and their "
+        "prerequisites into delegated lookup tasks. Keep dependent lookups together. "
+        "For live conditions, require an observation source; do not substitute a forecast. "
+        "If there is no suitable configured source, explain the gap instead of guessing a provider. "
+        "Use explicit URLs supplied by the user as requested, subject to OPA authorization.\n"
+    )
 
 
 def public_address(address: tuple) -> bool:
@@ -88,14 +118,41 @@ def public_address(address: tuple) -> bool:
     return ip.is_global and not (ip.is_multicast or ip.is_reserved)
 
 
-def fetch(target: dict) -> str:
-    host = target["host"]
+def resolve_public(host: str) -> list:
     try:
         addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
     except socket.gaierror:
         raise ActionError("Public HTTPS hostname resolution failed.") from None
     if not addresses or any(not public_address(address) for _, _, _, _, address in addresses):
         raise ActionError("The hostname did not resolve exclusively to public addresses.")
+    return addresses
+
+
+def destination_countries(addresses: list) -> list[str | None]:
+    try:
+        import maxminddb
+    except ImportError:
+        raise ActionError("GeoIP reader unavailable. agentMakita requires the maxminddb Python package.") from None
+
+    path = os.environ.get("MAKITA_GEOIP_DB") or Path.home() / ".local/share/agentmakita/GeoLite2-Country.mmdb"
+    countries = []
+    try:
+        with maxminddb.open_database(str(path)) as database:
+            for _, _, _, _, address in addresses:
+                ip = ipaddress.ip_address(address[0])
+                if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+                    ip = ip.ipv4_mapped
+                record = database.get(str(ip))
+                country = record.get("country") if isinstance(record, dict) else None
+                code = country.get("iso_code") if isinstance(country, dict) else None
+                countries.append(code if isinstance(code, str) else None)
+    except (OSError, ValueError, maxminddb.InvalidDatabaseError):
+        raise ActionError("GeoIP database unavailable or invalid. Check the local Country MMDB file.") from None
+    return countries
+
+
+def fetch(target: dict, addresses: list) -> str:
+    host = target["host"]
 
     def connect(_address, timeout, _source_address):
         # Connect to a vetted address directly. HTTPSConnection still verifies TLS for host.
@@ -136,7 +193,12 @@ def execute(port: int, action: dict) -> dict:
         authorize(port, action)
         if time.time_ns() >= action["expires_at_ns"]:
             raise ActionError("The authorization deadline expired.")
-        return {"status": "succeeded", "text": fetch(action["resource"])}
+        addresses = resolve_public(action["resource"]["host"])
+        countries = destination_countries(addresses)
+        authorize(port, {**action, "destination_countries": countries}, rule="allow_destinations")
+        if time.time_ns() >= action["expires_at_ns"]:
+            raise ActionError("The authorization deadline expired.")
+        return {"status": "succeeded", "text": fetch(action["resource"], addresses)}
     except ActionError as error:
         return {"status": "blocked or failed", "text": str(error)}
 

@@ -5,14 +5,20 @@ from contextlib import redirect_stdout
 from io import StringIO
 import json
 from pathlib import Path
+import shutil
 import socket
+import subprocess
+import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 from uuid import UUID
 
 from a2a_server import InferenceReply, RpcError, ask_codex, main as listener_main
 from makita_config import add_opa_argument, opa_port, validate
-from opa_broker import ActionError, PolicySession, authorize, execute, fetch, perform_action, public_address, resource
+from opa_broker import (
+    ActionError, PolicySession, authorize, destination_countries, execute, perform_action,
+    public_address, resolve_public, resource,
+)
 from orchestrator import PLAN_SCHEMA, orchestrate
 from run_agent import main as one_off_main
 
@@ -86,25 +92,75 @@ class PolicyTests(unittest.TestCase):
             (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::ffff:127.0.0.1", 443, 0, 0)),
         ]
         with self.assertRaisesRegex(ActionError, "exclusively to public addresses"):
-            fetch(resource("https://example.com/status"))
+            resolve_public("example.com")
         connect.assert_not_called()
         for address in ("fec0::1", "2002:7f00:1::", "2001:db8::1", "2606:4700::1111%eth0"):
             self.assertFalse(public_address((address, 443)))
         self.assertTrue(public_address(("2606:4700::1111", 443)))
 
     @patch("opa_broker.fetch")
+    @patch("opa_broker.destination_countries")
+    @patch("opa_broker.resolve_public")
     @patch("opa_broker.authorize")
-    def test_denied_and_expired_actions_have_no_side_effect(self, authorize_mock, fetch):
+    def test_denied_and_expired_actions_have_no_side_effect(self, authorize_mock, resolve, countries, fetch):
         action = {"resource": {"host": "example.com"}, "expires_at_ns": 0}
         authorize_mock.side_effect = ActionError("OPA denied this action.")
         self.assertIn("denied", execute(8181, action)["text"])
         authorize_mock.side_effect = None
         self.assertIn("expired", execute(8181, action)["text"])
+        resolve.assert_not_called()
         fetch.assert_not_called()
         action["expires_at_ns"] = 10**24
+        countries.return_value = ["US"]
+        authorize_mock.side_effect = [None, ActionError("OPA denied the resolved destinations.")]
+        self.assertIn("denied the resolved destinations", execute(8181, action)["text"])
+        fetch.assert_not_called()
+        authorize_mock.side_effect = None
         fetch.return_value = "response"
         self.assertEqual(execute(8181, action)["status"], "succeeded")
-        fetch.assert_called_once_with(action["resource"])
+        authorize_mock.assert_called_with(
+            8181, {**action, "destination_countries": ["US"]}, rule="allow_destinations",
+        )
+        fetch.assert_called_once_with(action["resource"], resolve.return_value)
+
+    def test_country_lookup_uses_geolocation_and_normalizes_mapped_addresses(self):
+        reader = Mock(InvalidDatabaseError=ValueError)
+        manager = reader.open_database.return_value = MagicMock()
+        database = manager.__enter__.return_value
+        database.get.side_effect = [
+            {"country": {"iso_code": "RU"}, "registered_country": {"iso_code": "US"}},
+            {"registered_country": {"iso_code": "US"}},
+        ]
+        addresses = [
+            (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("::ffff:1.1.1.1", 443, 0, 0)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 0, "", ("2606:4700::1111", 443, 0, 0)),
+        ]
+        with patch.dict("sys.modules", {"maxminddb": reader}):
+            self.assertEqual(destination_countries(addresses), ["RU", None])
+            self.assertEqual([call.args[0] for call in database.get.call_args_list],
+                             ["1.1.1.1", "2606:4700::1111"])
+            reader.open_database.side_effect = FileNotFoundError
+            with self.assertRaisesRegex(ActionError, "GeoIP database unavailable"):
+                destination_countries(addresses)
+
+    @unittest.skipUnless(shutil.which("opa"), "OPA CLI is unavailable")
+    def test_opa_country_policy_checks_every_destination(self):
+        action = {
+            "resource": resource("https://api.weather.gov/points/40.7357,-74.1724"),
+            "role": "worker", "tool": "fetch_public_url", "method": "GET",
+            "expires_at_ns": time.time_ns() + 60_000_000_000,
+        }
+        command = ["opa", "eval", "--data", "policies", "--stdin-input", "--format", "raw",
+                   "data.makita.allow_destinations"]
+        for countries, expected in [
+            (["US", "CA"], True), (["CN"], False), (["KP"], False),
+            (["US", "RU"], False), (["US", None], False), ([], False), ("US", False),
+        ]:
+            with self.subTest(countries=countries):
+                result = subprocess.run(command, input=json.dumps({**action, "destination_countries": countries}),
+                                        cwd=Path(__file__).resolve().parents[1], check=True,
+                                        text=True, capture_output=True)
+                self.assertIs(json.loads(result.stdout), expected)
 
     @patch("opa_broker.subprocess.run")
     def test_each_call_has_a_fresh_action_id_and_sanitized_diagnostic(self, runner):
@@ -171,9 +227,18 @@ class PolicyTests(unittest.TestCase):
     @patch("orchestrator.worker_task")
     @patch("a2a_server.perform_action", return_value=("weather evidence", "OPA action succeeded"))
     @patch("a2a_server.subprocess.run")
-    def test_opa_planner_passes_public_lookup_to_worker(self, runner, perform, worker):
+    @patch("opa_broker.policy_query")
+    def test_opa_planner_passes_public_lookup_to_worker(self, query, runner, perform, worker):
         url = "https://api.weather.gov/points/47.6062,-122.3321"
         task = f"Fetch the public NWS point metadata at {url} and cite the source."
+        template = "https://api.weather.gov/points/{latitude},{longitude}"
+        query.side_effect = [
+            {"weather_point_metadata": [{"id": "nws_points", "url_template": template,
+                                         "notes": "Use known coordinates."}]},
+            {"weather_point_metadata": [{"id": "nws_points", "url_template": template,
+                                         "notes": "Use known coordinates."}]},
+            {},
+        ]
         responses = iter([
             {"answer": "", "tasks": [task]},
             {"answer": "", "fetch_url": url},
@@ -182,8 +247,10 @@ class PolicyTests(unittest.TestCase):
             {"answer": f"Weather evidence from {url}", "fetch_url": ""},
         ])
         schemas = []
+        prompts = []
 
         def codex(command, **options):
+            prompts.append(options["input"])
             schema = Path(command[command.index("--output-schema") + 1])
             schemas.append(json.loads(schema.read_text()))
             output = Path(command[command.index("--output-last-message") + 1])
@@ -201,6 +268,13 @@ class PolicyTests(unittest.TestCase):
         reply = orchestrate(f"Delegate this lookup to a worker. {task}",
                             model="local", workers=["local"], progress=lambda _: None)
         self.assertEqual(schemas[0], PLAN_SCHEMA)
+        self.assertIn(template, prompts[0])
+        self.assertIn(template, prompts[1])
+        self.assertEqual([call.args[1:] for call in query.call_args_list], [
+            ("sources", {"role": "worker"}),
+            ("sources", {"role": "worker"}),
+            ("sources", {"role": "synthesizer"}),
+        ])
         self.assertEqual(worker.call_args.args[1], task)
         worker_policy = worker.call_args.kwargs["policy"]
         self.assertEqual(worker_policy.role, "worker")

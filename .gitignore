@@ -29,6 +29,7 @@ artifacts/
 *.kdbx
 *.sqlite*
 *.db
+*.mmdb
 *.jsonl
 *.har
 *.bak

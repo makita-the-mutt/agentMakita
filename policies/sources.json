@@ -1,0 +1,32 @@
+{
+  "makita_blocked_destination_countries": ["CN", "KP", "RU"],
+  "makita_sources": {
+    "nws_points": {
+      "host": "api.weather.gov",
+      "path_pattern": "^/points/-?[0-9]+(\\.[0-9]+)?,-?[0-9]+(\\.[0-9]+)?$",
+      "path_template": "/points/{latitude},{longitude}",
+      "roles": ["worker", "standalone"],
+      "capability": "weather_point_metadata",
+      "weight": 100,
+      "notes": "For known coordinates, returns forecast and forecastHourly URLs. Keep the point and forecast lookups in the same worker task."
+    },
+    "nws_daily_forecast": {
+      "host": "api.weather.gov",
+      "path_pattern": "^/gridpoints/[A-Z]{3}/[0-9]+,[0-9]+/forecast$",
+      "path_template": "/gridpoints/{office}/{x},{y}/forecast",
+      "roles": ["worker", "standalone"],
+      "capability": "weather_daily_forecast",
+      "weight": 100,
+      "notes": "Use the forecast URL returned by point metadata. Provides forecasts for daily and nightly periods."
+    },
+    "nws_hourly_forecast": {
+      "host": "api.weather.gov",
+      "path_pattern": "^/gridpoints/[A-Z]{3}/[0-9]+,[0-9]+/forecast/hourly$",
+      "path_template": "/gridpoints/{office}/{x},{y}/forecast/hourly",
+      "roles": ["worker", "standalone"],
+      "capability": "weather_hourly_forecast",
+      "weight": 100,
+      "notes": "Use the forecastHourly URL returned by point metadata. Provides hourly forecasts."
+    }
+  }
+}

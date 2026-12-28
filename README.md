@@ -2,9 +2,12 @@
 
 > **Disclaimer** — This is my personal exploratory work and is not associated with my employer.
 
-agentMakita orchestrates multiple Codex agents in parallel, combines their results, and manages access by giving every brokered action a short-lived identity tied to its agent role and checking it with Open Policy Agent (OPA).
+agentMakita is a Codex-based orchestrator that delegates work to multiple agents in parallel over Agent2Agent (A2A), ranks lookup sources by configurable weights, and uses Open Policy Agent (OPA) to authorize each brokered HTTPS request under its own short-lived, role-bound action identity and enforce GeoIP-based destination country blocks.
 
 agentMakita always uses OPA to authorize public HTTPS lookups across the orchestrator, workers, standalone listener, and one-off command. It uses local inference through [LM Studio](https://lmstudio.ai/), and the orchestrator delegates over [A2A (Agent2Agent)](https://a2a-protocol.org/) by default.
+
+- Use [weighted source selection](#weighted-source-selection) to give the planner a preferred order among sources that serve the same purpose.
+- Use the [outbound region lock](#outbound-country-blocking) to block brokered HTTPS requests by destination country. The bundled policy blocks China, North Korea, and Russia using a local GeoIP database.
 
 ## Table of contents
 
@@ -20,6 +23,8 @@ agentMakita always uses OPA to authorize public HTTPS lookups across the orchest
 - [Run a one-off task](#run-a-one-off-task)
 - [Permissions and sensitive data](#permissions-and-sensitive-data)
   - [OPA authorization](#opa-authorization)
+    - [Weighted source selection](#weighted-source-selection)
+    - [Outbound country blocking](#outbound-country-blocking)
 - [Git privacy checks](#git-privacy-checks)
   - [Codex during privacy review](#codex-during-privacy-review)
 
@@ -94,7 +99,7 @@ flowchart LR
 ## Getting started
 
 1. Install Python 3.11 or newer, the Codex CLI, and [OPA 1.x](https://www.openpolicyagent.org/docs#running-opa) on your `PATH`. In [LM Studio](https://lmstudio.ai/docs/integrations/codex), load a model that supports structured JSON through the Responses API, start the local server on port `1234`, and copy the exact model ID from `curl -fsS http://127.0.0.1:1234/v1/models`.
-2. Start OPA in its own terminal from the repository root. The bundled API policy permits health checks and evaluation of agentMakita's decision rule.
+2. Start OPA in its own terminal from the repository root. The bundled API policy permits health checks, source recommendations, and lookup authorization.
 
    ```bash
    opa check --strict policies
@@ -120,7 +125,7 @@ flowchart LR
 
    Both commands use the same example settings and model ID for the orchestrator and its local workers. Keep the LM Studio server running.
 
-4. Send a prompt from the repository directory to the example configuration’s port, `8766`. If agentMakita is running in the foreground, use a second terminal.
+4. For public HTTPS lookups, set up the local GeoIP reader and database described in [Outbound country blocking](#outbound-country-blocking). Send a prompt from the repository directory to the example configuration’s port, `8766`. If agentMakita is running in the foreground, use a second terminal.
 
    ```bash
    python3 -B send_a2a.py --config config.example.toml \
@@ -215,13 +220,31 @@ Keep credentials, private logs, personal data, and confidential material out of 
 
 ### OPA authorization
 
-Edit [policies/makita.rego](policies/makita.rego) to control which public hosts, paths, and agent roles may use the broker. The supplied policy defaults to deny and allows workers and standalone invocations to fetch National Weather Service point metadata and grid forecasts. For a text-only deployment, use a policy that always denies. Run `opa check --strict policies` and restart OPA after editing the rules. Keep the decision at `data.makita.allow` and retain [the API access policy](policies/server.rego).
+Edit [policies/sources.json](policies/sources.json) to manage source permissions, weights, and the destination country blocklist. After changing the file, run `opa check --strict policies` and restart OPA to load the changes.
 
-The planner assigns public lookups to workers. A worker, synthesizer, standalone listener, or one-off invocation can propose up to two distinct URLs. agentMakita submits each action to `POST /v1/data/makita/allow` on the loopback OPA listener. Only an explicit Boolean `true` permits the GET. A denial, malformed response, timeout, or unavailable OPA blocks the fetch. Text-only answers can still run because they make no brokered requests. Use `--opa-port PORT` or `[a2a].opa_port` if OPA uses a different loopback port.
+If you customize the Rego rules, retain `data.makita.allow`, `data.makita.allow_destinations`, and `data.makita.sources` along with the corresponding API permissions. [Decision rules](policies/makita.rego) · [API access policy](policies/server.rego)
+
+The planner assigns public lookups to workers. A worker, synthesizer, standalone listener, or one-off invocation can propose up to two distinct URLs. agentMakita requires an explicit Boolean `true` from `POST /v1/data/makita/allow` on the loopback OPA listener before resolving the hostname. It then requires the same approval from `POST /v1/data/makita/allow_destinations` before connecting. A denial, malformed response, timeout, or unavailable OPA blocks the fetch. Text-only answers can still run because they make no brokered requests. Use `--opa-port PORT` or `[a2a].opa_port` if OPA uses a different loopback port.
 
 OPA receives `run_id`, `invocation_id`, `action_id`, `role` (`worker`, `synthesizer`, or `standalone`), `tool` (`fetch_public_url`), `method` (`GET`), `resource` (`scheme`, `host`, `path`), and `expires_at_ns`. agentMakita shares a run ID across stages of a request, generates a fresh action ID for each attempted lookup, and reports the ID and outcome in diagnostics. The listener and OPA endpoint assume trusted local operators.
 
 The broker supports public HTTPS GET on port 443 with plain paths and returns up to 64 KiB of text or JSON. It verifies TLS and rejects nonpublic addresses, redirects, URL credentials, query strings, and fragments. The decision and fetch share a 12-second deadline.
+
+#### Weighted source selection
+
+Under `makita_sources`, give each source a unique ID and set its lowercase `host`, anchored `path_pattern` (a regular expression), and allowed `roles`. Set its `capability` and a `path_template` with named placeholders to guide URL construction. Optional `notes` can explain prerequisites, such as getting a forecast URL from point metadata. Set a numeric `weight` to rank sources for the same capability. A source with weight `100` appears before one with weight `50`. Omitted weights default to zero, and ties are sorted by source ID.
+
+The planner asks OPA for the worker catalog. OPA returns only entries for the requested role, grouped by capability and sorted by weight. The planner picks a capability that matches the request and passes the preferred source and any prerequisites to a worker. Workers, the synthesizer, the standalone listener, and the one-off command use the catalog for their own roles. OPA still authorizes each exact URL independently. A source's weight and URL template do not grant access.
+
+The bundled catalog allows workers and standalone invocations to fetch National Weather Service point metadata and daily and hourly forecasts. Live station observations are a separate capability and require their own entry. For a text-only deployment, set `makita_sources` to an empty object.
+
+#### Outbound country blocking
+
+The bundled OPA policy denies brokered HTTPS lookups if any resolved destination is in China (`CN`), North Korea (`KP`), or Russia (`RU`). Edit `makita_blocked_destination_countries` in [policies/sources.json](policies/sources.json) to change the list. The broker resolves the hostname once, looks up each public IPv4 and IPv6 address locally, and sends the resulting country codes to OPA as `destination_countries`. If OPA approves them all, the broker uses those same addresses for the connection and verifies TLS against the original hostname.
+
+To enable public lookups, install the `maxminddb` package in the Python environment that runs agentMakita and place a MaxMind Country MMDB at `~/.local/share/agentmakita/GeoLite2-Country.mmdb`. Set `MAKITA_GEOIP_DB` in the agent process or its service environment to use a different path. A missing reader or database, or an address with no known country, blocks the lookup. [MaxMind DB Python reader](https://maxminddb.readthedocs.io/en/latest/) · [GeoLite2 databases](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data/)
+
+This policy applies to HTTPS connections made by the broker. IP geolocation reflects the resolved endpoint and can be inaccurate, particularly when a proxy or VPN is involved. Keep the local database current. [MaxMind geolocation accuracy](https://support.maxmind.com/knowledge-base/articles/maxmind-geolocation-accuracy)
 
 ## Git privacy checks
 

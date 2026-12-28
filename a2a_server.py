@@ -20,7 +20,7 @@ from uuid import UUID, uuid4
 from makita_config import (
     MODEL_HELP, add_config_argument, add_opa_argument, configured_model, load_config, local_model, opa_port,
 )
-from opa_broker import ACTION_SECONDS, PolicySession, perform_action
+from opa_broker import ACTION_SECONDS, PolicySession, perform_action, source_guidance
 
 VERSION = "1.0"
 PORT = 8765
@@ -141,8 +141,9 @@ def agent_card(port: int) -> dict:
 
 def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = None,
               policy: PolicySession) -> InferenceReply:
+    guidance = source_guidance(policy)
     if policy.role == "planner":
-        return _ask_codex(prompt, schema, model=model)
+        return _ask_codex(f"{guidance}\n{prompt}", schema, model=model)
 
     final_schema = schema or {
         "type": "object", "properties": {"answer": {"type": "string"}},
@@ -187,7 +188,7 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
             timeout = deadline - monotonic()
             if timeout <= 0:
                 raise RpcError(-32603, "Local Codex reached the OPA inference deadline.")
-            reply = _ask_codex(f"{prompt}\n\nOPA response format:\n{instructions}", action_schema,
+            reply = _ask_codex(f"{guidance}\n{prompt}\n\nOPA response format:\n{instructions}", action_schema,
                                model=model, timeout=timeout)
             diagnostics.extend(reply.diagnostics)
             try:
