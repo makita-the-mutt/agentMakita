@@ -6,7 +6,6 @@ default allow := false
 default allow_destinations := false
 
 allow if {
-    input.tool == "fetch_public_url"
     input.method == "GET"
     input.resource.scheme == "https"
     input.expires_at_ns > time.now_ns()
@@ -14,6 +13,19 @@ allow if {
     input.role in source.roles
     input.resource.host == source.host
     regex.match(source.path_pattern, input.resource.path)
+    query_allowed(source)
+}
+
+query_allowed(source) if {
+    input.tool == "fetch_public_url"
+    object.get(input.resource, "query", "") == ""
+    not "query_pattern" in object.keys(source)
+}
+
+query_allowed(source) if {
+    input.tool == "fetch_public_url_with_query"
+    input.resource.query != ""
+    regex.match(source.query_pattern, input.resource.query)
 }
 
 # Each DNS answer needs a known country outside the blocked set before HTTPS.
@@ -40,6 +52,7 @@ candidates[capability] contains [-weight, id, hint] if {
     some id, source in data.makita_sources
     input.role in source.roles
     regex.is_valid(source.path_pattern)
+    regex.is_valid(object.get(source, "query_pattern", "^$"))
     capability := source.capability
     is_string(capability)
     is_string(source.host)

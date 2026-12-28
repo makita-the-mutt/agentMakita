@@ -16,11 +16,17 @@ from uuid import UUID
 from a2a_server import InferenceReply, RpcError, ask_codex, main as listener_main
 from makita_config import add_opa_argument, opa_port, validate
 from opa_broker import (
-    ActionError, PolicySession, authorize, destination_countries, execute, perform_action,
+    ActionError, PolicySession, authorize, destination_countries, execute, fetch, perform_action,
     public_address, resolve_public, resource,
 )
 from orchestrator import PLAN_SCHEMA, orchestrate
 from run_agent import main as one_off_main
+
+GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search?name=S%C3%A3o%20Paulo%2C%20Brazil&count=10&language=en"
+CURRENT_URL = (
+    "https://api.open-meteo.com/v1/forecast?latitude=-23.5475&longitude=-46.63611"
+    "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m&timezone=auto"
+)
 
 
 class PolicyTests(unittest.TestCase):
@@ -64,11 +70,25 @@ class PolicyTests(unittest.TestCase):
         for url in ("http://example.com/", "https://fixture@localhost/", "https://127.0.0.1/",
                     "https://example.com:443/", "https://example.com/?", "https://example.com/#",
                     "https://example.com/%2e%2e/x", "https://example.com/a/../x",
-                    "https://example.com//other", "https://example.com/a\n"):
+                    "https://example.com//other", "https://example.com/a\n",
+                    "https://example.com/?name=two words", "https://example.com/?name=%ZZ",
+                    "https://example.com/?name=place#other", "https://example.com/?name=place\t"):
             with self.subTest(url=url), self.assertRaises(ActionError):
                 resource(url)
         self.assertEqual(resource("https://EXAMPLE.com/points/1.0,-2"),
                          {"scheme": "https", "host": "example.com", "path": "/points/1.0,-2"})
+
+    @patch("opa_broker.HTTPSConnection")
+    def test_fetch_preserves_the_authorized_query(self, connect):
+        response = connect.return_value.getresponse.return_value
+        response.status = 200
+        response.headers.get_content_type.return_value = "application/json"
+        response.read.return_value = b"{}"
+        target = resource(GEOCODE_URL)
+        self.assertEqual(target["query"], GEOCODE_URL.split("?", 1)[1])
+        self.assertEqual(fetch(target, []), "{}")
+        self.assertEqual(connect.return_value.request.call_args.args,
+                         ("GET", f"/v1/search?{target['query']}"))
 
     @patch("opa_broker.HTTPConnection")
     def test_only_explicit_boolean_true_allows_execution(self, connect):
@@ -142,6 +162,33 @@ class PolicyTests(unittest.TestCase):
             reader.open_database.side_effect = FileNotFoundError
             with self.assertRaisesRegex(ActionError, "GeoIP database unavailable"):
                 destination_countries(addresses)
+
+    @unittest.skipUnless(shutil.which("opa"), "OPA CLI is unavailable")
+    def test_weather_policy_permits_only_configured_queries(self):
+        command = ["opa", "eval", "--data", "policies", "--stdin-input", "--format", "raw",
+                   "data.makita.allow_destinations"]
+        query = "fetch_public_url_with_query"
+        plain = "fetch_public_url"
+        for url, tool, role, countries, expected in [
+            (GEOCODE_URL, query, "worker", ["US"], True),
+            (CURRENT_URL, query, "standalone", ["DE"], True),
+            (GEOCODE_URL, query, "synthesizer", ["US"], False),
+            (GEOCODE_URL, query, "worker", ["US", "RU"], False),
+            (GEOCODE_URL + "&name=extra", query, "worker", ["US"], False),
+            (GEOCODE_URL.replace("&count=", "%26extra%3Dvalue&count="), query, "worker", ["US"], False),
+            (GEOCODE_URL, plain, "worker", ["US"], False),
+            (GEOCODE_URL.split("?")[0], plain, "worker", ["US"], False),
+            (CURRENT_URL + "&past_days=90", query, "worker", ["US"], False),
+            ("https://api.weather.gov/points/40.7357,-74.1724?extra=1", query, "worker", ["US"], False),
+        ]:
+            with self.subTest(url=url, tool=tool, role=role, countries=countries):
+                action = {
+                    "resource": resource(url), "tool": tool, "role": role, "method": "GET",
+                    "destination_countries": countries, "expires_at_ns": time.time_ns() + 60_000_000_000,
+                }
+                result = subprocess.run(command, input=json.dumps(action), cwd=Path(__file__).resolve().parents[1],
+                                        check=True, text=True, capture_output=True)
+                self.assertIs(json.loads(result.stdout), expected)
 
     @unittest.skipUnless(shutil.which("opa"), "OPA CLI is unavailable")
     def test_opa_country_policy_checks_every_destination(self):
@@ -282,6 +329,48 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(perform.call_args.args[:2], (url, worker_policy))
         self.assertIn(url, reply.text)
         self.assertIn("Makita worker 1: OPA action succeeded", reply.diagnostics)
+
+    @unittest.skipUnless(shutil.which("opa"), "OPA CLI is unavailable")
+    @patch("orchestrator.worker_task")
+    @patch("a2a_server.perform_action")
+    @patch("a2a_server._ask_codex")
+    @patch("opa_broker.policy_query")
+    def test_named_weather_keeps_both_lookups_in_one_worker(self, query, infer, perform, worker):
+        catalog = subprocess.run(
+            ["opa", "eval", "--data", "policies", "--stdin-input", "--format", "raw", "data.makita.sources"],
+            input='{"role":"worker"}', cwd=Path(__file__).resolve().parents[1],
+            check=True, text=True, capture_output=True,
+        )
+        query.side_effect = [json.loads(catalog.stdout), json.loads(catalog.stdout), {}]
+        task = "Resolve São Paulo, Brazil with the place geocoder and fetch modeled current conditions."
+        answer = f"São Paulo is 27 °C according to the current model estimate at {CURRENT_URL}."
+        infer.side_effect = [InferenceReply(json.dumps(response)) for response in (
+            {"answer": "", "tasks": [task]},
+            {"answer": "", "fetch_url": GEOCODE_URL},
+            {"answer": "", "fetch_url": CURRENT_URL},
+            {"answer": answer, "fetch_url": ""},
+            {"answer": answer, "fetch_url": ""},
+        )]
+        perform.side_effect = [
+            ('{"name":"São Paulo","latitude":-23.5475,"longitude":-46.63611}', "Geocoding succeeded."),
+            ('{"temperature_2m":27}', "Weather lookup succeeded."),
+        ]
+
+        def dispatch(name, task, progress, **options):
+            reply = ask_codex(task, policy=options["policy"])
+            return {"worker": name, "reply": reply.text, "diagnostics": reply.diagnostics}
+
+        worker.side_effect = dispatch
+        reply = orchestrate("Get the current weather for São Paulo, Brazil.",
+                            model="local", workers=["local"], progress=lambda _: None)
+        worker.assert_called_once()
+        self.assertEqual(worker.call_args.args[1], task)
+        geocode, current = [call.args for call in perform.call_args_list]
+        self.assertEqual((geocode[0], current[0]), (GEOCODE_URL, CURRENT_URL))
+        self.assertEqual(geocode[1:], current[1:])
+        self.assertIn("place_geocoding", infer.call_args_list[0].args[0])
+        self.assertIn("-23.5475", infer.call_args_list[2].args[0])
+        self.assertEqual(reply.text, answer)
 
     @patch("orchestrator.worker_task")
     @patch("a2a_server.perform_action")

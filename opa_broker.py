@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 TOOL = "fetch_public_url"
+QUERY_TOOL = "fetch_public_url_with_query"
 ACTION_SECONDS = 12
 MAX_BODY = 64 * 1024
 DOMAIN = re.compile(
@@ -23,6 +24,7 @@ DOMAIN = re.compile(
     re.ASCII | re.IGNORECASE,
 )
 PUBLIC_PATH = re.compile(r"/[a-zA-Z0-9._~,/+-]*")
+PUBLIC_QUERY = re.compile(r"(?:[a-zA-Z0-9._~,+&=\-]|%[0-9a-fA-F]{2})+")
 IPV6_UNICAST = ipaddress.IPv6Network("2000::/3")
 
 
@@ -46,13 +48,19 @@ def resource(url: object) -> dict:
         raise ActionError("Invalid HTTPS URL.") from None
     host = parts.hostname
     path = parts.path or "/"
+    query = f"?{parts.query}" if parts.query else ""
     if (not host or not DOMAIN.fullmatch(host) or len(host) > 253
             or parts.netloc.lower() != host
             or not PUBLIC_PATH.fullmatch(path) or "//" in path
             or any(segment in {".", ".."} for segment in path.split("/"))
-            or url != f"https://{parts.netloc}{parts.path}"):
-        raise ActionError("Use a hostname and plain path without credentials, ports, queries, or fragments.")
-    return {"scheme": "https", "host": host, "path": path}
+            or url != f"https://{parts.netloc}{parts.path}{query}"):
+        raise ActionError("Use a public hostname and plain path without credentials, ports, or fragments.")
+    if query and not PUBLIC_QUERY.fullmatch(parts.query):
+        raise ActionError("Use a URL-encoded query that matches the OPA source template.")
+    target = {"scheme": "https", "host": host, "path": path}
+    if query:
+        target["query"] = parts.query
+    return target
 
 
 def policy_query(port: int, rule: str, inputs: dict) -> object:
@@ -100,7 +108,13 @@ def source_guidance(session: PolicySession) -> str:
         "Match the required capability first and prefer the first source whose URL can be constructed "
         "with known inputs or successful lookup results. Carry the selected URL templates and their "
         "prerequisites into delegated lookup tasks. Keep dependent lookups together. "
-        "For live conditions, require an observation source; do not substitute a forecast. "
+        "For current weather at a named place, use a matching current-conditions source. "
+        "If it needs coordinates and the user supplied a public place name, use the configured place geocoder "
+        "first, then use its coordinates in the current-weather URL. Delegate both steps to the same worker "
+        "instead of asking the user for coordinates the geocoder can supply. "
+        "Ask for clarification if the results do not identify the requested place. "
+        "Prefer station observations when available. Label modeled current conditions as estimates. "
+        "If the user specifically asks for measured observations, require a station observation source. "
         "If there is no suitable configured source, explain the gap instead of guessing a provider. "
         "Use explicit URLs supplied by the user as requested, subject to OPA authorization.\n"
     )
@@ -169,7 +183,10 @@ def fetch(target: dict, addresses: list) -> str:
     connection = HTTPSConnection(host, timeout=5)
     connection._create_connection = connect
     try:
-        connection.request("GET", target["path"], headers={"User-Agent": "agentMakita/OPA",
+        request_target = target["path"]
+        if "query" in target:
+            request_target += f"?{target['query']}"
+        connection.request("GET", request_target, headers={"User-Agent": "agentMakita/OPA",
                                                            "Accept": "application/json, text/*"})
         response = connection.getresponse()
         if not 200 <= response.status < 300:
@@ -207,9 +224,12 @@ def perform_action(url: str, session: PolicySession, invocation_id: str) -> tupl
     action_id = str(uuid4())
     started = time.monotonic()
     try:
+        target = resource(url)
+        # Use a distinct tool ID so policies predating query support reject these requests.
         action = {
             "action_id": action_id, "run_id": session.run_id, "invocation_id": invocation_id,
-            "role": session.role, "tool": TOOL, "method": "GET", "resource": resource(url),
+            "role": session.role, "tool": QUERY_TOOL if "query" in target else TOOL,
+            "method": "GET", "resource": target,
             "expires_at_ns": time.time_ns() + ACTION_SECONDS * 1_000_000_000,
         }
         # Supervise the entire action, including OPA, DNS and reads, against one hard deadline.

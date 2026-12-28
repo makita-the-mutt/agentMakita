@@ -167,13 +167,14 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
                 "Return one JSON object. Use exactly these keys, as in this example: "
                 f"{json.dumps(response_example)}. "
                 'To finish, set fetch_url to "" and put a nonempty response in answer. '
-                "Report only observed outcomes and cite public sources when available. "
+                "When using lookup results, report only what they support and cite their public sources. "
             )
             if remaining:
                 instructions += (
                     "If essential evidence is still missing and you know a new public HTTPS URL that provides it, "
                     "set fetch_url to that URL. Makita will ask OPA before making the request. Use only public "
-                    "URLs with no credentials, queries, fragments, or personal information. "
+                    "URLs with no credentials, fragments, or personal information. "
+                    "Use query strings only as specified by a configured source template. "
                 )
             else:
                 instructions += 'This is your final response. Set fetch_url to "". '
