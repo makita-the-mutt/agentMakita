@@ -5,14 +5,14 @@ from http.client import HTTPConnection, HTTPException
 import json
 from uuid import uuid4
 
-from a2a_server import CARD_PATH, CLOUD_CONSENT, CLOUD_EXTENSION, DIAGNOSTIC_PART, MAX_BODY, RPC_PATH, VERSION
+from a2a_server import CARD_PATH, DIAGNOSTIC_PART, MAX_BODY, RPC_PATH, VERSION
 
 
 class A2AClientError(Exception):
     pass
 
 
-def cloud_routes(port: int) -> list[str]:
+def check_local_listener(port: int) -> None:
     connection = HTTPConnection("127.0.0.1", port, timeout=5)
     try:
         connection.request("GET", CARD_PATH)
@@ -21,13 +21,8 @@ def cloud_routes(port: int) -> list[str]:
             raise A2AClientError(f"Could not read the Agent Card (HTTP {response.status}).")
         card = json.loads(response.read(MAX_BODY + 1))
         for extension in card["capabilities"].get("extensions", []):
-            if extension.get("uri") == CLOUD_EXTENSION:
-                routes = extension["params"]["routes"]
-                if (not isinstance(routes, list) or any(not isinstance(route, str) for route in routes)
-                        or extension.get("required") is not bool(routes)):
-                    raise ValueError("Invalid cloud route declaration.")
-                return routes
-        return []
+            if extension.get("uri") == "urn:agentmakita:cloud-consent" and extension.get("required") is not False:
+                raise A2AClientError("This listener requires cloud inference. Restart it with the current Makita code.")
     except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
         raise A2AClientError(f"Could not check the listener's cloud routes ({error}).") from error
     finally:
@@ -35,7 +30,7 @@ def cloud_routes(port: int) -> list[str]:
 
 
 @contextmanager
-def request_message(port: int, prompt: str, timeout: float, method: str, *, allow_cloud: bool = False,
+def request_message(port: int, prompt: str, timeout: float, method: str, *,
                     worker_token: str | None = None):
     request_id = str(uuid4())
     request = {
@@ -47,9 +42,6 @@ def request_message(port: int, prompt: str, timeout: float, method: str, *, allo
     headers = {"Content-Type": "application/json", "A2A-Version": VERSION}
     if worker_token:
         headers["Authorization"] = f"Bearer {worker_token}"
-    if allow_cloud:
-        request["params"]["metadata"] = {CLOUD_CONSENT: True}
-        headers["A2A-Extensions"] = CLOUD_EXTENSION
     body = json.dumps(request, ensure_ascii=False).encode()
     if len(body) > MAX_BODY:
         raise A2AClientError("The A2A request exceeds 64 KiB. Shorten the message.")
@@ -73,15 +65,15 @@ def check_envelope(reply: dict, request_id: str) -> dict:
     return reply
 
 
-def send_message(port: int, prompt: str, timeout: float, *, allow_cloud: bool = False,
+def send_message(port: int, prompt: str, timeout: float, *,
                  worker_token: str | None = None) -> dict:
-    with request_message(port, prompt, timeout, "SendMessage", allow_cloud=allow_cloud,
+    with request_message(port, prompt, timeout, "SendMessage",
                          worker_token=worker_token) as (response, request_id):
         return check_envelope(json.load(response), request_id)
 
 
-def stream_message(port: int, prompt: str, timeout: float, *, allow_cloud: bool = False):
-    with request_message(port, prompt, timeout, "SendStreamingMessage", allow_cloud=allow_cloud) as (response, request_id):
+def stream_message(port: int, prompt: str, timeout: float):
+    with request_message(port, prompt, timeout, "SendStreamingMessage") as (response, request_id):
         if response.headers.get_content_type() != "text/event-stream":
             yield check_envelope(json.load(response), request_id)
             return

@@ -1,6 +1,8 @@
-"""Regression checks for the OPA tool boundary and the standard A2A path."""
+"""Regression checks for the OPA tool boundary and the Makita entry points."""
 
 import argparse
+from contextlib import redirect_stdout
+from io import StringIO
 import json
 from pathlib import Path
 import socket
@@ -8,23 +10,49 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import UUID
 
-from a2a_server import InferenceReply, RpcError, ask_codex
-from makita_config import a2a_opa_port, add_a2a_arguments
+from a2a_server import InferenceReply, RpcError, ask_codex, main as listener_main
+from makita_config import add_opa_argument, opa_port, validate
 from opa_broker import ActionError, PolicySession, authorize, execute, fetch, perform_action, public_address, resource
 from orchestrator import PLAN_SCHEMA, orchestrate
+from run_agent import main as one_off_main
 
 
 class PolicyTests(unittest.TestCase):
-    def test_standard_is_default_and_can_override_saved_opa(self):
+    def test_opa_is_always_configured(self):
         parser = argparse.ArgumentParser()
-        add_a2a_arguments(parser)
-        self.assertIsNone(a2a_opa_port(parser, parser.parse_args([]), {}, text_only=False))
-        config = {"a2a": {"access_mode": "opa", "opa_port": 9000}}
-        self.assertEqual(a2a_opa_port(parser, parser.parse_args([]), config, text_only=False), 9000)
-        self.assertIsNone(a2a_opa_port(parser, parser.parse_args(["--access-mode", "standard"]),
-                                       config, text_only=True))
-        with patch.object(parser, "error", side_effect=ValueError), self.assertRaises(ValueError):
-            a2a_opa_port(parser, parser.parse_args([]), config, text_only=True)
+        add_opa_argument(parser)
+        self.assertEqual(opa_port(parser, parser.parse_args([]), {}), 8181)
+        config = {"a2a": {"access_mode": "standard", "web_search": "live",
+                          "shell_network_domains": ["example.com"], "opa_port": 9000}}
+        validate(config)
+        self.assertEqual(opa_port(parser, parser.parse_args([]), config), 9000)
+        self.assertEqual(opa_port(parser, parser.parse_args(["--opa-port", "9001"]), config), 9001)
+
+    @patch("opa_broker.fetch")
+    @patch("opa_broker.HTTPConnection")
+    def test_unavailable_opa_blocks_lookup(self, connect, fetch_mock):
+        connect.return_value.request.side_effect = ConnectionRefusedError
+        action = {"resource": resource("https://example.com/"), "expires_at_ns": 10**24}
+        self.assertIn("OPA decision unavailable", execute(8181, action)["text"])
+        fetch_mock.assert_not_called()
+
+    @patch("a2a_server.ask_codex", return_value=InferenceReply("reply"))
+    @patch("a2a_server.serve")
+    @patch("a2a_server.load_config", return_value={"a2a": {"access_mode": "standard", "opa_port": 9000}})
+    def test_standalone_loads_policy_even_with_old_access_setting(self, load, serve, infer):
+        with patch("sys.argv", ["a2a_server.py"]):
+            listener_main()
+        serve.call_args.args[1]("test")
+        policy = infer.call_args.kwargs["policy"]
+        self.assertEqual((policy.port, policy.role), (9000, "standalone"))
+
+    @patch("run_agent.ask_codex", return_value=InferenceReply("reply"))
+    @patch("run_agent.load_config", return_value={})
+    def test_one_off_uses_the_same_policy(self, load, infer):
+        with patch("sys.argv", ["run_agent.py", "--opa-port", "9001", "test"]), redirect_stdout(StringIO()):
+            self.assertEqual(one_off_main(), 0)
+        policy = infer.call_args.kwargs["policy"]
+        self.assertEqual((policy.port, policy.role), (9001, "standalone"))
 
     def test_resource_rejects_ambiguous_or_nonpublic_url_forms(self):
         for url in ("http://example.com/", "https://fixture@localhost/", "https://127.0.0.1/",
@@ -124,7 +152,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(perform.call_args_list[0].args[2], perform.call_args_list[1].args[2])
 
     @patch("a2a_server.subprocess.run")
-    def test_ask_codex_disables_standard_tools_only_for_opa(self, runner):
+    def test_ask_codex_always_disables_direct_tools(self, runner):
         def codex(command, **options):
             output = Path(command[command.index("--output-last-message") + 1])
             output.write_text('{"fetch_url":"","answer":"reply"}'
@@ -132,11 +160,7 @@ class PolicyTests(unittest.TestCase):
             return Mock(returncode=0)
 
         runner.side_effect = codex
-        ask_codex("test", network_domains=("example.com",))
-        standard = runner.call_args.args[0]
-        self.assertIn('permissions.public-fetch.network.enabled=true', standard)
-        self.assertEqual(standard[standard.index("--web-search") + 1], "live")
-        ask_codex("test", network_domains=("example.com",), policy=PolicySession(8181, "run", "worker"))
+        ask_codex("test", policy=PolicySession(8181, "run", "worker"))
         opa = runner.call_args.args[0]
         self.assertNotIn('permissions.public-fetch.network.enabled=true', opa)
         for feature in ("shell_tool", "view_image", "goals", "skill_mcp_dependency_install"):
@@ -169,14 +193,13 @@ class PolicyTests(unittest.TestCase):
             return Mock(returncode=0)
 
         def dispatch(name, task, progress, **options):
-            reply = ask_codex(task, mode=options["mode"], policy=options["policy"])
+            reply = ask_codex(task, model=options["model"], policy=options["policy"])
             return {"worker": name, "reply": reply.text, "diagnostics": reply.diagnostics}
 
         runner.side_effect = codex
         worker.side_effect = dispatch
         reply = orchestrate(f"Delegate this lookup to a worker. {task}",
-                            mode="local", model="local", workers=[("local", "local")],
-                            requires_cloud=False, progress=lambda _: None, opa_port=8181)
+                            model="local", workers=["local"], progress=lambda _: None)
         self.assertEqual(schemas[0], PLAN_SCHEMA)
         self.assertEqual(worker.call_args.args[1], task)
         worker_policy = worker.call_args.kwargs["policy"]
@@ -190,14 +213,12 @@ class PolicyTests(unittest.TestCase):
     @patch("a2a_server.perform_action")
     @patch("a2a_server._ask_codex")
     def test_opa_planner_can_explain_local_inspection_limit(self, infer, perform, worker):
-        answer = "OPA mode cannot inspect this machine's network settings."
+        answer = "Makita cannot inspect this machine's network settings."
         infer.return_value = InferenceReply(json.dumps({"answer": answer, "tasks": []}))
         reply = orchestrate("Delegate a lookup of this machine's network settings.",
-                            mode="local", model="local", workers=[("local", "local")],
-                            requires_cloud=False, progress=lambda _: None, opa_port=8181)
+                            model="local", workers=["local"], progress=lambda _: None)
         self.assertEqual(reply.text, answer)
         self.assertEqual(infer.call_args.args[1], PLAN_SCHEMA)
-        self.assertEqual(infer.call_args.kwargs["policy"].role, "planner")
         perform.assert_not_called()
         worker.assert_not_called()
 
@@ -206,8 +227,7 @@ class PolicyTests(unittest.TestCase):
     def test_orchestration_shares_one_run_across_roles(self, infer, worker):
         infer.side_effect = [InferenceReply('{"answer":"","tasks":["lookup"]}'), InferenceReply("summary")]
         worker.return_value = {"worker": "worker", "reply": "evidence", "diagnostics": ["OPA action denied"]}
-        reply = orchestrate("test", mode="local", model="local", workers=[("local", "local")],
-                            requires_cloud=False, progress=lambda _: None, opa_port=8181)
+        reply = orchestrate("test", model="local", workers=["local"], progress=lambda _: None)
         scopes = [infer.call_args_list[0].kwargs["policy"], worker.call_args.kwargs["policy"],
                   infer.call_args_list[1].kwargs["policy"]]
         self.assertEqual([scope.role for scope in scopes], ["planner", "worker", "synthesizer"])

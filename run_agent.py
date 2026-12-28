@@ -1,97 +1,38 @@
 #!/usr/bin/env python3
-"""Run a one-shot Makita task with Codex in the foreground."""
+"""Run a one-off Makita task with local inference and OPA authorization."""
 
 import argparse
-import os
-from pathlib import Path
-import subprocess
 import sys
+from uuid import uuid4
 
-from makita_config import add_config_argument, load_config
-
-
-AGENT_DIR = Path(__file__).resolve().parent
-
-LOCAL_MODEL_ENV = "MAKITA_LOCAL_MODEL"
-CLOUD_MODEL_ENV = "MAKITA_CLOUD_MODEL"
-DEFAULT_LOCAL_MODEL = "openai/gpt-oss-20b"
-MODEL_HELP = (
-    f"If no model is set in the settings file or CLI, local uses {LOCAL_MODEL_ENV} "
-    f"or {DEFAULT_LOCAL_MODEL}, and cloud uses {CLOUD_MODEL_ENV}."
-)
-
-
-def model_for(mode: str, override: str | None = None) -> str | None:
-    variable = LOCAL_MODEL_ENV if mode == "local" else CLOUD_MODEL_ENV
-    default = DEFAULT_LOCAL_MODEL if mode == "local" else None
-    return (override or "").strip() or os.environ.get(variable, "").strip() or default
-
-
-def codex_command(mode: str, sandbox: str | None, *options: str, model: str | None = None,
-                  managed: bool = False) -> list[str]:
-    if mode == "local":
-        backend_args = ["-c", 'model_provider="lms_win"']
-    elif managed:
-        backend_args = ["-c", 'model_provider="openai"']
-    else:
-        backend_args = ["--profile", "cloud"]
-    selected_model = model_for(mode, model)
-    if selected_model:
-        backend_args.extend(("--model", selected_model))
-    sandbox_args = ["--sandbox", sandbox] if sandbox is not None else []
-    return [
-        "codex",
-        "exec",
-        "-c", 'approval_policy="never"',
-        *sandbox_args,
-        "--skip-git-repo-check",
-        *backend_args,
-        *options,
-        "-",
-    ]
-
-
-def run_codex(mode: str, prompt: str, sandbox: str, model: str | None = None) -> int:
-    command = codex_command(mode, sandbox, model=model)
-    print(f"Makita is running in {mode} mode ({sandbox}).", file=sys.stderr, flush=True)
-    try:
-        result = subprocess.run(command, cwd=AGENT_DIR, input=prompt, text=True)
-    except OSError as error:
-        print(f"Could not start Codex ({error}).", file=sys.stderr)
-        return 127 if isinstance(error, FileNotFoundError) else 1
-    return result.returncode if result.returncode >= 0 else 128 - result.returncode
+from a2a_server import RpcError, ask_codex, diagnostic_text
+from makita_config import MODEL_HELP, add_config_argument, add_opa_argument, load_config, opa_port
+from opa_broker import PolicySession
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, epilog=MODEL_HELP)
     add_config_argument(parser)
-    parser.add_argument("mode", choices=("local", "cloud", "auto"))
+    add_opa_argument(parser)
     parser.add_argument("prompt", help="Task for Makita")
-    parser.add_argument("--model", help="Override the model for a local or cloud run")
-    parser.add_argument("--edit", action="store_true", help="Use the workspace-write sandbox")
+    parser.add_argument("--model", help="Override the LM Studio model ID")
     args = parser.parse_args()
     if not args.prompt.strip():
         parser.error("Provide a non-empty task prompt.")
-    if args.mode == "auto" and args.model is not None:
-        parser.error("Use the one_off tables or the model environment variables to configure auto mode.")
 
-    models = load_config(parser, args).get("one_off", {})
-    sandbox = "workspace-write" if args.edit else "read-only"
-    if args.mode != "auto":
-        model = args.model if args.model is not None else models.get(args.mode, {}).get("model")
-        return run_codex(args.mode, args.prompt, sandbox, model)
-
-    status = run_codex("local", args.prompt, sandbox, models.get("local", {}).get("model"))
-    if status == 130 or not sys.stdin.isatty():
-        return status
-
+    config = load_config(parser, args)
+    settings = config.get("one_off", {})
+    model = args.model or settings.get("model") or settings.get("local", {}).get("model")
+    policy = PolicySession(opa_port(parser, args, config), str(uuid4()), "standalone")
     try:
-        reply = input("Run the same task with OpenAI via the cloud profile? [y/N] ")
-    except EOFError:
-        return status
-    if reply.strip().lower() in {"y", "yes"}:
-        return run_codex("cloud", args.prompt, sandbox, models.get("cloud", {}).get("model"))
-    return status
+        reply = ask_codex(args.prompt, model=model, policy=policy)
+    except RpcError as error:
+        print(error, file=sys.stderr)
+        return 1
+    if reply.diagnostics:
+        print(diagnostic_text(reply.diagnostics), file=sys.stderr)
+    print(reply.text)
+    return 0
 
 
 if __name__ == "__main__":

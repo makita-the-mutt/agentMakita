@@ -14,12 +14,13 @@ import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from makita_config import DOMAIN
-
-
 TOOL = "fetch_public_url"
 ACTION_SECONDS = 12
 MAX_BODY = 64 * 1024
+DOMAIN = re.compile(
+    r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?",
+    re.ASCII | re.IGNORECASE,
+)
 PUBLIC_PATH = re.compile(r"/[a-zA-Z0-9._~,/+-]*")
 IPV6_UNICAST = ipaddress.IPv6Network("2000::/3")
 

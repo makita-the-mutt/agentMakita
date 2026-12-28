@@ -1,50 +1,25 @@
-# Copy to ~/.config/agentmakita/config.toml. Use model IDs available to you.
-# Omitted model settings use MAKITA_LOCAL_MODEL or MAKITA_CLOUD_MODEL.
+# Copy to ~/.config/agentmakita/config.toml. Use model IDs available in LM Studio.
+# Omitted model settings use MAKITA_LOCAL_MODEL or openai/gpt-oss-20b.
+# Configure permitted public lookups in policies/makita.rego.
 
 [a2a]
-access_mode = "standard"  # Use "opa" for all-local, per-action authorization (see README).
-# opa_port = 8181  # Loopback OPA port. Used only in OPA mode.
-# The remaining [a2a] settings govern web access in standard mode.
-web_search = "live"  # Built-in search across domains when supported by the provider.
-
-# Local A2A prefers shell curl for known public HTTPS endpoints within its configured scope.
-# To opt in to direct HTTPS lookups across public domains, uncomment this line alone.
-# shell_network_domains = ["*"]
-
-# To allow web lookups only on specific hosts, set web_search = "disabled" above.
-# Then uncomment the list below and keep only the exact hostnames you want.
-# This list replaces the built-in shell allowlist. Leaving it commented uses the defaults.
-# Use shell_network_domains = [] to disable all direct shell requests.
-# Remove any --web-search or --allow-network-domain launch flags, then restart Makita.
-# shell_network_domains = [
-#     "query1.finance.yahoo.com",
-#     "query2.finance.yahoo.com",
-#     "data.sec.gov",
-#     "api.weather.gov",
-# ]
+opa_port = 8181  # Loopback OPA port for every Makita entry point.
 
 [orchestrator]
 port = 8766
 max_workers = 5
-mode = "local"
 # model = "<LM Studio model ID>"
 
 [workers.defaults]
-mode = "local"
 # model = "<LM Studio model ID>"
 
-# Optional override for the second delegated task.
+# Optional model override for the second delegated task.
 # [workers.slots."2"]
-# mode = "cloud"
-# model = "<OpenAI model ID>"
+# model = "<LM Studio model ID>"
 
 [standalone.default]
 port = 8765
-mode = "local"
 # model = "<LM Studio model ID>"
 
-[one_off.local]
+[one_off]
 # model = "<LM Studio model ID>"
-
-[one_off.cloud]
-# model = "<OpenAI model ID>"

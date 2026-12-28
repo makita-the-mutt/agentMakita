@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 import json
 import os
+from pathlib import Path
 from secrets import token_urlsafe
 import selectors
 import signal
@@ -21,12 +22,12 @@ from a2a_server import (
     process_status, serve, worker_startup_error,
 )
 from makita_config import (
-    DEFAULT_WEB_SEARCH, a2a_network_domains, a2a_opa_port, add_a2a_arguments, add_config_argument, load_config,
-    select_backend,
+    DEFAULT_OPA_PORT, MODEL_HELP, add_config_argument, add_opa_argument, configured_model, load_config, local_model,
+    opa_port,
 )
 from opa_broker import PolicySession
-from run_agent import AGENT_DIR, CLOUD_MODEL_ENV, MODEL_HELP, model_for
 
+AGENT_DIR = Path(__file__).resolve().parent
 PORT = 8766
 DEFAULT_MAX_WORKERS = 5
 STARTUP_TIMEOUT = 10
@@ -44,33 +45,22 @@ PLAN_SCHEMA = {
 }
 
 
-def orchestrator_card(port: int, *, mode: str, cloud_routes: list[str]) -> dict:
-    card = agent_card(port, mode=mode, cloud_routes=cloud_routes)
+def orchestrator_card(port: int) -> dict:
+    card = agent_card(port)
     card["name"] = "Makita Orchestrator"
-    card["description"] = f"Makita orchestrator with {mode} inference and configurable A2A workers."
+    card["description"] = "Makita coordinates local A2A workers and authorizes public lookups through OPA."
     card["capabilities"]["streaming"] = True
-    card["skills"][0]["description"] = "Answer directly or coordinate read-only tasks across local workers."
+    card["skills"][0]["description"] = "Answer directly or coordinate tasks across local workers."
     return card
 
 
-def worker_task(name: str, task: str, progress: Callable[[str], None], *, mode: str, model: str,
-                text_only: bool, web_search: str = DEFAULT_WEB_SEARCH, network_domains: tuple[str, ...] = (),
-                policy: PolicySession | None = None) -> dict:
+def worker_task(name: str, task: str, progress: Callable[[str], None], *, model: str,
+                policy: PolicySession) -> dict:
     try:
         command = [sys.executable, "-B", str(AGENT_DIR / "a2a_server.py"), "--no-config", "--port", "0", "--print-port",
-                   "--mode", mode, f"--model={model}", "--web-search", web_search]
-        worker_token = None
-        environment = None
-        if policy:
-            worker_token = token_urlsafe()
-            environment = {**os.environ, WORKER_TOKEN_ENV: worker_token}
-            command.extend(("--access-mode", "opa", "--opa-port", str(policy.port),
-                            "--worker-run-id", policy.run_id))
-        elif text_only:
-            command.append("--text-only")
-        elif mode == "local":
-            for domain in network_domains:
-                command.extend(("--allow-network-domain", domain))
+                   f"--model={model}", "--opa-port", str(policy.port), "--worker-run-id", policy.run_id]
+        worker_token = token_urlsafe()
+        environment = {**os.environ, WORKER_TOKEN_ENV: worker_token}
         with tempfile.TemporaryFile() as stderr:
             process = subprocess.Popen(
                 command, stdout=subprocess.PIPE, stderr=stderr, start_new_session=True, env=environment,
@@ -94,11 +84,10 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, mode: 
                         raise A2AClientError("Worker reported an invalid startup port.") from None
                     if not 0 < port <= 65535:
                         raise A2AClientError("Worker reported an invalid startup port.")
-                progress(f"Sending to {name} ({mode}, {model}) over A2A on port {port}:\n{task}")
+                progress(f"Sending to {name} (local, {model}) over A2A on port {port}:\n{task}")
                 diagnostics = []
                 try:
-                    reply = send_message(port, task, WORKER_TIMEOUT, allow_cloud=mode == "cloud",
-                                         worker_token=worker_token)
+                    reply = send_message(port, task, WORKER_TIMEOUT, worker_token=worker_token)
                     answer = reply_text(reply, diagnostics=diagnostics)
                 except A2AClientError as error:
                     if (code := process.poll()) is not None:
@@ -127,26 +116,18 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, mode: 
         return {"worker": name, "task": task, "error": message}
 
 
-def orchestrate(prompt: str, *, mode: str, model: str, workers: list[tuple[str, str]],
-                requires_cloud: bool, progress: Callable[[str], None],
-                web_search: str = DEFAULT_WEB_SEARCH, network_domains: tuple[str, ...] = (),
-                opa_port: int | None = None) -> InferenceReply:
-    run_id = str(uuid4()) if opa_port else ""
-    if opa_port:
-        web_search = "disabled"
-        network_domains = ()
-    infer = partial(ask_codex, mode=mode, model=model, text_only=requires_cloud, web_search=web_search,
-                    network_domains=network_domains)
-    progress(f"Planning your request with {mode} Codex ({model}).")
-    task_scope = ("" if requires_cloud else "Follow AGENTS.md and keep sensitive information local.")
-    planning_scope = ""
-    if opa_port:
-        planning_scope = (
-            "In OPA mode, include any supplied public lookup URL verbatim in the relevant worker task. "
-            "Workers can request public HTTPS lookups through OPA. Local system inspection is unavailable, "
-            "including reading this machine's network settings. If the request requires local inspection, "
-            "explain that limitation in answer and leave tasks empty. "
-        )
+def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callable[[str], None],
+                policy_port: int = DEFAULT_OPA_PORT) -> InferenceReply:
+    run_id = str(uuid4())
+    infer = partial(ask_codex, model=model)
+    progress(f"Planning your request with local Codex ({model}).")
+    task_scope = "Keep sensitive information local."
+    planning_scope = (
+        "Include any supplied public lookup URL verbatim in the relevant worker task. "
+        "Workers can request public HTTPS lookups through OPA. Local system inspection is unavailable, "
+        "including reading this machine's network settings. If the request requires local inspection, "
+        "explain that limitation in answer and leave tasks empty. "
+    )
     planned = infer(
         "You are the Makita orchestrator. Delegate read-only work by default, even "
         "when the user has not requested delegation. "
@@ -164,12 +145,12 @@ def orchestrate(prompt: str, *, mode: str, model: str, workers: list[tuple[str, 
         'schema, with "answer" (a string) and "tasks" (an array of strings). Do not use Markdown.\n\n'
         f"User request:\n{prompt}",
         PLAN_SCHEMA,
-        policy=PolicySession(opa_port, run_id, "planner") if opa_port else None,
+        policy=PolicySession(policy_port, run_id, "planner"),
     )
     raw_plan = planned.text
     try:
         lines = raw_plan.splitlines()
-        if lines[0] in {"```json", "```"} and lines[-1] == "```":
+        if lines and lines[0] in {"```json", "```"} and lines[-1] == "```":
             raw_plan = "\n".join(lines[1:-1])
         plan = json.loads(raw_plan)
         tasks = plan["tasks"]
@@ -181,7 +162,7 @@ def orchestrate(prompt: str, *, mode: str, model: str, workers: list[tuple[str, 
         if not tasks and not answer.strip():
             raise ValueError
     except (KeyError, TypeError, ValueError, RecursionError):
-        message = f"{mode.capitalize()} Codex did not return a valid delegation plan."
+        message = "Local Codex did not return a valid delegation plan."
         if planned.diagnostics:
             message += "\n\n" + diagnostic_text(planned.diagnostics)
         raise RpcError(-32603, message) from None
@@ -194,13 +175,11 @@ def orchestrate(prompt: str, *, mode: str, model: str, workers: list[tuple[str, 
     progress(f"Starting {len(tasks)} Makita worker(s).")
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         work = [pool.submit(worker_task, f"Makita worker {number}", task, progress,
-                            mode=worker_mode, model=worker_model, text_only=requires_cloud, web_search=web_search,
-                            network_domains=network_domains,
-                            policy=PolicySession(opa_port, run_id, "worker") if opa_port else None)
-                for number, (task, (worker_mode, worker_model)) in enumerate(zip(tasks, workers), start=1)]
+                            model=worker_model, policy=PolicySession(policy_port, run_id, "worker"))
+                for number, (task, worker_model) in enumerate(zip(tasks, workers), start=1)]
         results = [future.result() for future in work]
 
-    progress(f"Workers have stopped. Combining their results with {mode} Codex ({model}).")
+    progress(f"Workers have stopped. Combining their results with local Codex ({model}).")
     diagnostics = [f"Planning: {note}" for note in planned.diagnostics]
     for result in results:
         if "error" in result:
@@ -216,7 +195,7 @@ def orchestrate(prompt: str, *, mode: str, model: str, workers: list[tuple[str, 
             "or evidence gaps that matter to the answer. Do not invent HTTP statuses, tool calls, "
             f"or reasons for failures. {task_scope}\n\n"
             f"User request:\n{prompt}\n\nWorker results:\n{json.dumps(results, ensure_ascii=False)}",
-            policy=PolicySession(opa_port, run_id, "synthesizer") if opa_port else None,
+            policy=PolicySession(policy_port, run_id, "synthesizer"),
         )
     except RpcError as error:
         if diagnostics:
@@ -228,14 +207,12 @@ def orchestrate(prompt: str, *, mode: str, model: str, workers: list[tuple[str, 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, epilog=MODEL_HELP)
     add_config_argument(parser)
-    add_a2a_arguments(parser)
+    add_opa_argument(parser)
     parser.add_argument("--port", type=int)
     parser.add_argument("--max-workers", type=int)
-    parser.add_argument("--mode", choices=("local", "cloud"), help="Orchestrator inference mode")
     parser.add_argument("--model", help="Model ID for planning and synthesis")
-    parser.add_argument("--worker-mode", choices=("local", "cloud"), help="Default worker mode")
     parser.add_argument("--worker-model", help="Default worker model ID")
-    parser.add_argument("--worker", action="append", default=[], metavar="SLOT:MODE[:MODEL]",
+    parser.add_argument("--worker", action="append", default=[], metavar="SLOT:MODEL",
                         help="Override a numbered worker slot. Repeat for multiple slots.")
     args = parser.parse_args()
     config = load_config(parser, args)
@@ -244,55 +221,35 @@ def main() -> None:
     max_workers = settings.get("max_workers", DEFAULT_MAX_WORKERS) if args.max_workers is None else args.max_workers
     if max_workers < 1:
         parser.error("--max-workers must be at least 1")
-    mode, override = select_backend(settings, args.mode, args.model)
-    model = model_for(mode, override)
-    if model is None:
-        parser.error(f"Cloud orchestration requires a model in the settings file, --model, or {CLOUD_MODEL_ENV}.")
+    saved_model = configured_model(parser, settings, "orchestrator")
+    model = local_model(args.model or saved_model)
 
     worker_settings = config.get("workers", {})
     defaults = worker_settings.get("defaults", {})
     slots = worker_settings.get("slots", {})
-    default_mode, default_model = select_backend(defaults, args.worker_mode, args.worker_model)
+    default_model = configured_model(parser, defaults, "workers.defaults")
+    default_model = local_model(args.worker_model or default_model)
     worker_overrides = {}
     for entry in args.worker:
-        slot_text, _, backend = entry.partition(":")
-        worker_mode, _, worker_model = backend.partition(":")
+        slot_text, _, worker_model = entry.partition(":")
         try:
             slot = int(slot_text)
         except ValueError:
-            parser.error("--worker expects SLOT:MODE[:MODEL].")
-        if not 1 <= slot <= max_workers or slot in worker_overrides or worker_mode not in {"local", "cloud"}:
-            parser.error("--worker requires a unique slot within --max-workers and mode local or cloud.")
-        worker_overrides[slot] = (worker_mode, worker_model or None)
+            parser.error("--worker expects SLOT:MODEL.")
+        if not 1 <= slot <= max_workers or slot in worker_overrides or not worker_model.strip():
+            parser.error("--worker requires a unique slot within --max-workers and an LM Studio model ID.")
+        worker_overrides[slot] = worker_model
 
     workers = []
-    cloud_routes = ["orchestrator"] if mode == "cloud" else []
     for slot in range(1, max_workers + 1):
-        worker_mode, worker_model = select_backend(
-            slots.get(str(slot), {}), *worker_overrides.get(slot, (None, None)),
-            default_mode=default_mode, configured_default_mode=defaults.get("mode", "local"),
-        )
-        if worker_model is None and worker_mode == default_mode:
-            worker_model = default_model
-        worker_model = model_for(worker_mode, worker_model)
-        if worker_model is None:
-            parser.error(f"Cloud worker {slot} requires a model ID or {CLOUD_MODEL_ENV}.")
-        workers.append((worker_mode, worker_model))
-        if worker_mode == "cloud":
-            cloud_routes.append(f"worker slot {slot}")
-    requires_cloud = bool(cloud_routes)
-    web_search = args.web_search or config.get("a2a", {}).get("web_search", DEFAULT_WEB_SEARCH)
-    network_domains = a2a_network_domains(parser, args, config)
-    opa_port = a2a_opa_port(parser, args, config, text_only=requires_cloud)
-    run = partial(orchestrate, mode=mode, model=model, workers=workers,
-                  requires_cloud=requires_cloud, web_search=web_search, network_domains=network_domains,
-                  opa_port=opa_port)
+        saved_slot_model = configured_model(parser, slots.get(str(slot), {}), f"workers.slots.{slot}")
+        workers.append(worker_overrides.get(slot) or saved_slot_model or default_model)
+    run = partial(orchestrate, model=model, workers=workers, policy_port=opa_port(parser, args, config))
     serve(
         port,
         lambda prompt: run(prompt, progress=lambda text: None),
-        partial(orchestrator_card, mode=mode, cloud_routes=cloud_routes),
+        orchestrator_card,
         stream=lambda prompt, progress: run(prompt, progress=progress),
-        requires_cloud=requires_cloud,
     )
 
 

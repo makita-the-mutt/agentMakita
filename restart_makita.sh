@@ -80,7 +80,7 @@ start_makita_unit() {
             printf '\n--- Starting %s (creating transient user unit) ---\n' "$unit"
             systemd-run --user --unit="$unit" --collect --working-directory="$repo" \
                 --property=Restart=on-failure --property=RestartSec=3s --setenv="PATH=$PATH" \
-                "$python" -B -u "$repo/$entrypoint" --port "$port"
+                "$python" -B -u "$repo/$entrypoint" --port "$port" --opa-port "$opa_port"
             ;;
         *)
             printf 'Makita user service unavailable: %s (load state: %s)\n' "$unit" "$state" >&2
@@ -101,6 +101,23 @@ if [[ $opa_state != loaded ]]; then
 fi
 
 lm_log=$(mktemp)
+show_service_journals() {
+    local entries
+    local -a query=(--since "$started" --quiet --no-pager --output=short-iso
+                    --user-unit="$opa_unit" --user-unit="${units[0]}" --user-unit="${units[1]}")
+    if entries=$(journalctl --user "${query[@]}" 2>/dev/null) && [[ -n $entries ]]; then
+        printf '%s\n' "$entries"
+        return
+    fi
+    # Without a separate persistent user journal, user services can log to the shared journal.
+    entries=$(journalctl "${query[@]}") || true
+    if [[ -n $entries ]]; then
+        printf '%s\n' "$entries"
+    else
+        printf 'No journal entries available for the OPA and Makita user services since %s.\n' "$started"
+    fi
+}
+
 show_logs() {
     local result=$?
     trap - EXIT
@@ -116,8 +133,7 @@ show_logs() {
     fi
     rm -f -- "$lm_log"
     printf '\n--- OPA and Makita service journals ---\n'
-    journalctl --since "$started" --no-pager --output=short-iso \
-        --user-unit="$opa_unit" --user-unit="${units[0]}" --user-unit="${units[1]}" || true
+    show_service_journals
     exit "$result"
 }
 trap show_logs EXIT
