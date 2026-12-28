@@ -1,6 +1,6 @@
 # agentMakita
 
-Makita runs Codex as an always-on agent or a one-off terminal command. Send a text prompt and the orchestrator can answer directly or delegate over A2A (Agent2Agent). Each agent can use a Codex-compatible model through LM Studio or an OpenAI cloud model. The starter configuration uses local inference.
+Makita runs Codex as an always-on agent or a one-off terminal command. Send a text prompt and the orchestrator can answer directly or delegate over A2A (Agent2Agent). Each agent can use a Codex-compatible model through [LM Studio](https://lmstudio.ai/) or an OpenAI cloud model. The starter configuration uses local inference.
 
 ## Table of contents
 
@@ -22,7 +22,7 @@ Makita runs Codex as an always-on agent or a one-off terminal command. Send a te
 
 ## Workflow and architecture
 
-The agents and Codex CLI run on your computer. A2A messages travel over loopback. Each agent's model settings determine whether Codex sends inference input to LM Studio or OpenAI.
+The agents and Codex CLI run on your computer. A2A messages travel over loopback. Each agent's model settings determine whether Codex sends inference input to [LM Studio](https://lmstudio.ai/) or OpenAI.
 
 ```mermaid
 ---
@@ -85,42 +85,42 @@ flowchart LR
 | --- | --- | --- |
 | Standalone A2A | Text client ↔ Standalone agent ↔ Codex | A standalone listener runs the request directly. |
 | One-off | Terminal ↔ One-off launcher ↔ Codex | The launcher runs a single task and exits. |
-| Local inference | Codex ↔ LM Studio | Codex calls the configured local model. |
+| Local inference | Codex ↔ [LM Studio](https://lmstudio.ai/) | Codex calls the configured local model. |
 | Cloud inference | Codex ↔ OpenAI | Codex sends inference input to the configured cloud model. |
 
 ## Getting started
 
-Run your first task locally using your saved `config.toml`.
+Run your first task locally using the included `config.example.toml`.
 
-1. Make sure Python 3.11 or newer and the Codex CLI are on your `PATH`. In LM Studio, load a Codex-compatible model, start the local server on port `1234`, and copy the model ID shown by `curl -fsS http://localhost:1234/v1/models`.
-2. From the repository directory, create `~/.config/agentmakita/config.toml` from the template if the file is missing.
+1. Make sure Python 3.11 or newer and the Codex CLI are on your `PATH`. In [LM Studio](https://lmstudio.ai/docs/integrations/codex), load a model that supports the Responses API, start the local server on port `1234`, and copy the exact model ID from `curl -fsS http://localhost:1234/v1/models`. Choose a model with tool-calling support if your tasks use tools.
+2. From the repository directory, start the orchestrator. Replace `<LM Studio model ID>` with the exact ID you copied.
 
    ```bash
-   test -e ~/.config/agentmakita/config.toml ||
-     install -D -m 600 config.example.toml ~/.config/agentmakita/config.toml
+   MAKITA_LOCAL_MODEL='<LM Studio model ID>' python3 -B orchestrator.py --config config.example.toml
    ```
 
-   For an all-local run, set `mode = "local"` and `model = "<LM Studio model ID>"` in both `[orchestrator]` and `[workers.defaults]`. Replace the placeholder with the ID you copied and remove the leading `#` from each `model` line. If you already have local models configured for both routes, go straight to step 3.
+   The example file leaves the model settings commented out, so the orchestrator and its local workers both use `MAKITA_LOCAL_MODEL` for this launch.
 
-3. Start the orchestrator. It loads your saved configuration automatically.
-
-   ```bash
-   python3 -B orchestrator.py
-   ```
-
-4. Open a second terminal in the same directory and send a prompt.
+3. Open a second terminal in the same directory and send a prompt to the example configuration’s port, `8766`.
 
    ```bash
-   python3 -B send_a2a.py "Explain in one sentence what you can help with."
+   python3 -B send_a2a.py --config config.example.toml "Explain in one sentence what you can help with."
    ```
 
 Press `Ctrl+C` in the first terminal to stop the orchestrator. See [Run the Makita orchestrator](#run-the-makita-orchestrator) to keep it running in the background.
 
 ## Full `config.toml` example
 
-Makita reads persistent settings from `~/.config/agentmakita/config.toml` at startup. The [starter template](config.example.toml) uses local mode for all A2A routes and leaves model IDs commented out. Follow [Getting started](#getting-started) to create and edit your copy. Restart each affected listener after an edit. One-off runs and the text client read settings on each invocation. Use `--config PATH` to select another file in place of the saved configuration. Keep live settings outside the checkout and leave credentials in the provider's authentication setup.
+Makita reads `~/.config/agentmakita/config.toml` by default. To save your settings, create a copy of the [starter template](config.example.toml) if the file is missing.
 
-This example runs the orchestrator, worker slot 1, and the default standalone agent through LM Studio. Worker slot 2 and the named standalone agent `research` use OpenAI. Replace each placeholder with a model ID available to that route. To switch an A2A agent between local and cloud, change both its `mode` and its `model`.
+```bash
+test -e ~/.config/agentmakita/config.toml ||
+  install -D -m 600 config.example.toml ~/.config/agentmakita/config.toml
+```
+
+For a persistent all-local setup, set `model` to your exact model ID in both `[orchestrator]` and `[workers.defaults]` and keep `mode = "local"` in both. Run `python3 -B orchestrator.py` to load the saved file. Use `--config PATH` to select a different file in its place. Restart each affected listener after an edit. One-off runs and the text client read settings on each invocation. Keep live settings outside the checkout and leave credentials in the provider's authentication setup.
+
+This example runs the orchestrator, worker slot 1, and the default standalone agent through [LM Studio](https://lmstudio.ai/). Worker slot 2 and the named standalone agent `research` use OpenAI. Replace each placeholder with a model ID available to that route. To switch an A2A agent between local and cloud, change both its `mode` and its `model`.
 
 ```toml
 [orchestrator]
@@ -166,11 +166,11 @@ model = "<OpenAI model ID for one-off tasks>"
 
 ### Model IDs and defaults
 
-Makita uses the model from the command line, then the applicable TOML `model`, then the environment variable for the selected mode. `MAKITA_LOCAL_MODEL` and `MAKITA_CLOUD_MODEL` still work as fallbacks. Omit or comment out a `model` in TOML to use the fallback. Environment variables select model IDs and leave route modes unchanged. A running service sees only the environment inherited at launch.
+Makita checks the command-line model flag first, then the applicable `model` in the selected TOML file, then the environment variable for the route’s mode (`MAKITA_LOCAL_MODEL` or `MAKITA_CLOUD_MODEL`). A TOML `model` takes precedence over the environment variable. With `--config config.example.toml` as shipped, the model fields are commented out and all A2A routes use `local` mode, so `MAKITA_LOCAL_MODEL` supplies the model for each route without a command-line model flag. The inline assignment in [Getting started](#getting-started) applies to that launch. Environment variables select model IDs and leave route modes unchanged. A running service sees only the environment inherited at launch.
 
 A worker slot's settings take precedence over group defaults. With no slot model, it inherits the group model if their modes match. Launch flags such as `--mode`, `--model`, `--max-workers`, `--worker-mode`, `--worker-model`, and `--worker '2:cloud:MODEL_ID'` override their corresponding settings. If a flag changes a route's mode, the configured model for the previous mode is skipped.
 
-- **Local** falls back to `openai/gpt-oss-20b` as an example when no model is set in flags, TOML, or the environment. Start LM Studio's server and run `curl -fsS http://localhost:1234/v1/models` to find the exact ID. Choose a model that supports the Responses endpoint with Codex. For all-local tasks that use tools, choose a model with tool-calling support. [LM Studio's Codex guide](https://lmstudio.ai/docs/integrations/codex)
+- **Local** falls back to `openai/gpt-oss-20b` when no model is set in flags, TOML, or the environment. See [Getting started](#getting-started) to find the exact ID for your model.
 - **Cloud** A2A listeners require a model ID from flags, TOML, or the environment. A one-off cloud run can also fall back to the model from the Codex `cloud` profile. Cloud A2A agents use the built-in OpenAI provider and Codex sign-in. Check sign-in with `codex login status`. [Codex CLI reference](https://developers.openai.com/codex/cli/reference)
 
 ## Run the Makita orchestrator
@@ -185,7 +185,7 @@ systemd-run --user --unit=agentmakita-orchestrator --property=Restart=on-failure
   /usr/bin/python3 -B "$PWD/orchestrator.py"
 ```
 
-The service survives terminal closure and restarts on failure while the user manager is running. Start it again after reboot. Keep LM Studio running for local agents.
+The service survives terminal closure and restarts on failure while the user manager is running. Start it again after reboot. Keep [LM Studio](https://lmstudio.ai/) running for local agents.
 
 ```bash
 systemctl --user status agentmakita-orchestrator.service
@@ -215,7 +215,7 @@ python3 run_agent.py auto "Draft a generic disk-usage troubleshooting checklist.
 
 | Mode | Behavior |
 | --- | --- |
-| `local` | Uses LM Studio through the `lms_win` Codex provider. |
+| `local` | Uses [LM Studio](https://lmstudio.ai/) through the `lms_win` Codex provider. |
 | `cloud` | Uses OpenAI through the Codex `cloud` profile. |
 | `auto` | Runs locally first. In an interactive terminal, type `y` to send the original prompt in a separate cloud run or press Enter to finish. Non-interactive runs stop after the local run. |
 
@@ -237,7 +237,7 @@ Cloud-enabled A2A routes use text-only Codex runs with shell, web search, and co
 
 ### LM Studio
 
-On a fresh setup, add the `lms_win` provider to `~/.codex/config.toml`. If the provider already exists, use its existing entry.
+Start [LM Studio](https://lmstudio.ai/) and find your model ID as described in [Getting started](#getting-started). For local one-off runs, Makita expects a provider named `lms_win`. Add this entry to `~/.codex/config.toml` if it’s missing.
 
 ```toml
 [model_providers.lms_win]
@@ -246,7 +246,7 @@ base_url = "http://localhost:1234/v1"
 wire_api = "responses"
 ```
 
-This provider entry configures the connection for local one-off runs. Set `model` in `[one_off.local]` in Makita's TOML to choose the model. A2A listeners use their own model settings and Makita's managed local connection. If Codex cannot connect, query `/v1/models` from the same terminal and check that the server lists the selected model ID. If LM Studio runs elsewhere, the one-off launcher uses the address in this provider's `base_url`.
+Set `model` in `[one_off.local]` in Makita’s `config.toml`. If [LM Studio](https://lmstudio.ai/) listens at a different address for one-off runs, update `base_url`. Makita configures the provider automatically for A2A listeners.
 
 ### OpenAI cloud
 
@@ -275,7 +275,7 @@ Before staging, review the files locally for personal or confidential material a
 
 ### Codex during privacy review
 
-Keep this configuration in the ignored `.codex/config.toml` for a trusted checkout. Launch Codex from this checkout using the local LM Studio model. Do GitHub pushes separately from your own terminal.
+Keep this configuration in the ignored `.codex/config.toml` for a trusted checkout. Launch Codex from this checkout using the local [LM Studio](https://lmstudio.ai/) model. Do GitHub pushes separately from your own terminal.
 
 ```toml
 sandbox_mode = "workspace-write"
