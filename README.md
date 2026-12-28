@@ -20,7 +20,6 @@ Makita always uses OPA to authorize public HTTPS lookups across the orchestrator
 - [Run a one-off task](#run-a-one-off-task)
 - [Permissions and sensitive data](#permissions-and-sensitive-data)
   - [OPA authorization](#opa-authorization)
-  - [Migrate an existing setup](#migrate-an-existing-setup)
 - [Git privacy checks](#git-privacy-checks)
   - [Codex during privacy review](#codex-during-privacy-review)
 
@@ -179,7 +178,7 @@ The script checks OPA on port `8181`, the orchestrator on `8766`, and the standa
 
 #### Restart individual listeners
 
-Restart the listener after changing Makita’s code or settings. If you started Makita in a terminal, press `Ctrl+C` in the terminal running `orchestrator.py` and run its launch command again. For example, from the repository directory with saved settings, run `python3 -B orchestrator.py`. If you are upgrading from an earlier version, apply the [migration steps](#migrate-an-existing-setup) before relaunching.
+Restart the listener after changing Makita’s code or settings. If you started Makita in a terminal, press `Ctrl+C` in the terminal running `orchestrator.py` and run its launch command again. For example, from the repository directory with saved settings, run `python3 -B orchestrator.py`.
 
 If you started Makita with the systemd command above, restart the user service and check its status.
 
@@ -223,13 +222,6 @@ The planner assigns public lookups to workers. A worker, synthesizer, standalone
 OPA receives `run_id`, `invocation_id`, `action_id`, `role` (`worker`, `synthesizer`, or `standalone`), `tool` (`fetch_public_url`), `method` (`GET`), `resource` (`scheme`, `host`, `path`), and `expires_at_ns`. Makita shares a run ID across stages of a request, generates a fresh action ID for each attempted lookup, and reports the ID and outcome in diagnostics. The listener and OPA endpoint assume trusted local operators.
 
 The broker supports public HTTPS GET on port 443 with plain paths and returns up to 64 KiB of text or JSON. It verifies TLS and rejects nonpublic addresses, redirects, URL credentials, query strings, and fragments. The decision and fetch share a 12-second deadline.
-
-### Migrate an existing setup
-
-- Move permitted destinations into Rego. Remove `access_mode`, `web_search`, and `shell_network_domains` from `[a2a]`. Older files can still load with those keys, and Makita ignores them.
-- Remove retired launch flags from terminal commands and existing service definitions, including `--access-mode`, `--web-search`, `--allow-network-domain`, `--mode`, `--worker-mode`, and `--text-only`. Change per-worker overrides to `--worker SLOT:MODEL`. Start OPA before [restarting Makita](#restart-makita).
-- Remove saved `mode` keys and replace any cloud model IDs with LM Studio IDs. A listener refuses to start if a selected profile still requests cloud inference.
-- Pass the task directly to `run_agent.py`. Move the saved one-off local model to `[one_off].model` and remove the old cloud table. Existing `[one_off.local].model` settings still work.
 
 ## Git privacy checks
 
