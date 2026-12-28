@@ -3,6 +3,7 @@ set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 units=(agentmakita-orchestrator.service agentmakita.service)
+entrypoints=(orchestrator.py a2a_server.py)
 ports=("${MAKITA_PORT:-8766}" "${MAKITA_STANDALONE_PORT:-8765}")
 opa_port=${OPA_PORT:-8181}
 opa_unit=${OPA_UNIT:-agentmakita-opa.service}
@@ -11,7 +12,7 @@ started=$(date '+%Y-%m-%d %H:%M:%S')
 if [[ ${1:-} == --help ]]; then
     cat <<'EOF'
 Usage: ./restart_makita.sh
-Restart the local LM Studio API, OPA, and both Makita user services.
+Start stopped components and restart running ones: LM Studio API, OPA, and both Makita user services.
 Show command output, the LM Studio server log, and the systemd journals.
 Overrides: LM_STUDIO_CLI, OPA_UNIT, OPA_PORT, MAKITA_PORT, MAKITA_STANDALONE_PORT.
 EOF
@@ -36,13 +37,6 @@ for port in "$opa_port" "${ports[@]}"; do
         exit 1
     fi
 done
-for unit in "${units[@]}"; do
-    if [[ $(systemctl --user show --property=LoadState --value -- "$unit") != loaded ]]; then
-        printf 'Makita user service unavailable: %s\n' "$unit" >&2
-        exit 1
-    fi
-done
-
 probe() {
     curl --noproxy '*' --silent --fail --max-time 2 --output /dev/null "$1"
 }
@@ -57,6 +51,42 @@ wait_for() {
         sleep 1
     done
     printf '%s is ready.\n' "$label"
+}
+
+start_or_restart_unit() {
+    local unit=$1
+    if systemctl --user is-active --quiet -- "$unit"; then
+        printf '\n--- Restarting %s (running) ---\n' "$unit"
+        systemctl --user restart -- "$unit"
+    else
+        printf '\n--- Starting %s (not running) ---\n' "$unit"
+        systemctl --user start -- "$unit"
+    fi
+}
+
+start_makita_unit() {
+    local unit=$1 entrypoint=$2 port=$3 url=$4 state python
+    state=$(systemctl --user show --property=LoadState --value -- "$unit") || return 1
+    case $state in
+        loaded)
+            start_or_restart_unit "$unit"
+            ;;
+        not-found)
+            if probe "$url"; then
+                printf '%s is already answering outside its user unit on port %s. Stop that listener first.\n' "$unit" "$port" >&2
+                return 1
+            fi
+            python=$(command -v python3) || { printf 'Missing command: python3\n' >&2; return 1; }
+            printf '\n--- Starting %s (creating transient user unit) ---\n' "$unit"
+            systemd-run --user --unit="$unit" --collect --working-directory="$repo" \
+                --property=Restart=on-failure --property=RestartSec=3s --setenv="PATH=$PATH" \
+                "$python" -B -u "$repo/$entrypoint" --port "$port"
+            ;;
+        *)
+            printf 'Makita user service unavailable: %s (load state: %s)\n' "$unit" "$state" >&2
+            return 1
+            ;;
+    esac
 }
 
 opa_url="http://127.0.0.1:$opa_port/health"
@@ -94,20 +124,26 @@ trap show_logs EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-printf '\n--- Restart LM Studio API ---\n'
+lm_url=http://127.0.0.1:1234/v1/models
+lm_running=false
+if probe "$lm_url"; then
+    lm_running=true
+    printf '\n--- Restarting LM Studio API (running) ---\n'
+else
+    printf '\n--- Starting LM Studio API (not responding) ---\n'
+fi
 timeout --kill-after=2s 90s "$lms" log stream --source server >"$lm_log" 2>&1 &
 lm_log_pid=$!
-lm_url=http://127.0.0.1:1234/v1/models
-if probe "$lm_url"; then
+if "$lm_running"; then
     timeout --kill-after=2s 30s "$lms" server stop
 fi
 timeout --kill-after=2s 30s "$lms" server start --port 1234
 wait_for 'LM Studio API' "$lm_url"
 
-printf '\n--- Restart OPA ---\n'
 if [[ $opa_state == loaded ]]; then
-    systemctl --user restart -- "$opa_unit"
+    start_or_restart_unit "$opa_unit"
 else
+    printf '\n--- Starting %s (creating transient user unit) ---\n' "$opa_unit"
     systemd-run --user --unit="$opa_unit" --collect --working-directory="$repo" \
         "$opa" run --server --addr="127.0.0.1:$opa_port" --authorization=basic "$repo/policies"
 fi
@@ -116,9 +152,10 @@ wait_for OPA "$opa_url"
 failed=0
 for i in "${!units[@]}"; do
     unit=${units[i]}
-    printf '\n--- Restart %s ---\n' "$unit"
-    if ! systemctl --user restart -- "$unit" ||
-        ! wait_for "$unit" "http://127.0.0.1:${ports[i]}/.well-known/agent-card.json"; then
+    port=${ports[i]}
+    url="http://127.0.0.1:$port/.well-known/agent-card.json"
+    if ! start_makita_unit "$unit" "${entrypoints[i]}" "$port" "$url" ||
+        ! wait_for "$unit" "$url"; then
         failed=1
     fi
 done

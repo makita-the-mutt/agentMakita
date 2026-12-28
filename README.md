@@ -1,5 +1,7 @@
 # agentMakita
 
+> **Disclaimer** — This is my personal exploratory work and is not associated with my employer.
+
 Makita assigns work to multiple Codex agents in parallel and combines their results into one answer, with an OPA mode that gives each brokered action a short-lived identity tied to the agent’s role and checks its access before it runs.
 
 Makita runs [Codex](https://en.wikipedia.org/wiki/OpenAI_Codex) as an always-on agent or a one-off terminal command. The orchestrator delegates to multiple workers over [A2A (Agent2Agent)](https://en.wikipedia.org/wiki/Agent2Agent) by default. The starter configuration uses [LM Studio](https://lmstudio.ai/) and standard A2A access, which uses Codex's existing shell and web search controls. You can also opt into [Open Policy Agent (OPA)](https://en.wikipedia.org/wiki/Cloud_Native_Computing_Foundation#Projects) for all-local A2A workflows. In OPA mode, Makita gives each brokered HTTPS action a short-lived identity and gets a policy decision before making the request. Standard mode supports both local and [OpenAI](https://en.wikipedia.org/wiki/OpenAI) cloud inference.
@@ -227,13 +229,15 @@ To try the mixed configuration, save the example TOML with valid model IDs and s
 
 ### Restart Makita
 
-For the local systemd setup with both `agentmakita-orchestrator.service` and `agentmakita.service` installed as user services, run [the restart script](restart_makita.sh) from the repository root.
+On Linux with a systemd user manager, run [the restart script](restart_makita.sh) from the repository root.
 
 ```bash
 ./restart_makita.sh
 ```
 
-The script restarts the LM Studio inference server on port `1234` using `lms.exe` or `lms`, then starts or restarts OPA and restarts both Makita listeners. It checks the local endpoints as they come up. The next request starts fresh orchestrator workers automatically.
+The script starts the LM Studio API on port `1234` using `lms.exe` or `lms`, restarting it if the API is already responding. It starts stopped OPA and Makita services, restarts running ones, and prints which action it takes for each component. It checks the local endpoints as they come up. The next request starts fresh orchestrator workers automatically.
+
+When a Makita user unit is missing, the script creates it as a transient unit and launches the corresponding listener with its saved configuration and the port selected by the script. If a listener is already answering on that port outside its user unit, stop it in its original terminal before retrying.
 
 Watch the terminal for command stdout and stderr. At the end, the script prints the captured LM Studio server log and the available OPA and Makita systemd journal entries from the restart.
 
