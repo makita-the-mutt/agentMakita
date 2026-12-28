@@ -4,55 +4,53 @@ Makita is a local Codex agent powered by `openai/gpt-oss-20b` through LM Studio.
 
 ## Architecture and data flow
 
-### A2A request through the orchestrator
-
 ```mermaid
 ---
 config:
   theme: base
   themeVariables:
-    fontSize: "22px"
+    fontSize: "18px"
+  flowchart:
+    nodeSpacing: 18
+    rankSpacing: 24
 ---
-flowchart TB
-    write["1. Write a request in your terminal"]
-    send["2. send_a2a.py wraps the text in A2A<br/>and sends it to the orchestrator on port 8766"]
-    plan["3. The orchestrator asks Codex to plan<br/>Codex uses GPT-OSS 20B in LM Studio"]
-    delegate["4. The orchestrator starts workers<br/>and sends each an A2A subtask · default limit 5"]
-    work["5. Workers run Codex with LM Studio<br/>and use read-only tools when needed"]
-    collect["6. Workers return findings over A2A<br/>The orchestrator stops each worker"]
-    combine["7. The orchestrator combines findings<br/>with another local Codex run"]
-    reply["8. The orchestrator returns the final A2A reply<br/>send_a2a.py prints it in your terminal"]
+flowchart LR
+    subgraph computer["Your computer"]
+        terminal["Terminal"]
+        sender["Text-to-A2A client<br/>send_a2a.py"]
+        orchestrator["Orchestrator agent<br/>orchestrator.py · :8766"]
+        workers["Worker agents<br/>a2a_server.py · up to 5 by default"]
+        standalone["Standalone agent<br/>a2a_server.py · :8765"]
+        launcher["One-off launcher<br/>run_agent.py"]
+        codex["Local Codex CLI<br/>Sandboxed tools"]
 
-    write --> send --> plan
-    plan -->|"Delegate"| delegate --> work --> collect --> combine --> reply
-    plan -->|"Answer directly · skip steps 4–7"| reply
+        subgraph lmstudio["LM Studio"]
+            inference["localhost:1234/v1<br/>GPT-OSS 20B"]
+        end
+
+        terminal <-->|"1. Prompt<br/>8. Output"| sender
+        sender <-->|"2. A2A request<br/>8. Progress and reply"| orchestrator
+        orchestrator <-->|"4. A2A subtasks<br/>6. A2A findings"| workers
+        orchestrator <-->|"3. Plan<br/>7. Synthesize"| codex
+        workers <-->|"5. Run tasks"| codex
+        codex <-->|"Local inference"| inference
+
+        sender <--> standalone
+        standalone <--> codex
+        terminal <--> launcher
+        launcher <-->|"Local mode"| codex
+    end
+
+    subgraph cloud["OpenAI cloud"]
+        openai["OpenAI model"]
+    end
+
+    launcher <-->|"Opt-in cloud mode<br/>via Codex CLI"| openai
 ```
 
-The orchestrator streams progress back to the terminal as work happens. During delegation, the stream includes worker names, outgoing subtask text, and incoming replies.
+The numbers trace a request through the orchestrator. If its plan calls for delegation, it starts workers in step 4, stops them as they finish in step 6, and combines their findings in step 7. A direct answer goes from step 3 to step 8. Progress streams during the run, including worker names, subtasks, and findings.
 
-### Standalone and one-off requests
-
-```mermaid
----
-config:
-  theme: base
-  themeVariables:
-    fontSize: "22px"
----
-flowchart TB
-    user["1. Enter a prompt in your terminal"]
-    standalone["2a. send_a2a.py sends an A2A message<br/>to a2a_server.py on port 8765"]
-    launcher["2b. run_agent.py passes the prompt<br/>to Codex for a one-off run"]
-    localCodex["3a. Local Codex exchanges prompts and responses<br/>with LM Studio · localhost:1234/v1<br/>LM Studio runs GPT-OSS 20B"]
-    cloudCodex["3b. Cloud Codex exchanges prompts and responses<br/>with OpenAI using the cloud profile"]
-    answer["4. Read the answer in your terminal"]
-
-    user --> standalone --> localCodex --> answer
-    user --> launcher -->|"Local or first run in auto mode"| localCodex
-    launcher -->|"Cloud or confirmed rerun in auto mode"| cloudCodex --> answer
-```
-
-Both Codex modes can use local tools within the configured sandbox. LM Studio serves the local model at `http://localhost:1234/v1`.
+The A2A paths use loopback addresses. The standalone agent also uses local Codex and LM Studio. The one-off launcher can use either local inference or the configured OpenAI cloud profile.
 
 ## Run the Makita orchestrator
 
