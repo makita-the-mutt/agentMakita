@@ -13,6 +13,9 @@ import sys
 
 # List the repository-relative paths approved for publication by the local Git hooks.
 PUBLIC_PATHS = {
+    b".agents/skills/agentmakita-a2a-diagnostics/SKILL.md",
+    b".agents/skills/agentmakita-architecture-diagrams/SKILL.md",
+    b".agents/skills/agentmakita-codex-integration/SKILL.md",
     b".gitignore", b"AGENTS.md", b"README.md", b"a2a_client.py",
     b"a2a_server.py", b"codex-hooks.example.json", b"config.example.toml", b"dev_hooks.py",
     b"git_privacy.py", b"install_dependencies.sh", b"makita_config.py", b"orchestrator.py",
