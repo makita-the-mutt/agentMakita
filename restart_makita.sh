@@ -1,14 +1,58 @@
 #!/usr/bin/env bash
 # Contains service startup, readiness, and log helpers for restarting LM Studio, OPA, and agentMakita.
+
+# Resolve the key for a launch. With a script path, save a newly entered key in the calling Bash session.
+restart_makita_public_planning_key() {
+    local -
+    set +ax
+    local key=${CODEX_API_KEY:-} prompted=false
+    if (( $# )); then
+        unset -f restart_makita_public_planning_key
+    fi
+    if [[ ! $key =~ [^[:space:]] ]]; then
+        key=${OPENAI_API_KEY:-}
+    fi
+    if [[ -t 0 && ! $key =~ [^[:space:]] ]]; then
+        prompted=true
+        IFS= read -rs -p 'Enter your OpenAI API key ' key || key=
+        printf '\n'
+    fi
+    if [[ ! $key =~ [^[:space:]] ]]; then
+        printf 'An OpenAI API key is required for --public-planning. Export CODEX_API_KEY or OPENAI_API_KEY, or enter the key at the hidden prompt in a terminal.\n' >&2
+        return 1
+    fi
+    if (( $# )); then
+        if "$prompted"; then
+            export "CODEX_API_KEY=$key" "OPENAI_API_KEY=$key" || return 1
+        fi
+        CODEX_API_KEY=$key "$BASH" -- "$1" --public-planning
+    else
+        CODEX_API_KEY=$key
+    fi
+}
+
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
+    if [[ $# != 1 || $1 != --public-planning ]]; then
+        unset -f restart_makita_public_planning_key
+        printf 'Usage: source ./restart_makita.sh --public-planning\n' >&2
+        return 2
+    fi
+    restart_makita_public_planning_key "${BASH_SOURCE[0]}"
+    return $?
+fi
+
 set -euo pipefail
 
 if [[ $# == 1 && $1 == --help ]]; then
     cat <<'EOF'
 Usage: ./restart_makita.sh [--public-planning]
+       source ./restart_makita.sh --public-planning
 Start stopped components and restart running ones: LM Studio API, OPA, and both agentMakita user services.
+List running components and ask for confirmation before restarting them.
 Show command output, the LM Studio server log, and the systemd journals.
 --public-planning launches the cloud-configured orchestrator in the foreground on port 8767 by default.
-It uses an exported CODEX_API_KEY or prompts for the key with input hidden.
+It uses an exported CODEX_API_KEY or OPENAI_API_KEY, in that order, or prompts with input hidden.
+Source the script in Bash to export a newly entered key as both variables for the current session.
 Overrides: LM_STUDIO_CLI, OPA_UNIT, OPA_PORT, MAKITA_PORT, MAKITA_STANDALONE_PORT.
 EOF
     exit 0
@@ -16,20 +60,13 @@ fi
 
 public_planning=false
 orchestrator_port=8766
+# Keep API keys out of the environment used to restart local components.
+export -n CODEX_API_KEY OPENAI_API_KEY
 if [[ $# == 1 && $1 == --public-planning ]]; then
     set +ax
     public_planning=true
     orchestrator_port=8767
-    # Keep the key in this shell until the foreground orchestrator starts.
-    export -n CODEX_API_KEY
-    if [[ -t 0 && ! ${CODEX_API_KEY:-} =~ [^[:space:]] ]]; then
-        read -rs -p 'Enter your OpenAI API key ' CODEX_API_KEY || CODEX_API_KEY=
-        printf '\n'
-    fi
-    if [[ ! ${CODEX_API_KEY:-} =~ [^[:space:]] ]]; then
-        printf 'CODEX_API_KEY is required for --public-planning. Export it or enter it at the hidden prompt in a terminal.\n' >&2
-        exit 1
-    fi
+    restart_makita_public_planning_key
 elif (( $# != 0 )); then
     printf 'Usage: ./restart_makita.sh [--public-planning]\n' >&2
     exit 2
@@ -88,10 +125,10 @@ wait_for() {
     printf '%s is ready.\n' "$label"
 }
 
-# Restart an active systemd user unit or start it if it is stopped.
+# Apply the unit action selected before confirmation.
 start_or_restart_unit() {
     local unit=$1
-    if systemctl --user is-active --quiet -- "$unit"; then
+    if [[ ${unit_action[$unit]:-start} == restart ]]; then
         printf '\n--- Restarting %s (running) ---\n' "$unit"
         systemctl --user restart -- "$unit"
     else
@@ -137,6 +174,42 @@ if [[ $opa_state != loaded ]]; then
     "$opa" check --strict "$repo/policies"
 fi
 
+# Check all restart targets before making any changes.
+managed_units=("$opa_unit" "${units[1]}")
+if ! "$public_planning"; then
+    managed_units+=("${units[0]}")
+fi
+declare -A unit_action=()
+restart_targets=()
+for unit in "${managed_units[@]}"; do
+    active_state=$(systemctl --user show --property=ActiveState --value -- "$unit")
+    case $active_state in
+        active|reloading|refreshing|activating)
+            unit_action[$unit]=restart
+            restart_targets+=("$unit")
+            ;;
+    esac
+done
+lm_url=http://127.0.0.1:1234/v1/models
+lm_running=false
+if probe "$lm_url"; then
+    lm_running=true
+    restart_targets+=('LM Studio API (port 1234)')
+fi
+if (( ${#restart_targets[@]} )); then
+    printf 'Restarting would interrupt these running components:\n' >&2
+    printf '  %s\n' "${restart_targets[@]}" >&2
+    if [[ ! -t 0 ]]; then
+        printf 'Restart requires confirmation in an interactive terminal.\n' >&2
+        exit 1
+    fi
+    printf 'Restart these components? [y/N] ' >&2
+    if ! read -r reply || [[ ${reply,,} != y && ${reply,,} != yes ]]; then
+        printf 'Restart cancelled.\n' >&2
+        exit 1
+    fi
+fi
+
 lm_log=$(mktemp)
 
 # Print recent OPA and agentMakita unit logs, using the shared journal if needed.
@@ -180,10 +253,7 @@ trap show_logs EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-lm_url=http://127.0.0.1:1234/v1/models
-lm_running=false
-if probe "$lm_url"; then
-    lm_running=true
+if "$lm_running"; then
     printf '\n--- Restarting LM Studio API (running) ---\n'
 else
     printf '\n--- Starting LM Studio API (not responding) ---\n'

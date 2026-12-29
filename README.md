@@ -122,7 +122,7 @@ agentMakita was built and tested on Windows with Windows Subsystem for Linux (WS
 
 2. [Download and load a model in LM Studio](#prepare-the-lm-studio-model). agentMakita defaults to `openai/gpt-oss-20b`. If you choose a different model, set its ID in your [saved configuration](#full-configtoml-example).
 
-3. From the repository root, run the [restart script](restart_makita.sh) if your Linux or WSL environment has a systemd user manager and access to `lms` or `lms.exe`. It starts stopped components and restarts running ones. It manages the LM Studio API on port `1234`, OPA on `8181`, the orchestrator on `8766`, and the standalone listener on `8765`.
+3. From the repository root, run the [restart script](restart_makita.sh) if your Linux or WSL environment has a systemd user manager and access to `lms` or `lms.exe`. It starts stopped components and asks for confirmation before restarting running ones. It manages the LM Studio API on port `1234`, OPA on `8181`, the orchestrator on `8766`, and the standalone listener on `8765`.
 
    ```bash
    ./restart_makita.sh
@@ -200,10 +200,12 @@ With the cloud planner configured above, open two terminals in the repository ro
 **Terminal 1 — Start the orchestrator and supply the API key**
 
 ```bash
-./restart_makita.sh --public-planning
+source ./restart_makita.sh --public-planning
 ```
 
-The script uses `CODEX_API_KEY` if it is already exported in this terminal. Otherwise, paste the key at the hidden prompt and press Enter. The script requires a nonblank key before it starts or restarts LM Studio, OPA, and the standalone listener. It then runs the orchestrator in the foreground on port `8767`. Leave Terminal 1 open while you use this instance. Press Ctrl+C there to stop it.
+The script checks `CODEX_API_KEY` first, then `OPENAI_API_KEY`. If either contains a nonblank key, it skips the prompt. Otherwise, paste the key at the hidden prompt and press Enter. When sourced in Bash, the script exports a newly entered key as both variables. Later restarts in the same shell reuse the key. The exports last until you close that shell or run `unset CODEX_API_KEY OPENAI_API_KEY`. For a single launch, run `./restart_makita.sh --public-planning`, which keeps a newly entered key scoped to that launch.
+
+After obtaining the key, the script checks LM Studio, OPA, and the standalone listener and asks before restarting any that are running. It then runs the orchestrator in the foreground on port `8767`. Leave Terminal 1 open while you use this instance. Press Ctrl+C there to stop it before relaunching on the same port.
 
 **Terminal 2 — Send a public request to port 8767**
 
@@ -300,6 +302,8 @@ On Linux with a systemd user manager, run [the restart script](restart_makita.sh
 ```bash
 ./restart_makita.sh
 ```
+
+The script lists the running components it would restart and asks for confirmation. Enter `y` or `yes` to proceed. Pressing Enter, declining, or running without an interactive terminal when a restart needs confirmation cancels before any component is started or stopped. When all target components are stopped, the script starts them without asking.
 
 The script starts the LM Studio API on port `1234` using `lms.exe` or `lms`, restarting it if the API is already responding. It starts stopped OPA and agentMakita services, restarts running ones, and prints which action it takes for each component. It checks the local endpoints as they come up. The next request starts fresh orchestrator workers automatically.
 
