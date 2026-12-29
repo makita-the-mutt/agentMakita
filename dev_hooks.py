@@ -22,7 +22,11 @@ TEST_TIMEOUT = 45
 # Identify shell operators that can separate commands in the hook input.
 SHELL_BOUNDARIES = re.compile(r"^[;&|()]+$")
 # Show callers the staging command format this hook accepts.
-EXPLICIT_PATHS = "Run git add as a standalone command from the repo root with explicit file paths."
+EXPLICIT_PATHS = (
+    "From the repository root, make a separate shell tool call containing only "
+    "git add -- path/to/file, with every file listed explicitly. "
+    "Run scans, diff checks, commits, and pushes in separate calls."
+)
 
 
 # Format an advisory message for Codex to display.

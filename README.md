@@ -558,7 +558,7 @@ The annotated listing below documents [codex-hooks.example.json](codex-hooks.exa
 }
 ```
 
-For staging, run `git add -- path/to/file` from the repository root and list each path explicitly. The hook calls the same offline scan as `python3 -B git_privacy.py files`. The repository Git privacy hooks are still required for commits and pushes.
+For staging, run only `git add -- path/to/file` in a dedicated shell tool call from the repository root and list each path explicitly. Run scans, diff checks, commits, and pushes in separate calls. The hook calls the same offline scan as `python3 -B git_privacy.py files`. The repository Git privacy hooks are still required for commits and pushes.
 
 agentMakita disables Codex hooks in its inference subprocesses.
 

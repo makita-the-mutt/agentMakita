@@ -22,4 +22,5 @@ agentMakita is a general-purpose Codex agent for tasks launched from a local ter
 
 - Keep local settings, chat transcripts, A2A payloads, logs, credentials, and private material out of Git. Use local inference for privacy reviews. Report the category of a finding without showing its contents.
 - Review the proposed files and run `python3 -B git_privacy.py files` with their explicit paths before staging them. Review the exact staged diff for private information that patterns miss, including personal names, internal URLs, customer data, copied outputs, and commit messages. If the review is uncertain, stop before staging, committing, or pushing.
+- Stage from the repository root in a dedicated shell tool call. Run only `git add -- path/to/file`, listing each file explicitly. Run scans, diff checks, commits, and pushes in separate calls.
 - Check that the repository's privacy hooks are installed before committing or pushing. Never bypass them, change Git's hook configuration to avoid a check, force-add an ignored file, or send a change through an alternate GitHub interface to skip local checks.
