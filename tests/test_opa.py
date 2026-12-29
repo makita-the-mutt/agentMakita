@@ -63,13 +63,43 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual((policy.port, policy.role), (9000, "standalone"))
 
     # Verify that the one-off CLI passes the requested OPA port to its standalone session.
+    @patch("run_agent.read_windows_location")
     @patch("run_agent.ask_codex", return_value=InferenceReply("reply"))
     @patch("run_agent.load_config", return_value={})
-    def test_one_off_uses_the_same_policy(self, load, infer):
-        with patch("sys.argv", ["run_agent.py", "--opa-port", "9001", "test"]), redirect_stdout(StringIO()):
-            self.assertEqual(one_off_main(), 0)
-        policy = infer.call_args.kwargs["policy"]
-        self.assertEqual((policy.port, policy.role), (9001, "standalone"))
+    def test_one_off_skips_location_for_other_prompts_or_when_disabled(self, load, infer, location):
+        for flags, prompt in (
+            ([], "Summarize this task"),
+            (["--use-current-location"], 'Translate "where am I?" into French'),
+            (["--use-current-location"], "Tell me current weather in Seattle"),
+            (["--no-use-current-location"], "Where am I?"),
+        ):
+            argv = ["run_agent.py", "--opa-port", "9001", *flags, prompt]
+            with self.subTest(argv=argv), patch("sys.argv", argv), redirect_stdout(StringIO()):
+                self.assertEqual(one_off_main(), 0)
+                policy = infer.call_args.kwargs["policy"]
+                self.assertEqual((policy.port, policy.role), (9001, "standalone"))
+                self.assertEqual(infer.call_args.args[0], prompt)
+        location.assert_not_called()
+
+    @patch("a2a_server.source_guidance")
+    @patch("a2a_server.subprocess.run")
+    @patch("run_agent.load_config", return_value={})
+    @patch("run_agent.read_windows_location", return_value=(1.25, -2.5))
+    def test_one_off_device_location_stays_in_local_inference(self, location, load, infer, guidance):
+        def codex(command, **options):
+            output = Path(command[command.index("--output-last-message") + 1])
+            output.write_text("reply")
+            return Mock(returncode=0)
+
+        infer.side_effect = codex
+        for args in (["tell my current location"], ["--use-current-location", "Where am I?"]):
+            with self.subTest(args=args), patch("sys.argv", ["run_agent.py", *args]), redirect_stdout(StringIO()):
+                self.assertEqual(one_off_main(), 0)
+                prompt = infer.call_args.kwargs["input"]
+                self.assertIn("latitude 1.25, longitude -2.5", prompt)
+                self.assertIn("report the latitude and longitude directly", prompt)
+        self.assertEqual(location.call_count, 2)
+        guidance.assert_not_called()
 
     # Check that malformed and ambiguous URLs are rejected and valid hostnames are normalized.
     def test_resource_rejects_ambiguous_or_nonpublic_url_forms(self):

@@ -16,6 +16,7 @@ agentMakita always uses OPA to authorize public HTTPS lookups across the orchest
 - [Workflow and architecture](#workflow-and-architecture)
   - [Request flows](#request-flows)
 - [Getting started](#getting-started)
+  - [Dependencies](#dependencies)
 - [Full config.toml example](#full-configtoml-example)
   - [Model IDs and defaults](#model-ids-and-defaults)
 - [Run the agentMakita orchestrator](#run-the-agentmakita-orchestrator)
@@ -23,6 +24,7 @@ agentMakita always uses OPA to authorize public HTTPS lookups across the orchest
     - [Restart individual listeners](#restart-individual-listeners)
 - [A2A client and standalone agent](#a2a-client-and-standalone-agent)
 - [Run a one-off task](#run-a-one-off-task)
+  - [Device location](#device-location)
 - [Permissions and sensitive data](#permissions-and-sensitive-data)
   - [OPA authorization](#opa-authorization)
     - [Weighted source selection](#weighted-source-selection)
@@ -102,15 +104,36 @@ flowchart LR
 
 ## Getting started
 
-1. Install Python 3.11 or newer, the Codex CLI, and [OPA 1.x](https://www.openpolicyagent.org/docs#running-opa) on your `PATH`. In [LM Studio](https://lmstudio.ai/docs/integrations/codex), load a model that supports structured JSON through the Responses API, start the local server on port `1234`, and copy the exact model ID from `curl -fsS http://127.0.0.1:1234/v1/models`.
-2. Start OPA in its own terminal from the repository root. The bundled API policy permits health checks, source recommendations, and lookup authorization.
+agentMakita was built and tested on Windows with Windows Subsystem for Linux (WSL). Run the setup commands in the WSL shell. On native Linux or macOS, use the dependency links below for manual setup where needed. Those platforms have not been tested end to end.
+
+1. From the repository root, run the [dependency installer](install_dependencies.sh) as your regular user. It checks what's available and asks before each missing component it can install. Press Enter to skip a prompt.
+
+   ```bash
+   bash install_dependencies.sh
+   export PATH="${CODEX_INSTALL_DIR:-$HOME/.local/bin}:$HOME/.local/bin:$HOME/.lmstudio/bin:$PATH"
+   ```
+
+   Run `bash install_dependencies.sh --check` to check dependencies without installing. This mode checks model availability through the running local API. In interactive mode the script can also ask to inspect the local model library, which may start LM Studio. Automatic system packages use APT on Ubuntu or Debian and may require `sudo`. If APT reports stale or missing package metadata, refresh it with `sudo apt update` and rerun. Codex and llmster use their official installers, which may update your user shell profile. Reuse a Windows LM Studio installation by starting its local server before running the script, or make `lms.exe` available in WSL via `PATH` or `LM_STUDIO_CLI`.
+
+2. In LM Studio desktop, download or load a model and start the local server on port `1234`. For headless LM Studio, start the runtime with `lms daemon up` and use the following commands, substituting your selected model. After starting the runtime, you can rerun the installer to check the model library and offer a download for the default model or the model in `MAKITA_LOCAL_MODEL`.
+
+   ```bash
+   lms get openai/gpt-oss-20b
+   lms load openai/gpt-oss-20b
+   lms server start --port 1234
+   curl -fsS http://127.0.0.1:1234/v1/models
+   ```
+
+   Copy the exact model ID from `/v1/models`. Run the same `curl` command from WSL if you use the desktop app on Windows.
+
+3. Start OPA in its own terminal from the repository root. The bundled API policy permits health checks, source recommendations, and lookup authorization.
 
    ```bash
    opa check --strict policies
    opa run --server --addr=127.0.0.1:8181 --authorization=basic policies
    ```
 
-3. Start the orchestrator using one of the commands below. Replace `<LM Studio model ID>` with the ID from step 1. If agentMakita is already running, [stop the existing listener](#restart-individual-listeners) before switching launch methods.
+4. Start the orchestrator using one of the commands below. Replace `<LM Studio model ID>` with the ID from step 2. If agentMakita is already running, [stop the existing listener](#restart-individual-listeners) before switching launch methods.
 
    **In a terminal** — Keep this terminal open while agentMakita runs. Press `Ctrl+C` there to stop it.
 
@@ -129,7 +152,7 @@ flowchart LR
 
    Both commands use the same example settings and model ID for the orchestrator and its local workers. Keep the LM Studio server running.
 
-4. For public HTTPS lookups, set up the local GeoIP reader and database described in [Outbound country blocking](#outbound-country-blocking). Send a prompt from the repository directory to the example configuration’s port, `8766`. If agentMakita is running in the foreground, use a second terminal.
+5. For public HTTPS lookups, install the GeoIP reader and country database when prompted, or follow the [manual GeoIP setup](#set-up-geoip-for-public-lookups). Send a prompt from the repository directory to the example configuration’s port, `8766`. If agentMakita is running in the foreground, use a second terminal.
 
    ```bash
    python3 -B send_a2a.py --config config.example.toml \
@@ -137,6 +160,20 @@ flowchart LR
    ```
 
 The systemd service survives closing the terminal. To stop it, run `systemctl --user stop agentmakita-orchestrator.service`. See [Run the agentMakita orchestrator](#run-the-agentmakita-orchestrator) for using saved settings and [Restart agentMakita](#restart-agentmakita) for applying changes.
+
+### Dependencies
+
+| Dependency | Used for |
+| --- | --- |
+| Python 3.11+ with SSL and `tomllib` | The CLI, orchestrator, A2A client and listeners, broker, and tests. A2A uses the Python standard library. [Python downloads](https://www.python.org/downloads/) |
+| Codex CLI | Local inference through `codex exec`. The standalone CLI installation is sufficient for this workflow. [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) |
+| LM Studio desktop or the headless llmster runtime | The local Responses API at `127.0.0.1:1234`. Use a downloaded model that supports structured JSON through that API. agentMakita defaults to `openai/gpt-oss-20b`. Choose a model that fits your hardware and storage. [Codex integration](https://lmstudio.ai/docs/integrations/codex) · [Headless setup](https://lmstudio.ai/docs/developer/core/headless) |
+| Open Policy Agent 1.x | Evaluates the bundled Rego policies for source selection and authorizing brokered requests. It listens on `127.0.0.1:8181` by default. [OPA installation](https://www.openpolicyagent.org/docs#running-opa) |
+| `maxminddb`, a Country MMDB file, DNS, and trusted CA certificates | Required for public HTTPS lookups. Install `maxminddb` in the Python environment you use to run agentMakita. The installer can use the APT package for system Python or pip in an active virtual environment. It offers DB-IP Country Lite, distributed under CC BY 4.0. [Manual GeoIP setup](#set-up-geoip-for-public-lookups) · [IP geolocation by DB-IP](https://db-ip.com/) |
+| Bash, curl, GNU coreutils, tar, and gzip | Setup and downloads. Bash is needed to launch the installer. The OPA download also uses `sha256sum`. |
+| Git | Clone the repository and use the privacy and Codex development hooks. [Git downloads](https://git-scm.com/downloads) |
+| systemd user manager, `lms` or `lms.exe`, curl, and GNU coreutils | Optional background service and restart workflow. The restart script uses `systemctl`, `systemd-run`, `journalctl`, and `timeout`. Use the foreground commands if the systemd user manager is unavailable. |
+| Windows PowerShell (`powershell.exe`) via WSL interop, Windows .NET Framework `System.Device`, and Windows Location services | Optional one-off device location. These come from the Windows host. The installer checks for PowerShell on `PATH`. [Device location](#device-location) |
 
 ## Full `config.toml` example
 
@@ -164,7 +201,7 @@ For a foreground run with your saved settings, use `python3 -B orchestrator.py`.
 ```bash
 cd ~/dev/agentMakita
 systemd-run --user --unit=agentmakita-orchestrator --property=Restart=on-failure --property=RestartSec=3s \
-  /usr/bin/python3 -B "$PWD/orchestrator.py"
+  --setenv="PATH=$PATH" "$(command -v python3)" -B "$PWD/orchestrator.py"
 ```
 
 The service survives terminal closure and restarts on failure while the user manager is running. Start it again after reboot. Keep [LM Studio](https://lmstudio.ai/) running for local agents.
@@ -218,6 +255,24 @@ python3 -B run_agent.py 'Fetch https://api.weather.gov/points/47.6062,-122.3321 
 
 The answer goes to stdout and lookup diagnostics go to stderr.
 
+### Device location
+
+On WSL, direct questions such as “Where am I?” or “Tell me my current location” ask the Windows location provider for a one-time reading. Enable **Location services** in Windows under **Settings → Privacy & security → Location** and allow access if Windows prompts you.
+
+```bash
+python3 -B run_agent.py 'tell me my current location'
+```
+
+`--use-current-location` is enabled by default for direct location questions. Use `--no-use-current-location` to skip the device lookup. The reading stays within that request and is available only to local inference. A prompt like “Tell me the weather at my current location” goes through the public lookup path and asks for a city and state or ZIP code. Include one in the weather prompt to proceed.
+
+Automatic device location currently uses the Windows provider. On other platforms, find your general location separately and include the city and region or postal code in your prompt.
+
+- **macOS** — Open Maps and click **Current Location**. If prompted, allow Maps to use Location Services in **System Settings → Privacy & Security → Location Services**. [Apple Maps guide](https://support.apple.com/guide/maps/show-your-current-location-mpsa33caac1f/mac)
+- **Linux desktop** — Use the current-location button in a desktop map app such as GNOME Maps if your distribution and location provider support it. [GNOME Maps](https://apps.gnome.org/Maps/)
+- **Headless Linux or other systems** — Use a city and region or postal code you know, or look up a nearby city with a local GPS tool if you have a receiver. [gpsd](https://gpsd.gitlab.io/gpsd/)
+
+For example, run `python3 -B run_agent.py 'Tell me the current weather in Seattle, Washington.'`.
+
 ## Permissions and sensitive data
 
 Keep credentials, private logs, personal data, and confidential material out of lookup URLs. Progress can show task text and findings in your terminal. agentMakita runs Codex with shell access, built-in web search, MCP, and other direct tools disabled. Local file inspection, system diagnostics, workspace edits, and cloud inference are unavailable in agentMakita.
@@ -254,7 +309,35 @@ The worker resolves the public place name to coordinates, then fetches modeled c
 
 The bundled OPA policy denies brokered HTTPS lookups if any resolved destination is in China (`CN`), North Korea (`KP`), or Russia (`RU`). Edit `makita_blocked_destination_countries` in [policies/sources.json](policies/sources.json) to change the list. The broker resolves the hostname once, looks up each public IPv4 and IPv6 address locally, and sends the resulting country codes to OPA as `destination_countries`. If OPA approves them all, the broker uses those same addresses for the connection and verifies TLS against the original hostname.
 
-To enable public lookups, install the `maxminddb` package in the Python environment that runs agentMakita and place a MaxMind Country MMDB at `~/.local/share/agentmakita/GeoLite2-Country.mmdb`. Set `MAKITA_GEOIP_DB` in the agent process or its service environment to use a different path. A missing reader or database, or an address with no known country, blocks the lookup. [MaxMind DB Python reader](https://maxminddb.readthedocs.io/en/latest/) · [GeoLite2 databases](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data/)
+The country lookup uses the IP address of the provider’s server. For weather, the city in the prompt is a separate input to the weather provider.
+
+##### Set up GeoIP for public lookups
+
+1. Install the `maxminddb` package in the Python environment that runs agentMakita. For Ubuntu’s system Python, run the following commands. For a virtual environment, install the package there and use that environment’s Python for the checks and the agent. [MaxMind DB Python reader](https://maxminddb.readthedocs.io/en/latest/)
+
+   ```bash
+   sudo apt install python3-maxminddb
+   /usr/bin/python3 -B -c 'import maxminddb'
+   ```
+
+2. Download and extract a Country database in MMDB format. MaxMind GeoLite2 Country requires a MaxMind account and license key. DB-IP Country Lite is a compatible alternative available without an account. Choose the **MMDB** download, and retain the DB-IP attribution when using its data. [MaxMind GeoLite2 databases](https://dev.maxmind.com/geoip/geolite2-free-geolocation-data/) · [DB-IP Country Lite](https://db-ip.com/db/download/ip-to-country-lite)
+
+   Extract the `.mmdb` from the MaxMind archive or use `gzip -dk` on the DB-IP `.mmdb.gz` download. For DB-IP, compare the checksum of the extracted `.mmdb` with the value on the download page. Then copy the database to the broker’s default path, replacing `Country.mmdb` with the name of the extracted file.
+
+   ```bash
+   mkdir -p ~/.local/share/agentmakita
+   install -m 644 Country.mmdb ~/.local/share/agentmakita/GeoLite2-Country.mmdb
+   ```
+
+   To keep the database under a different name or directory, set `MAKITA_GEOIP_DB` to its absolute path in the agent process or service environment.
+
+3. With LM Studio and OPA running, try a weather lookup from the repository root.
+
+   ```bash
+   /usr/bin/python3 -B run_agent.py 'Tell me the current weather in Seattle, Washington.'
+   ```
+
+A missing reader, an unreadable or invalid database, or an address with no known country blocks the lookup. If you see `GeoIP reader unavailable`, check the import with the same Python interpreter that launches the agent. If you see `GeoIP database unavailable or invalid`, check that the configured path points to the extracted MMDB file.
 
 This policy applies to HTTPS connections made by the broker. IP geolocation reflects the resolved endpoint and can be inaccurate, particularly when a proxy or VPN is involved. Keep the local database current. [MaxMind geolocation accuracy](https://support.maxmind.com/knowledge-base/articles/maxmind-geolocation-accuracy)
 

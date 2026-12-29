@@ -150,7 +150,9 @@ def agent_card(port: int) -> dict:
 
 # Give local inference the OPA source catalog and broker up to two requested lookups where applicable.
 def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = None,
-              policy: PolicySession) -> InferenceReply:
+              policy: PolicySession | None) -> InferenceReply:
+    if policy is None:
+        return _ask_codex(prompt, schema, model=model, local_only=True)
     guidance = source_guidance(policy)
     if policy.role == "planner":
         return _ask_codex(f"{guidance}\n{prompt}", schema, model=model)
@@ -237,7 +239,7 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
 
 # Run one isolated Codex invocation against LM Studio and return its reply or raise a diagnostic error.
 def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = None,
-               timeout: float = INFERENCE_TIMEOUT) -> InferenceReply:
+               timeout: float = INFERENCE_TIMEOUT, local_only: bool = False) -> InferenceReply:
     with tempfile.TemporaryDirectory(prefix="makita-") as directory:
         output = Path(directory) / "reply.txt"
         schema_options = []
@@ -251,12 +253,22 @@ def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = N
             **os.environ, "CODEX_HOME": str(codex_home),
             "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1",
         }
-        prompt = (
-            "Makita authorizes public lookup requests through OPA. For local weather without a public "
-            "place specified, ask for a city and state or ZIP code. Never read or modify local files "
-            "or system settings. Never disclose credentials, personal data, or other sensitive information.\n\n"
-            + prompt
-        )
+        if local_only:
+            guidance = (
+                "Answer the user in their local terminal. Use the supplied Windows latitude and longitude "
+                "when relevant. If the user asks where they are, report the latitude and longitude directly. "
+                "Only give a city or street address if it is known from the task. Public lookups are unavailable. "
+                "If the task needs current weather, ask the user to start a separate request with a city and "
+                "state or ZIP code. Keep the reading local to this request and protect all other sensitive data. "
+                "Never read or modify local files or system settings."
+            )
+        else:
+            guidance = (
+                "Makita authorizes public lookup requests through OPA. For local weather without a public "
+                "place specified, ask for a city and state or ZIP code. Never read or modify local files "
+                "or system settings. Never disclose credentials, personal data, or other sensitive information."
+            )
+        prompt = f"{guidance}\n\n{prompt}"
         command = [
             "codex", "exec", "-c", 'approval_policy="never"', "--sandbox", "read-only",
             "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules",
