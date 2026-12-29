@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Contains the A2A coordinator. It plans requests, manages local worker processes, and combines their replies.
 """Run the Makita orchestrator and delegate to A2A workers on demand."""
 
 import argparse
@@ -45,6 +46,7 @@ PLAN_SCHEMA = {
 }
 
 
+# Customize the standard Agent Card to advertise orchestration and streaming.
 def orchestrator_card(port: int) -> dict:
     card = agent_card(port)
     card["name"] = "Makita Orchestrator"
@@ -54,6 +56,7 @@ def orchestrator_card(port: int) -> dict:
     return card
 
 
+# Start a temporary local worker, send one A2A task, and shut down the worker afterward.
 def worker_task(name: str, task: str, progress: Callable[[str], None], *, model: str,
                 policy: PolicySession) -> dict:
     try:
@@ -116,6 +119,7 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, model:
         return {"worker": name, "task": task, "error": message}
 
 
+# Plan the request, run delegated tasks in parallel when needed, and synthesize their results.
 def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callable[[str], None],
                 policy_port: int = DEFAULT_OPA_PORT) -> InferenceReply:
     run_id = str(uuid4())
@@ -204,6 +208,7 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
     return InferenceReply(combined.text, diagnostics + [f"Synthesis: {note}" for note in combined.diagnostics])
 
 
+# Resolve listener and worker settings, then start the orchestrator with streaming support.
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, epilog=MODEL_HELP)
     add_config_argument(parser)

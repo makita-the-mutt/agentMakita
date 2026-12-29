@@ -1,3 +1,5 @@
+# Shows the TOML settings for OPA, the orchestrator, workers, standalone agents, and one-off tasks.
+#
 # Copy to ~/.config/agentmakita/config.toml. Use model IDs available in LM Studio.
 # Omitted model settings use MAKITA_LOCAL_MODEL or openai/gpt-oss-20b.
 # Configure permitted public lookups in policies/makita.rego.

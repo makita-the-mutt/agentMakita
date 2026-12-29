@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# Contains service startup, readiness, and log helpers for restarting LM Studio, OPA, and Makita.
 set -euo pipefail
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -37,10 +38,13 @@ for port in "$opa_port" "${ports[@]}"; do
         exit 1
     fi
 done
+
+# Test whether an HTTP endpoint responds successfully within two seconds.
 probe() {
     curl --noproxy '*' --silent --fail --max-time 2 --output /dev/null "$1"
 }
 
+# Poll an endpoint until it is ready or the startup deadline expires.
 wait_for() {
     local label=$1 url=$2 deadline=$((SECONDS + 30))
     until probe "$url"; do
@@ -53,6 +57,7 @@ wait_for() {
     printf '%s is ready.\n' "$label"
 }
 
+# Restart an active systemd user unit or start it if it is stopped.
 start_or_restart_unit() {
     local unit=$1
     if systemctl --user is-active --quiet -- "$unit"; then
@@ -64,6 +69,7 @@ start_or_restart_unit() {
     fi
 }
 
+# Start or restart a Makita user unit, creating a transient unit if needed and the port is free of responders.
 start_makita_unit() {
     local unit=$1 entrypoint=$2 port=$3 url=$4 state python
     state=$(systemctl --user show --property=LoadState --value -- "$unit") || return 1
@@ -101,6 +107,8 @@ if [[ $opa_state != loaded ]]; then
 fi
 
 lm_log=$(mktemp)
+
+# Print recent OPA and Makita unit logs, using the shared journal if needed.
 show_service_journals() {
     local entries
     local -a query=(--since "$started" --quiet --no-pager --output=short-iso
@@ -118,6 +126,7 @@ show_service_journals() {
     fi
 }
 
+# Stop log capture, show the LM Studio and service logs, and preserve the script's exit status.
 show_logs() {
     local result=$?
     trap - EXIT

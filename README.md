@@ -1,3 +1,5 @@
+<!-- Describes Makita's architecture and shows how to configure, run, and review the agent and its policies. -->
+
 # agentMakita
 
 > **Disclaimer** — This is my personal exploratory work and is not associated with my employer.

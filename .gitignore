@@ -1,3 +1,4 @@
+# Lists caches, local settings, credentials, and generated records for Git to ignore.
 __pycache__/
 *.py[cod]
 .venv/

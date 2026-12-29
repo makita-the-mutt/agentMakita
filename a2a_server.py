@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Contains the A2A HTTP handler and local Codex adapter for standalone agents and delegated workers.
 """Serve Makita over A2A 1.0 JSON-RPC on the local machine."""
 
 import argparse
@@ -40,21 +41,25 @@ HTTP_ERRORS = {
 }
 
 
+# Format an HTTP status with a short explanation when one is available.
 def describe_http(code: str) -> str:
     reason = HTTP_ERRORS.get(int(code))
     return f"HTTP {code}" + (f" ({reason})" if reason else "")
 
 
+# Describe a subprocess exit code or the signal that terminated it.
 def process_status(name: str, returncode: int) -> str:
     if returncode < 0:
         return f"{name} terminated by signal {-returncode}."
     return f"{name} exited with status {returncode}."
 
 
+# Render diagnostic notes as a list and remove duplicates in order of first appearance.
 def diagnostic_text(notes: list[str]) -> str:
     return "Diagnostics\n" + "\n".join(f"- {note}" for note in dict.fromkeys(notes))
 
 
+# Translate recognized provider failures into diagnostics without echoing the original message.
 def provider_error(message: str) -> str | None:
     if match := re.search(r"\bunexpected status(?: code)?[: ]+([45][0-9]{2})\b", message, re.IGNORECASE):
         return f"Codex provider returned {describe_http(match[1])}."
@@ -63,6 +68,7 @@ def provider_error(message: str) -> str | None:
     return None
 
 
+# Summarize recognized worker startup errors without exposing raw stderr.
 def worker_startup_error(stderr: BinaryIO) -> str:
     stderr.seek(0)
     for line in stderr:
@@ -73,6 +79,7 @@ def worker_startup_error(stderr: BinaryIO) -> str:
     return ""
 
 
+# Collect distinct failure notes from Codex events and inspect stderr when the run fails.
 def codex_diagnostics(events: BinaryIO, stderr: BinaryIO, *, failed: bool) -> list[str]:
     notes = {}
     events.seek(0)
@@ -106,6 +113,7 @@ def codex_diagnostics(events: BinaryIO, stderr: BinaryIO, *, failed: bool) -> li
 
 
 class RpcError(Exception):
+    # Store the JSON-RPC error code alongside the exception message.
     def __init__(self, code: int, message: str):
         super().__init__(message)
         self.code = code
@@ -117,6 +125,7 @@ class InferenceReply:
     diagnostics: list[str] = field(default_factory=list)
 
 
+# Build the Agent Card with the listener's address, protocol version, and advertised capabilities.
 def agent_card(port: int) -> dict:
     return {
         "name": "Makita",
@@ -139,6 +148,7 @@ def agent_card(port: int) -> dict:
     }
 
 
+# Give local inference the OPA source catalog and broker up to two requested lookups where applicable.
 def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = None,
               policy: PolicySession) -> InferenceReply:
     guidance = source_guidance(policy)
@@ -225,6 +235,7 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
         raise
 
 
+# Run one isolated Codex invocation against LM Studio and return its reply or raise a diagnostic error.
 def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = None,
                timeout: float = INFERENCE_TIMEOUT) -> InferenceReply:
     with tempfile.TemporaryDirectory(prefix="makita-") as directory:
@@ -297,6 +308,7 @@ def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = N
         raise RpcError(-32603, failure)
 
 
+# Validate a new A2A user message and join its text parts into one prompt.
 def message_prompt(params: dict) -> str:
     message = params.get("message")
     if not isinstance(message, dict) or message.get("role") != "ROLE_USER":
@@ -317,6 +329,7 @@ def message_prompt(params: dict) -> str:
     return prompt
 
 
+# Package the reply and any diagnostics as an A2A agent message.
 def agent_message(reply: str | InferenceReply) -> dict:
     parts = [{"text": reply if isinstance(reply, str) else reply.text}]
     if isinstance(reply, InferenceReply) and reply.diagnostics:
@@ -324,6 +337,7 @@ def agent_message(reply: str | InferenceReply) -> dict:
     return {"role": "ROLE_AGENT", "messageId": str(uuid4()), "parts": parts}
 
 
+# Handle task and message RPCs and serialize access to the inference callback.
 def dispatch(method: str, params: dict, answer: Callable[[str], str | InferenceReply]) -> dict:
     if method == "ListTasks":
         return {"tasks": [], "totalSize": 0, "pageSize": 0, "nextPageToken": ""}
@@ -346,6 +360,7 @@ def dispatch(method: str, params: dict, answer: Callable[[str], str | InferenceR
 class A2AServer(ThreadingHTTPServer):
     daemon_threads = False
 
+    # Register the request callbacks and optional worker token, then bind the HTTP server to loopback.
     def __init__(self, port: int, answer: Callable[[str], str | InferenceReply], describe: Callable[[int], dict],
                  stream: Callable[[str, Callable[[str], None]], str | InferenceReply] | None,
                  worker_token: str | None):
@@ -359,14 +374,17 @@ class A2AServer(ThreadingHTTPServer):
 class A2AHandler(BaseHTTPRequestHandler):
     timeout = 10
 
+    # Suppress the default HTTP request log to keep request details private.
     def log_message(self, format, *args):
         # Request paths and content may contain private text.
         pass
 
+    # Check that the Host header names the loopback listener and its bound port.
     def allowed_host(self) -> bool:
         port = self.server.server_port
         return self.headers.get("Host") in {f"127.0.0.1:{port}", f"localhost:{port}"}
 
+    # Send a JSON response with a content length and caching disabled.
     def write_json(self, body: dict) -> None:
         payload = json.dumps(body).encode()
         self.send_response(200)
@@ -376,6 +394,7 @@ class A2AHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    # Run one inference request and stream its task, progress, and final status as server-sent events.
     def stream_message(self, request_id: str | int, params: dict) -> None:
         prompt = message_prompt(params)
         if not INFERENCE_LOCK.acquire(blocking=False):
@@ -385,6 +404,7 @@ class A2AHandler(BaseHTTPRequestHandler):
         write_lock = Lock()
         disconnected = False
 
+        # Write one JSON-RPC event under a lock and stop writing after a client disconnects.
         def event(result: dict) -> None:
             nonlocal disconnected
             with write_lock:
@@ -397,6 +417,7 @@ class A2AHandler(BaseHTTPRequestHandler):
                 except OSError:
                     disconnected = True
 
+        # Send an A2A status update tied to the stream's task and context IDs.
         def update(state: str, reply: str | InferenceReply) -> None:
             message = {**agent_message(reply), "taskId": task_id, "contextId": context_id}
             event({"statusUpdate": {
@@ -424,12 +445,14 @@ class A2AHandler(BaseHTTPRequestHandler):
         finally:
             INFERENCE_LOCK.release()
 
+    # Serve the Agent Card on its loopback endpoint.
     def do_GET(self) -> None:
         if not self.allowed_host() or self.path != CARD_PATH:
             self.send_error(404)
             return
         self.write_json(self.server.describe(self.server.server_port))
 
+    # Validate the HTTP request and JSON-RPC envelope, then dispatch the request or stream its response.
     def do_POST(self) -> None:
         if not self.allowed_host() or self.path != RPC_PATH:
             self.send_error(404)
@@ -476,6 +499,7 @@ class A2AHandler(BaseHTTPRequestHandler):
         self.write_json({"jsonrpc": "2.0", "id": request_id, **response})
 
 
+# Start the loopback listener, report its bound address or port, and serve until interrupted.
 def serve(port: int, answer: Callable[[str], str | InferenceReply],
           describe: Callable[[int], dict] = agent_card, *, print_port: bool = False,
           stream: Callable[[str, Callable[[str], None]], str | InferenceReply] | None = None,
@@ -492,6 +516,7 @@ def serve(port: int, answer: Callable[[str], str | InferenceReply],
             pass
 
 
+# Resolve settings and start the listener in standalone or delegated worker mode.
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, epilog=MODEL_HELP)
     add_config_argument(parser)
@@ -516,6 +541,7 @@ def main() -> None:
     if args.worker_run_id and not (args.no_config and worker_token):
         parser.error("OPA worker launch is missing internal authorization context.")
 
+    # Run inference with a fresh standalone run ID or the worker's inherited run ID.
     def answer(prompt: str) -> InferenceReply:
         run_id = str(args.worker_run_id or uuid4())
         role = "worker" if args.worker_run_id else "standalone"

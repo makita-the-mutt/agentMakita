@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Contains the local Git privacy scanner and the entry points used by its CLI and Git hooks.
 """Scan Git's staged snapshot, commit messages, and outgoing history locally."""
 
 import argparse
@@ -48,6 +49,7 @@ class Rejected(Exception):
     """A reason safe to print without revealing the matched content."""
 
 
+# Run a local Git command with replacement objects disabled and return its output.
 def git(*args: str) -> bytes:
     result = subprocess.run(
         ["git", "--no-replace-objects", *args], capture_output=True, check=False,
@@ -57,6 +59,7 @@ def git(*args: str) -> bytes:
     return result.stdout
 
 
+# Reject binary, oversized, or non-UTF-8 data and flag content that matches privacy rules.
 def check_text(raw: bytes, location: str) -> None:
     if len(raw) > MAX_BYTES or b"\0" in raw:
         raise Rejected(f"{location} contains binary or oversized content.")
@@ -71,6 +74,7 @@ def check_text(raw: bytes, location: str) -> None:
         raise Rejected(f"{location} contains a non-noreply email address.")
 
 
+# Require a GitHub noreply email and scan the full Git identity for sensitive content.
 def check_identity(identity: bytes) -> None:
     match = re.search(rb"<([^<>]+)>", identity)
     if not match or not NOREPLY.fullmatch(match[1].decode("ascii", errors="replace")):
@@ -78,6 +82,7 @@ def check_identity(identity: bytes) -> None:
     check_text(identity, "Git identity")
 
 
+# Check a Git blob's size and content and cache the result by object ID.
 @lru_cache(maxsize=None)
 def check_blob(oid: str) -> None:
     if int(git("cat-file", "-s", oid)) > MAX_BYTES:
@@ -85,6 +90,7 @@ def check_blob(oid: str) -> None:
     check_text(git("cat-file", "blob", oid), "File content")
 
 
+# Require an allowlisted regular file and report any privacy finding with its path.
 def check_file(path: bytes, mode: bytes, oid: bytes) -> None:
     if path not in PUBLIC_PATHS:
         raise Rejected("A path outside the explicit publication allowlist was found.")
@@ -96,6 +102,7 @@ def check_file(path: bytes, mode: bytes, oid: bytes) -> None:
         raise Rejected(f"{path.decode()} — {error}") from None
 
 
+# Scan every staged file and check the configured author and committer identities.
 def check_index() -> None:
     for entry in git("ls-files", "--stage", "-z").split(b"\0"):
         if not entry:
@@ -109,6 +116,7 @@ def check_index() -> None:
         check_identity(git("var", role))
 
 
+# Scan the explicitly listed allowlisted files in the working tree.
 def check_worktree(paths: list[str]) -> None:
     if not paths:
         raise Rejected("Provide the explicit paths you intend to stage.")
@@ -123,6 +131,7 @@ def check_worktree(paths: list[str]) -> None:
             check_text(stream.read(MAX_BYTES + 1), name)
 
 
+# Recursively scan the files in a committed tree and cache the result by tree ID.
 @lru_cache(maxsize=None)
 def check_tree(tree: str) -> None:
     for entry in git("ls-tree", "-r", "-z", tree).split(b"\0"):
@@ -132,6 +141,7 @@ def check_tree(tree: str) -> None:
             check_file(path, mode, oid)
 
 
+# Scan reachable commits for private identities, messages, and file content.
 def check_history(tips: list[str]) -> None:
     if not tips:
         return
@@ -146,6 +156,7 @@ def check_history(tips: list[str]) -> None:
         check_tree(git("rev-parse", f"{oid}^{{tree}}").decode("ascii").strip())
 
 
+# Read proposed ref updates from Git and check the history of outgoing branch tips.
 def check_push() -> None:
     tips = []
     for update in sys.stdin.buffer:
@@ -162,6 +173,7 @@ def check_push() -> None:
     check_history(tips)
 
 
+# Install copies of this script as Git hooks after checking for conflicting hook settings or files.
 def install() -> None:
     override = subprocess.run(
         ["git", "config", "--get-all", "core.hooksPath"], capture_output=True, check=False,
@@ -183,6 +195,7 @@ def install() -> None:
         target.chmod(0o755)
 
 
+# Run the check for the active Git hook or dispatch the selected CLI subcommand.
 def main() -> None:
     hook = Path(sys.argv[0]).name
     if hook == "pre-commit":

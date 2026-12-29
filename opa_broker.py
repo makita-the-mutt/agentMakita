@@ -1,3 +1,4 @@
+# Contains the OPA client and HTTPS broker. It authorizes actions and their resolved destinations before fetching.
 """Authorize and execute a single public HTTPS action."""
 
 import argparse
@@ -39,6 +40,7 @@ class ActionError(Exception):
     pass
 
 
+# Validate a public HTTPS URL and return the host, path, and optional query for OPA.
 def resource(url: object) -> dict:
     if not isinstance(url, str) or len(url) > 2048 or not url.startswith("https://"):
         raise ActionError("Use a public HTTPS URL.")
@@ -63,6 +65,7 @@ def resource(url: object) -> dict:
     return target
 
 
+# Query a local OPA rule and return the result from its size-limited JSON response.
 def policy_query(port: int, rule: str, inputs: dict) -> object:
     connection = HTTPConnection("127.0.0.1", port, timeout=3)
     try:
@@ -82,6 +85,7 @@ def policy_query(port: int, rule: str, inputs: dict) -> object:
     return decision.get("result") if isinstance(decision, dict) else None
 
 
+# Require an explicit true decision from OPA before proceeding with the action.
 def authorize(port: int, action: dict, *, rule: str = "allow") -> None:
     decision = policy_query(port, rule, action)
     if type(decision) is not bool:
@@ -93,6 +97,7 @@ def authorize(port: int, action: dict, *, rule: str = "allow") -> None:
         raise ActionError("OPA denied this action.")
 
 
+# Format OPA's ranked source catalog for the current role and explain how to use it.
 def source_guidance(session: PolicySession) -> str:
     role = "worker" if session.role == "planner" else session.role
     try:
@@ -120,6 +125,7 @@ def source_guidance(session: PolicySession) -> str:
     )
 
 
+# Check that a resolved address is suitable for a public HTTPS connection.
 def public_address(address: tuple) -> bool:
     ip = ipaddress.ip_address(address[0])
     if isinstance(ip, ipaddress.IPv6Address):
@@ -132,6 +138,7 @@ def public_address(address: tuple) -> bool:
     return ip.is_global and not (ip.is_multicast or ip.is_reserved)
 
 
+# Resolve the hostname and reject the entire result if any address is nonpublic.
 def resolve_public(host: str) -> list:
     try:
         addresses = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
@@ -142,6 +149,7 @@ def resolve_public(host: str) -> list:
     return addresses
 
 
+# Look up the country of each resolved address in the local GeoIP database.
 def destination_countries(addresses: list) -> list[str | None]:
     try:
         import maxminddb
@@ -165,9 +173,11 @@ def destination_countries(addresses: list) -> list[str | None]:
     return countries
 
 
+# Fetch a bounded text or JSON response from a vetted address and verify TLS for the original host.
 def fetch(target: dict, addresses: list) -> str:
     host = target["host"]
 
+    # Try the vetted addresses in order and return the first connected socket.
     def connect(_address, timeout, _source_address):
         # Connect to a vetted address directly. HTTPSConnection still verifies TLS for host.
         for family, kind, protocol, _, address in addresses:
@@ -205,6 +215,7 @@ def fetch(target: dict, addresses: list) -> str:
         connection.close()
 
 
+# Check URL and destination policy within the action's deadline and return the fetch outcome.
 def execute(port: int, action: dict) -> dict:
     try:
         authorize(port, action)
@@ -220,6 +231,7 @@ def execute(port: int, action: dict) -> dict:
         return {"status": "blocked or failed", "text": str(error)}
 
 
+# Run one uniquely identified lookup in a time-limited subprocess and return its output and diagnostic.
 def perform_action(url: str, session: PolicySession, invocation_id: str) -> tuple[str, str]:
     action_id = str(uuid4())
     started = time.monotonic()
@@ -251,6 +263,7 @@ def perform_action(url: str, session: PolicySession, invocation_id: str) -> tupl
     return (note if failed else f"{label} returned:\n{result['text']}"), note
 
 
+# Read an action from standard input, execute it against the selected OPA port, and print the JSON result.
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute", type=int, required=True)

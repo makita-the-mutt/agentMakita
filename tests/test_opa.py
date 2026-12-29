@@ -1,3 +1,4 @@
+# Contains regression tests for OPA authorization, brokered lookups, and Makita's inference and request flows.
 """Regression checks for the OPA tool boundary and the Makita entry points."""
 
 import argparse
@@ -30,6 +31,7 @@ CURRENT_URL = (
 
 
 class PolicyTests(unittest.TestCase):
+    # Check OPA port defaults and overrides, including compatibility with legacy settings.
     def test_opa_is_always_configured(self):
         parser = argparse.ArgumentParser()
         add_opa_argument(parser)
@@ -40,6 +42,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(opa_port(parser, parser.parse_args([]), config), 9000)
         self.assertEqual(opa_port(parser, parser.parse_args(["--opa-port", "9001"]), config), 9001)
 
+    # Verify that an unavailable policy service blocks the fetch.
     @patch("opa_broker.fetch")
     @patch("opa_broker.HTTPConnection")
     def test_unavailable_opa_blocks_lookup(self, connect, fetch_mock):
@@ -48,6 +51,7 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("OPA decision unavailable", execute(8181, action)["text"])
         fetch_mock.assert_not_called()
 
+    # Verify that the standalone listener still creates an OPA session with legacy access settings.
     @patch("a2a_server.ask_codex", return_value=InferenceReply("reply"))
     @patch("a2a_server.serve")
     @patch("a2a_server.load_config", return_value={"a2a": {"access_mode": "standard", "opa_port": 9000}})
@@ -58,6 +62,7 @@ class PolicyTests(unittest.TestCase):
         policy = infer.call_args.kwargs["policy"]
         self.assertEqual((policy.port, policy.role), (9000, "standalone"))
 
+    # Verify that the one-off CLI passes the requested OPA port to its standalone session.
     @patch("run_agent.ask_codex", return_value=InferenceReply("reply"))
     @patch("run_agent.load_config", return_value={})
     def test_one_off_uses_the_same_policy(self, load, infer):
@@ -66,6 +71,7 @@ class PolicyTests(unittest.TestCase):
         policy = infer.call_args.kwargs["policy"]
         self.assertEqual((policy.port, policy.role), (9001, "standalone"))
 
+    # Check that malformed and ambiguous URLs are rejected and valid hostnames are normalized.
     def test_resource_rejects_ambiguous_or_nonpublic_url_forms(self):
         for url in ("http://example.com/", "https://fixture@localhost/", "https://127.0.0.1/",
                     "https://example.com:443/", "https://example.com/?", "https://example.com/#",
@@ -78,6 +84,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(resource("https://EXAMPLE.com/points/1.0,-2"),
                          {"scheme": "https", "host": "example.com", "path": "/points/1.0,-2"})
 
+    # Check that the HTTPS request preserves the query string reviewed by OPA.
     @patch("opa_broker.HTTPSConnection")
     def test_fetch_preserves_the_authorized_query(self, connect):
         response = connect.return_value.getresponse.return_value
@@ -90,6 +97,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(connect.return_value.request.call_args.args,
                          ("GET", f"/v1/search?{target['query']}"))
 
+    # Check that only a JSON boolean true from OPA grants permission.
     @patch("opa_broker.HTTPConnection")
     def test_only_explicit_boolean_true_allows_execution(self, connect):
         response = connect.return_value.getresponse.return_value
@@ -104,6 +112,7 @@ class PolicyTests(unittest.TestCase):
                     authorize(8181, {"method": "GET"})
         self.assertEqual(connect.call_args.args, ("127.0.0.1", 8181))
 
+    # Verify that mixed public and nonpublic DNS results are rejected before HTTPS.
     @patch("opa_broker.HTTPSConnection")
     @patch("opa_broker.socket.getaddrinfo")
     def test_mixed_dns_answers_never_reach_https(self, resolve, connect):
@@ -118,6 +127,7 @@ class PolicyTests(unittest.TestCase):
             self.assertFalse(public_address((address, 443)))
         self.assertTrue(public_address(("2606:4700::1111", 443)))
 
+    # Verify that denied, expired, and destination-blocked actions stop before fetching.
     @patch("opa_broker.fetch")
     @patch("opa_broker.destination_countries")
     @patch("opa_broker.resolve_public")
@@ -143,6 +153,7 @@ class PolicyTests(unittest.TestCase):
         )
         fetch.assert_called_once_with(action["resource"], resolve.return_value)
 
+    # Check that the GeoIP lookup normalizes mapped IPv4 addresses and uses geolocated countries.
     def test_country_lookup_uses_geolocation_and_normalizes_mapped_addresses(self):
         reader = Mock(InvalidDatabaseError=ValueError)
         manager = reader.open_database.return_value = MagicMock()
@@ -163,6 +174,7 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaisesRegex(ActionError, "GeoIP database unavailable"):
                 destination_countries(addresses)
 
+    # Evaluate the Rego policy against permitted and rejected weather lookup requests.
     @unittest.skipUnless(shutil.which("opa"), "OPA CLI is unavailable")
     def test_weather_policy_permits_only_configured_queries(self):
         command = ["opa", "eval", "--data", "policies", "--stdin-input", "--format", "raw",
@@ -190,6 +202,7 @@ class PolicyTests(unittest.TestCase):
                                         check=True, text=True, capture_output=True)
                 self.assertIs(json.loads(result.stdout), expected)
 
+    # Check that Rego rejects any blocked or unknown country and requires a nonempty list.
     @unittest.skipUnless(shutil.which("opa"), "OPA CLI is unavailable")
     def test_opa_country_policy_checks_every_destination(self):
         action = {
@@ -209,6 +222,7 @@ class PolicyTests(unittest.TestCase):
                                         text=True, capture_output=True)
                 self.assertIs(json.loads(result.stdout), expected)
 
+    # Check that repeated lookups get distinct action IDs and omit the URL and response body from diagnostics.
     @patch("opa_broker.subprocess.run")
     def test_each_call_has_a_fresh_action_id_and_sanitized_diagnostic(self, runner):
         runner.return_value.stdout = '{"status":"succeeded", "text":"fixture response"}'
@@ -223,6 +237,7 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(all(action["run_id"] == "run" and action["role"] == "worker" for action in actions))
         self.assertTrue(all(UUID(action["action_id"]).version == 4 for action in actions))
 
+    # Check that a broker denial reaches the follow-up inference prompt and the final diagnostics.
     @patch("a2a_server.perform_action")
     @patch("a2a_server._ask_codex")
     def test_opa_replies_with_confirmed_diagnostic_after_lookup(self, infer, perform):
@@ -240,6 +255,7 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("OPA denied this action.", infer.call_args.args[0])
         self.assertIn("fetch_url", infer.call_args.args[1]["required"])
 
+    # Check that the lookup limit stops a third attempt and preserves earlier broker diagnostics.
     @patch("a2a_server.perform_action")
     @patch("a2a_server._ask_codex")
     def test_retry_limit_preserves_confirmed_outcomes(self, infer, perform):
@@ -254,8 +270,10 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(perform.call_count, 2)
         self.assertEqual(perform.call_args_list[0].args[2], perform.call_args_list[1].args[2])
 
+    # Verify that the local Codex invocation disables direct tools and web search.
     @patch("a2a_server.subprocess.run")
     def test_ask_codex_always_disables_direct_tools(self, runner):
+        # Write a mock reply with the format expected by the supplied command.
         def codex(command, **options):
             output = Path(command[command.index("--output-last-message") + 1])
             output.write_text('{"fetch_url":"","answer":"reply"}'
@@ -271,6 +289,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(opa[opa.index("--web-search") + 1], "disabled")
         self.assertIn("mcp_servers={}", opa)
 
+    # Check that the planner passes the exact public URL to the worker and carries its diagnostics into the reply.
     @patch("orchestrator.worker_task")
     @patch("a2a_server.perform_action", return_value=("weather evidence", "OPA action succeeded"))
     @patch("a2a_server.subprocess.run")
@@ -296,6 +315,7 @@ class PolicyTests(unittest.TestCase):
         schemas = []
         prompts = []
 
+        # Capture the prompt and schema, verify tool restrictions, and write the next mock response.
         def codex(command, **options):
             prompts.append(options["input"])
             schema = Path(command[command.index("--output-schema") + 1])
@@ -306,6 +326,7 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(command[command.index("--web-search") + 1], "disabled")
             return Mock(returncode=0)
 
+        # Run delegated inference in-process with the worker's supplied model and policy.
         def dispatch(name, task, progress, **options):
             reply = ask_codex(task, model=options["model"], policy=options["policy"])
             return {"worker": name, "reply": reply.text, "diagnostics": reply.diagnostics}
@@ -330,6 +351,7 @@ class PolicyTests(unittest.TestCase):
         self.assertIn(url, reply.text)
         self.assertIn("Makita worker 1: OPA action succeeded", reply.diagnostics)
 
+    # Verify that geocoding and current conditions run in one worker and reuse the geocoded coordinates.
     @unittest.skipUnless(shutil.which("opa"), "OPA CLI is unavailable")
     @patch("orchestrator.worker_task")
     @patch("a2a_server.perform_action")
@@ -356,6 +378,7 @@ class PolicyTests(unittest.TestCase):
             ('{"temperature_2m":27}', "Weather lookup succeeded."),
         ]
 
+        # Run the worker's inference in-process with its supplied OPA session.
         def dispatch(name, task, progress, **options):
             reply = ask_codex(task, policy=options["policy"])
             return {"worker": name, "reply": reply.text, "diagnostics": reply.diagnostics}
@@ -372,6 +395,7 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("-23.5475", infer.call_args_list[2].args[0])
         self.assertEqual(reply.text, answer)
 
+    # Verify that the planner can explain the local inspection limit without dispatching a worker or lookup.
     @patch("orchestrator.worker_task")
     @patch("a2a_server.perform_action")
     @patch("a2a_server._ask_codex")
@@ -385,6 +409,7 @@ class PolicyTests(unittest.TestCase):
         perform.assert_not_called()
         worker.assert_not_called()
 
+    # Check that planning, delegated work, and synthesis share one OPA run ID and retain worker diagnostics.
     @patch("orchestrator.worker_task")
     @patch("orchestrator.ask_codex")
     def test_orchestration_shares_one_run_across_roles(self, infer, worker):

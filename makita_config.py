@@ -1,3 +1,4 @@
+# Contains shared settings defaults and CLI helpers. It loads and validates Makita TOML settings.
 """Load and validate the operator's Makita settings."""
 
 from argparse import ArgumentParser, Namespace
@@ -13,18 +14,22 @@ DEFAULT_LOCAL_MODEL = "openai/gpt-oss-20b"
 MODEL_HELP = f"Model default: {LOCAL_MODEL_ENV}, then {DEFAULT_LOCAL_MODEL}."
 
 
+# Resolve the model from an explicit override, the environment, or the built-in default.
 def local_model(override: str | None = None) -> str:
     return (override or "").strip() or os.environ.get(LOCAL_MODEL_ENV, "").strip() or DEFAULT_LOCAL_MODEL
 
 
+# Add the shared option for selecting a TOML settings file.
 def add_config_argument(parser: ArgumentParser) -> None:
     parser.add_argument("--config", type=Path, help="Settings file (default: ~/.config/agentmakita/config.toml)")
 
 
+# Add the shared option for selecting the loopback OPA port.
 def add_opa_argument(parser: ArgumentParser) -> None:
     parser.add_argument("--opa-port", type=int, help="Local OPA listener port (default: 8181)")
 
 
+# Resolve the OPA port from the CLI, settings, or default and check its range.
 def opa_port(parser: ArgumentParser, args: Namespace, config: dict) -> int:
     port = args.opa_port
     if port is None:
@@ -34,12 +39,14 @@ def opa_port(parser: ArgumentParser, args: Namespace, config: dict) -> int:
     return port
 
 
+# Return the configured model after rejecting legacy cloud mode for this backend.
 def configured_model(parser: ArgumentParser, settings: dict, name: str) -> str | None:
     if settings.get("mode") == "cloud":
         parser.error(f"{name} uses cloud inference. Remove its mode setting and choose an LM Studio model.")
     return settings.get("model")
 
 
+# Require a TOML table and reject unknown keys when a set of allowed keys is supplied.
 def table(value: object, name: str, keys: set[str] | None = None) -> dict:
     if not isinstance(value, dict):
         raise ValueError(f"{name} must be a table")
@@ -48,6 +55,7 @@ def table(value: object, name: str, keys: set[str] | None = None) -> dict:
     return value
 
 
+# Validate a backend table's allowed settings and check model, mode, port, and worker values.
 def backend(value: object, name: str, *extra: str, with_mode: bool = True) -> None:
     keys = {"model", *extra}
     if with_mode:
@@ -63,6 +71,7 @@ def backend(value: object, name: str, *extra: str, with_mode: bool = True) -> No
         raise ValueError(f"{name}.max_workers must be a positive integer")
 
 
+# Check the structure and values of every supported Makita configuration section.
 def validate(config: dict) -> None:
     table(config, "config", {"a2a", "orchestrator", "workers", "standalone", "one_off"})
     # Accept retired access settings in existing files. Rego now governs every lookup.
@@ -87,6 +96,7 @@ def validate(config: dict) -> None:
             backend(one_off[mode], f"one_off.{mode}", with_mode=False)
 
 
+# Read and validate the selected TOML file, allowing the default file to be absent.
 def load_config(parser: ArgumentParser, args: Namespace) -> dict:
     path = args.config.expanduser() if args.config is not None else CONFIG_PATH
     try:

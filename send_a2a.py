@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Contains the A2A command-line client. It sends text to a local listener and displays progress and replies.
 """Send text to Makita as an A2A message and print its reply."""
 
 import argparse
@@ -13,6 +14,7 @@ from makita_config import add_config_argument, load_config
 from orchestrator import PORT, REQUEST_TIMEOUT
 
 
+# Escape control and formatting characters while preserving newlines and tabs.
 def terminal_text(text: str) -> str:
     return "".join(
         char if char in "\n\t" or category(char) not in {"Cc", "Cf"} else ascii(char)[1:-1]
@@ -20,6 +22,7 @@ def terminal_text(text: str) -> str:
     )
 
 
+# Print streamed progress and return the final reply, with a fallback for listeners without streaming.
 def show_stream(port: int, prompt: str) -> str:
     with closing(stream_message(port, prompt, REQUEST_TIMEOUT)) as messages:
         for event in messages:
@@ -42,6 +45,7 @@ def show_stream(port: int, prompt: str) -> str:
     return reply_text(send_message(port, prompt, REQUEST_TIMEOUT))
 
 
+# Read the message and display options, check the local listener, and send the A2A request.
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     add_config_argument(parser)

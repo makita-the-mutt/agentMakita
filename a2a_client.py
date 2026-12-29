@@ -1,3 +1,4 @@
+# Contains the loopback A2A HTTP client. It sends requests and decodes replies and progress events.
 """Send A2A messages to local Makita endpoints."""
 
 from contextlib import contextmanager
@@ -12,6 +13,7 @@ class A2AClientError(Exception):
     pass
 
 
+# Read the local Agent Card and reject listeners that require cloud inference.
 def check_local_listener(port: int) -> None:
     connection = HTTPConnection("127.0.0.1", port, timeout=5)
     try:
@@ -29,6 +31,7 @@ def check_local_listener(port: int) -> None:
         connection.close()
 
 
+# Open a size-limited JSON-RPC request, yield its response and ID, and close the connection afterward.
 @contextmanager
 def request_message(port: int, prompt: str, timeout: float, method: str, *,
                     worker_token: str | None = None):
@@ -59,12 +62,14 @@ def request_message(port: int, prompt: str, timeout: float, method: str, *,
         connection.close()
 
 
+# Verify that a JSON-RPC response uses version 2.0 and matches the request ID.
 def check_envelope(reply: dict, request_id: str) -> dict:
     if not isinstance(reply, dict) or reply.get("jsonrpc") != "2.0" or reply.get("id") != request_id:
         raise A2AClientError("Unexpected JSON-RPC response.")
     return reply
 
 
+# Send a non-streaming message and return its validated JSON-RPC response.
 def send_message(port: int, prompt: str, timeout: float, *,
                  worker_token: str | None = None) -> dict:
     with request_message(port, prompt, timeout, "SendMessage",
@@ -72,6 +77,7 @@ def send_message(port: int, prompt: str, timeout: float, *,
         return check_envelope(json.load(response), request_id)
 
 
+# Yield validated server-sent events, or one JSON response if the server returns JSON.
 def stream_message(port: int, prompt: str, timeout: float):
     with request_message(port, prompt, timeout, "SendStreamingMessage") as (response, request_id):
         if response.headers.get_content_type() != "text/event-stream":
@@ -86,6 +92,7 @@ def stream_message(port: int, prompt: str, timeout: float):
                 data.clear()
 
 
+# Extract agent text and optionally collect diagnostic metadata in the supplied list.
 def reply_text(reply: dict, *, diagnostics: list[str] | None = None) -> str:
     try:
         if "error" in reply:

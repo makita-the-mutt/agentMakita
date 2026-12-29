@@ -1,4 +1,5 @@
 {
+  "$comment": "Provides the OPA source catalog and country blocklist used to rank public HTTPS sources and authorize lookups.",
   "makita_blocked_destination_countries": ["CN", "KP", "RU"],
   "makita_sources": {
     "open_meteo_geocoding": {

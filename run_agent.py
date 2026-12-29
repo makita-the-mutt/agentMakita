@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# Contains the one-off CLI. It runs a task with local inference and OPA lookup authorization.
 """Run a one-off Makita task with local inference and OPA authorization."""
 
 import argparse
@@ -10,6 +11,7 @@ from makita_config import MODEL_HELP, add_config_argument, add_opa_argument, loa
 from opa_broker import PolicySession
 
 
+# Read the task and settings, run local inference with an OPA session, and print the result.
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, epilog=MODEL_HELP)
     add_config_argument(parser)

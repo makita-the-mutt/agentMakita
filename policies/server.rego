@@ -1,10 +1,12 @@
+# Defines which HTTP requests OPA accepts when its API authorization is enabled.
 package system.authz
 
 import rego.v1
 
+# Deny requests that do not match an approved endpoint and method.
 default allow := false
 
-# With --authorization=basic, only expose the read-only policy and health endpoints.
+# Allow POST requests to evaluate the lookup, destination, and source catalog rules.
 allow if {
     input.method == "POST"
     input.path in {
@@ -14,6 +16,7 @@ allow if {
     }
 }
 
+# Allow GET requests to check OPA health.
 allow if {
     input.method == "GET"
     input.path == ["health"]

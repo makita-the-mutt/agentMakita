@@ -1,10 +1,13 @@
+# Defines which public HTTPS actions and destinations OPA allows and how it ranks sources by role.
 package makita
 
 import rego.v1
 
+# Deny actions and destinations unless the corresponding authorization rule succeeds.
 default allow := false
 default allow_destinations := false
 
+# Allow an unexpired HTTPS GET only when a configured source matches the role, host, path, and query.
 allow if {
     input.method == "GET"
     input.resource.scheme == "https"
@@ -16,12 +19,14 @@ allow if {
     query_allowed(source)
 }
 
+# Permit the plain fetch tool when the URL has no query and the source expects none.
 query_allowed(source) if {
     input.tool == "fetch_public_url"
     object.get(input.resource, "query", "") == ""
     not "query_pattern" in object.keys(source)
 }
 
+# Permit the query fetch tool when the supplied query matches the source's configured pattern.
 query_allowed(source) if {
     input.tool == "fetch_public_url_with_query"
     input.resource.query != ""
@@ -48,6 +53,7 @@ sources := {capability: ranked |
     ranked := [entry[2] | some entry in sort(candidates[capability])]
 }
 
+# Build sortable catalog entries from valid source definitions available to the caller's role.
 candidates[capability] contains [-weight, id, hint] if {
     some id, source in data.makita_sources
     input.role in source.roles

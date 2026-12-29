@@ -1,3 +1,5 @@
+<!-- Contains the repository instructions that guide Makita's local work, privacy handling, and Git operations. -->
+
 # Makita
 
 Makita is a general-purpose Codex agent for tasks launched from a local terminal or sent over A2A. Use the current task prompt to decide what to investigate or produce.
