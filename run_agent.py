@@ -12,7 +12,7 @@ import sys
 from uuid import uuid4
 
 from a2a_server import RpcError, ask_codex, diagnostic_text
-from makita_config import MODEL_HELP, add_config_argument, add_opa_argument, load_config, opa_port
+from makita_config import MODEL_HELP, add_config_argument, add_opa_argument, load_config, local_environment, opa_port
 from opa_broker import PolicySession
 
 
@@ -78,7 +78,7 @@ def read_windows_location() -> tuple[float, float]:
     try:
         result = subprocess.run(
             [powershell, "-NoProfile", "-Mta", "-EncodedCommand", command],
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=40,
+            stdin=subprocess.DEVNULL, capture_output=True, timeout=40, env=local_environment(),
         )
     except subprocess.TimeoutExpired:
         raise LocationError("Windows location timed out. Try again or enter a city and state or ZIP code.") from None

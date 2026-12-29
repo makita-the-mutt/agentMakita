@@ -6,7 +6,7 @@ from http.client import HTTPConnection, HTTPException
 import json
 from uuid import uuid4
 
-from a2a_server import CARD_PATH, DIAGNOSTIC_PART, MAX_BODY, RPC_PATH, VERSION
+from a2a_server import CARD_PATH, DIAGNOSTIC_PART, MAX_BODY, PUBLIC_PLANNING, RPC_PATH, VERSION
 
 
 class A2AClientError(Exception):
@@ -14,7 +14,7 @@ class A2AClientError(Exception):
 
 
 # Read the local Agent Card and reject listeners that require cloud inference.
-def check_local_listener(port: int) -> None:
+def check_local_listener(port: int, *, public_planning: bool = False) -> None:
     connection = HTTPConnection("127.0.0.1", port, timeout=5)
     try:
         connection.request("GET", CARD_PATH)
@@ -22,9 +22,12 @@ def check_local_listener(port: int) -> None:
         if response.status != 200:
             raise A2AClientError(f"Could not read the Agent Card (HTTP {response.status}).")
         card = json.loads(response.read(MAX_BODY + 1))
-        for extension in card["capabilities"].get("extensions", []):
+        extensions = card["capabilities"].get("extensions", [])
+        for extension in extensions:
             if extension.get("uri") == "urn:agentmakita:cloud-consent" and extension.get("required") is not False:
                 raise A2AClientError("This listener requires cloud inference. Restart it with the current Makita code.")
+        if public_planning and not any(extension.get("uri") == PUBLIC_PLANNING for extension in extensions):
+            raise A2AClientError("Cloud planning is unavailable on this listener.")
     except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
         raise A2AClientError(f"Could not check the listener's cloud routes ({error}).") from error
     finally:
@@ -34,7 +37,7 @@ def check_local_listener(port: int) -> None:
 # Open a size-limited JSON-RPC request, yield its response and ID, and close the connection afterward.
 @contextmanager
 def request_message(port: int, prompt: str, timeout: float, method: str, *,
-                    worker_token: str | None = None):
+                    worker_token: str | None = None, public_planning: bool = False):
     request_id = str(uuid4())
     request = {
         "jsonrpc": "2.0", "id": request_id, "method": method,
@@ -42,6 +45,8 @@ def request_message(port: int, prompt: str, timeout: float, method: str, *,
             "role": "ROLE_USER", "messageId": str(uuid4()), "parts": [{"text": prompt}],
         }},
     }
+    if public_planning:
+        request["params"]["metadata"] = {PUBLIC_PLANNING: True}
     headers = {"Content-Type": "application/json", "A2A-Version": VERSION}
     if worker_token:
         headers["Authorization"] = f"Bearer {worker_token}"
@@ -71,15 +76,16 @@ def check_envelope(reply: dict, request_id: str) -> dict:
 
 # Send a non-streaming message and return its validated JSON-RPC response.
 def send_message(port: int, prompt: str, timeout: float, *,
-                 worker_token: str | None = None) -> dict:
+                 worker_token: str | None = None, public_planning: bool = False) -> dict:
     with request_message(port, prompt, timeout, "SendMessage",
-                         worker_token=worker_token) as (response, request_id):
+                         worker_token=worker_token, public_planning=public_planning) as (response, request_id):
         return check_envelope(json.load(response), request_id)
 
 
 # Yield validated server-sent events, or one JSON response if the server returns JSON.
-def stream_message(port: int, prompt: str, timeout: float):
-    with request_message(port, prompt, timeout, "SendStreamingMessage") as (response, request_id):
+def stream_message(port: int, prompt: str, timeout: float, *, public_planning: bool = False):
+    with request_message(port, prompt, timeout, "SendStreamingMessage",
+                         public_planning=public_planning) as (response, request_id):
         if response.headers.get_content_type() != "text/event-stream":
             yield check_envelope(json.load(response), request_id)
             return

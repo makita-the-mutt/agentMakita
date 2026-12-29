@@ -6,7 +6,7 @@
 
 agentMakita is a Codex-based orchestrator that delegates work to multiple agents in parallel over Agent2Agent (A2A), ranks lookup sources by configurable weights, and uses Open Policy Agent (OPA) to authorize each brokered HTTPS request under its own short-lived, role-bound action identity and enforce GeoIP-based destination country blocks.
 
-agentMakita always uses OPA to authorize public HTTPS lookups across the orchestrator, workers, standalone listener, and one-off command. It uses local inference through [LM Studio](https://lmstudio.ai/), and the orchestrator delegates over [A2A (Agent2Agent)](https://a2a-protocol.org/) by default.
+agentMakita always uses OPA to authorize public HTTPS lookups across the orchestrator, workers, standalone listener, and one-off command. It defaults to local inference through [LM Studio](https://lmstudio.ai/) and delegates over [A2A (Agent2Agent)](https://a2a-protocol.org/). The orchestrator can also use hosted Codex to plan explicitly public requests.
 
 - Use [weighted source selection](#weighted-source-selection) to give the planner a preferred order among sources that serve the same purpose.
 - Use the [outbound region lock](#outbound-country-blocking) to block brokered HTTPS requests by destination country. The bundled policy blocks China, North Korea, and Russia using a local GeoIP database.
@@ -19,6 +19,8 @@ agentMakita always uses OPA to authorize public HTTPS lookups across the orchest
   - [Dependencies](#dependencies)
 - [Full config.toml example](#full-configtoml-example)
   - [Model IDs and defaults](#model-ids-and-defaults)
+  - [Configure the planner](#configure-the-planner)
+  - [Set the Codex API key](#set-the-codex-api-key)
 - [Run the agentMakita orchestrator](#run-the-agentmakita-orchestrator)
   - [Start the components individually](#start-the-components-individually)
   - [Restart agentMakita](#restart-agentmakita)
@@ -103,6 +105,7 @@ flowchart LR
 | Standalone A2A | Text client ↔ Standalone agent ↔ Codex | A standalone listener runs the request directly. |
 | One-off | Terminal ↔ One-off launcher ↔ Codex | The launcher runs a single task and exits. |
 | Local inference | Codex ↔ [LM Studio](https://lmstudio.ai/) | Codex calls the configured local model. |
+| Public cloud planning | Orchestrator ↔ hosted Codex | A request explicitly marked public can use the configured cloud planner. |
 
 ## Getting started
 
@@ -157,7 +160,8 @@ agentMakita reads `~/.config/agentmakita/config.toml` by default. Copy [config.e
 | Table | Settings |
 | --- | --- |
 | `[a2a]` | `opa_port` sets the loopback OPA port for all agentMakita entry points. The default is `8181`. |
-| `[orchestrator]` | `port` defaults to `8766`, `max_workers` defaults to `5`, and `model` selects the planner and synthesizer model. |
+| `[orchestrator]` | `port` defaults to `8766`, `max_workers` defaults to `5`, and `model` selects the local synthesis model and the default local planner model. |
+| `[orchestrator.planner]` | `mode` defaults to `local`. `model` optionally overrides the LM Studio planner model in local mode and is required in cloud mode. |
 | `[workers.defaults]` | `model` selects the default worker model. |
 | `[workers.slots."2"]` | `model` overrides the model for the second worker slot. Use any positive slot number within `max_workers`. |
 | `[standalone.default]` | `port` defaults to `8765`. Set `model` to choose the standalone model. Use `--agent NAME` to select another `[standalone.NAME]` table. |
@@ -165,7 +169,55 @@ agentMakita reads `~/.config/agentmakita/config.toml` by default. Copy [config.e
 
 ### Model IDs and defaults
 
-Use the exact model ID reported by LM Studio. An explicit `--model` takes precedence over the entry point's configured model. The orchestrator also accepts `--worker-model MODEL` for the default worker model and `--worker SLOT:MODEL` for individual slots. An unset model falls back to `MAKITA_LOCAL_MODEL` and then `openai/gpt-oss-20b`.
+For local inference, use the exact model ID reported by LM Studio. An explicit `--model` takes precedence over the entry point's configured base model. The orchestrator also accepts `--worker-model MODEL` for the default worker model and `--worker SLOT:MODEL` for individual slots. An unset base model falls back to `MAKITA_LOCAL_MODEL` and then `openai/gpt-oss-20b`.
+
+### Configure the planner
+
+To choose a separate local planner, add this table to `~/.config/agentmakita/config.toml` and substitute the exact model ID served by LM Studio.
+
+```toml
+[orchestrator.planner]
+mode = "local"
+model = "<LM Studio model ID>"
+```
+
+For Astra via hosted Codex, use the following settings. The model must be available to your Codex account. [Codex CLI example using Astra](https://developers.openai.com/cookbook/examples/codex/reporting_parity/readme)
+
+```toml
+[orchestrator.planner]
+mode = "cloud"
+model = "gpt-6.3-astra"
+```
+
+Restart the orchestrator after saving either configuration. Local planning requires no API key.
+
+### Set the Codex API key
+
+Create a key in your OpenAI project. If you previously pasted a key into chat, committed it, or otherwise shared it, revoke it immediately and create a replacement. [OpenAI API keys](https://platform.openai.com/api-keys) · [API key safety](https://help.openai.com/en/articles/5112595-best-practices-for-api-key-safety)
+
+Start LM Studio and OPA, then run this Bash block from the repository root in WSL or Linux. Paste the key only when the hidden prompt appears and press Enter.
+
+```bash
+(
+  set +x
+  read -rs -p 'Enter your OpenAI API key ' CODEX_API_KEY || exit 1
+  printf '\n'
+  export CODEX_API_KEY
+  exec python3 -B orchestrator.py
+)
+```
+
+The subshell keeps the key out of shell history and limits the variable to this launch. Repeat the block when you restart the cloud orchestrator. Use the foreground launch for cloud planning. The background service and restart examples below do not provision the key. Keep it out of TOML, `.env` files, shell profiles, command arguments, Git, prompts, and A2A messages.
+
+The orchestrator removes `CODEX_API_KEY` from its inherited environment at startup and passes it only to hosted Codex for API authentication. Local inference, workers, and lookup subprocesses do not receive it. Checks reject recognizable provider credentials in cloud requests and brokered lookup URLs. Pattern checks can miss encoded or unfamiliar secrets, so review the complete request before marking it public.
+
+From a second terminal, try a public request without the key.
+
+```bash
+python3 -B send_a2a.py --public-planning 'Summarize the benefits of keeping a checklist.'
+```
+
+`--public-planning` declares that the entire message is safe to send to OpenAI. Use it only for public text. Ordinary requests still plan locally using the base model. Worker tasks, lookup results, and final synthesis stay on the local inference path. A cloud planner can return a direct answer when the request skips delegation. Public HTTPS lookups still require OPA authorization. A2A clients can opt in by sending `"metadata": {"urn:agentmakita:public-planning": true}` in the request parameters.
 
 ## Run the agentMakita orchestrator
 
@@ -284,7 +336,7 @@ For example, run `python3 -B run_agent.py 'Tell me the current weather in Seattl
 
 ## Permissions and sensitive data
 
-Keep credentials, private logs, personal data, and confidential material out of lookup URLs. Progress can show task text and findings in your terminal. agentMakita runs Codex with shell access, built-in web search, MCP, and other direct tools disabled. Local file inspection, system diagnostics, workspace edits, and cloud inference are unavailable in agentMakita.
+Keep credentials, private logs, personal data, and confidential material out of lookup URLs and cloud planning requests. Progress can show task text and findings in your terminal. agentMakita runs Codex with shell access, built-in web search, MCP, and other direct tools disabled. Use local inference for private tasks.
 
 ### OPA authorization
 
@@ -381,7 +433,7 @@ network_access = false
 [shell_environment_policy]
 inherit = "core"
 ignore_default_excludes = false
-exclude = ["*PASSWORD*", "*PASSWD*", "*CREDENTIAL*", "SSH_AUTH_SOCK"]
+exclude = ["*PASSWORD*", "*PASSWD*", "*CREDENTIAL*", "CODEX_API_KEY", "OPENAI_API_KEY", "SSH_AUTH_SOCK"]
 ```
 
 These defaults restrict Codex shell commands and inherited shell variables. The model endpoint has its own connection, so use local inference for privacy review. Codex applies the project file in trusted checkouts and CLI overrides take precedence. [Codex configuration](https://developers.openai.com/codex/config-basic)

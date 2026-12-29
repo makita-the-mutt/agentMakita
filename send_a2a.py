@@ -23,8 +23,8 @@ def terminal_text(text: str) -> str:
 
 
 # Print streamed progress and return the final reply, with a fallback for listeners without streaming.
-def show_stream(port: int, prompt: str) -> str:
-    with closing(stream_message(port, prompt, REQUEST_TIMEOUT)) as messages:
+def show_stream(port: int, prompt: str, *, public_planning: bool = False) -> str:
+    with closing(stream_message(port, prompt, REQUEST_TIMEOUT, public_planning=public_planning)) as messages:
         for event in messages:
             if event.get("error", {}).get("code") == -32004:
                 break
@@ -42,7 +42,7 @@ def show_stream(port: int, prompt: str) -> str:
             print(terminal_text(text), file=sys.stderr, flush=True)
         else:
             raise A2AClientError("The A2A stream ended without a final answer.")
-    return reply_text(send_message(port, prompt, REQUEST_TIMEOUT))
+    return reply_text(send_message(port, prompt, REQUEST_TIMEOUT, public_planning=public_planning))
 
 
 # Read the message and display options, check the local listener, and send the A2A request.
@@ -53,6 +53,8 @@ def main() -> int:
     parser.add_argument("--port", type=int)
     parser.add_argument("--json", action="store_true", help="Print one non-streaming A2A response as JSON")
     parser.add_argument("--no-progress", action="store_true", help="Print only the final text answer")
+    parser.add_argument("--public-planning", action="store_true",
+                        help="Use hosted Codex for planning. The entire message must be public.")
     args = parser.parse_args()
     if args.text is None and sys.stdin.isatty():
         parser.error("Provide text or pipe it into this command.")
@@ -64,13 +66,15 @@ def main() -> int:
         port = load_config(parser, args).get("orchestrator", {}).get("port", PORT)
 
     try:
-        check_local_listener(port)
+        check_local_listener(port, public_planning=args.public_planning)
         if args.json:
-            reply = send_message(port, prompt, REQUEST_TIMEOUT)
+            reply = send_message(port, prompt, REQUEST_TIMEOUT, public_planning=args.public_planning)
             print(json.dumps(reply, indent=2, ensure_ascii=False))
             return int("error" in reply)
-        answer = (reply_text(send_message(port, prompt, REQUEST_TIMEOUT))
-                  if args.no_progress else show_stream(port, prompt))
+        if args.no_progress:
+            answer = reply_text(send_message(port, prompt, REQUEST_TIMEOUT, public_planning=args.public_planning))
+        else:
+            answer = show_stream(port, prompt, public_planning=args.public_planning)
         print(terminal_text(answer))
     except KeyboardInterrupt:
         print("\nRequest cancelled.", file=sys.stderr)

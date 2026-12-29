@@ -1,7 +1,7 @@
 # Shows the TOML settings for OPA, the orchestrator, workers, standalone agents, and one-off tasks.
 #
-# Copy to ~/.config/agentmakita/config.toml. Use model IDs available in LM Studio.
-# Omitted model settings use MAKITA_LOCAL_MODEL or openai/gpt-oss-20b.
+# Copy to ~/.config/agentmakita/config.toml. Use LM Studio model IDs for local inference.
+# Omitted local model settings use MAKITA_LOCAL_MODEL or openai/gpt-oss-20b.
 # Configure permitted public lookups in policies/makita.rego.
 
 [a2a]
@@ -11,6 +11,13 @@ opa_port = 8181  # Loopback OPA port for every Makita entry point.
 port = 8766
 max_workers = 5
 # model = "<LM Studio model ID>"
+
+# Optional separate planner configuration.
+# [orchestrator.planner]
+# mode = "local"
+# model = "<LM Studio model ID>"
+# For hosted Codex, use mode = "cloud" and model = "gpt-6.3-astra".
+# Cloud requests require CODEX_API_KEY and send_a2a.py --public-planning.
 
 [workers.defaults]
 # model = "<LM Studio model ID>"

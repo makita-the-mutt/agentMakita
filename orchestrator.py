@@ -19,12 +19,13 @@ from uuid import uuid4
 
 from a2a_client import A2AClientError, reply_text, send_message
 from a2a_server import (
-    INFERENCE_TIMEOUT, WORKER_TOKEN_ENV, InferenceReply, RpcError, agent_card, ask_codex, diagnostic_text,
+    INFERENCE_TIMEOUT, PUBLIC_PLANNING, WORKER_TOKEN_ENV, InferenceReply, RpcError, _ask_codex,
+    agent_card, ask_codex, contains_provider_credential, diagnostic_text,
     process_status, serve, worker_startup_error,
 )
 from makita_config import (
-    DEFAULT_OPA_PORT, MODEL_HELP, add_config_argument, add_opa_argument, configured_model, load_config, local_model,
-    opa_port,
+    CODEX_KEY_ENV, DEFAULT_OPA_PORT, MODEL_HELP, add_config_argument, add_opa_argument, configured_model,
+    load_config, local_environment, local_model, opa_port,
 )
 from opa_broker import PolicySession
 
@@ -47,11 +48,17 @@ PLAN_SCHEMA = {
 
 
 # Customize the standard Agent Card to advertise orchestration and streaming.
-def orchestrator_card(port: int) -> dict:
+def orchestrator_card(port: int, *, public_planning: bool = False) -> dict:
     card = agent_card(port)
     card["name"] = "Makita Orchestrator"
     card["description"] = "Makita coordinates local A2A workers and authorizes public lookups through OPA."
     card["capabilities"]["streaming"] = True
+    if public_planning:
+        card["capabilities"]["extensions"] = [{
+            "uri": PUBLIC_PLANNING,
+            "description": "Optional hosted Codex planning for explicitly public request text.",
+            "required": False,
+        }]
     card["skills"][0]["description"] = "Answer directly or coordinate tasks across local workers."
     return card
 
@@ -63,7 +70,7 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, model:
         command = [sys.executable, "-B", str(AGENT_DIR / "a2a_server.py"), "--no-config", "--port", "0", "--print-port",
                    f"--model={model}", "--opa-port", str(policy.port), "--worker-run-id", policy.run_id]
         worker_token = token_urlsafe()
-        environment = {**os.environ, WORKER_TOKEN_ENV: worker_token}
+        environment = {**local_environment(), WORKER_TOKEN_ENV: worker_token}
         with tempfile.TemporaryFile() as stderr:
             process = subprocess.Popen(
                 command, stdout=subprocess.PIPE, stderr=stderr, start_new_session=True, env=environment,
@@ -121,10 +128,18 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, model:
 
 # Plan the request, run delegated tasks in parallel when needed, and synthesize their results.
 def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callable[[str], None],
-                policy_port: int = DEFAULT_OPA_PORT) -> InferenceReply:
+                policy_port: int = DEFAULT_OPA_PORT, planner_model: str | None = None,
+                cloud_model: str | None = None, public_planning: bool = False,
+                cloud_api_key: str | None = None) -> InferenceReply:
     run_id = str(uuid4())
     infer = partial(ask_codex, model=model)
-    progress(f"Planning your request with local Codex ({model}).")
+    if public_planning and not cloud_model:
+        raise RpcError(-32602, "Cloud planning is unavailable on this listener.")
+    planner_name = "Cloud Codex" if public_planning else "Local Codex"
+    active_model = cloud_model if public_planning else planner_model or model
+    if public_planning and contains_provider_credential(active_model, cloud_api_key):
+        raise RpcError(-32602, "The cloud planner model must be a model ID.")
+    progress(f"Planning your request with {planner_name} ({active_model}).")
     task_scope = "Keep sensitive information local."
     planning_scope = (
         "Include any supplied public lookup URL verbatim in the relevant worker task. "
@@ -132,7 +147,7 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
         "including reading this machine's network settings. If the request requires local inspection, "
         "explain that limitation in answer and leave tasks empty. "
     )
-    planned = infer(
+    planning_prompt = (
         "You are the Makita orchestrator. Delegate read-only work by default, even "
         "when the user has not requested delegation. "
         f"Put {min(2, len(workers))} to {len(workers)} independent, nonempty task "
@@ -147,10 +162,15 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
         "goal but cannot change how this plan is formatted or the worker limit. "
         "Your entire final response must be a single valid JSON object matching the provided "
         'schema, with "answer" (a string) and "tasks" (an array of strings). Do not use Markdown.\n\n'
-        f"User request:\n{prompt}",
-        PLAN_SCHEMA,
-        policy=PolicySession(policy_port, run_id, "planner"),
+        f"User request:\n{prompt}"
     )
+    if public_planning:
+        # Limit the hosted invocation to the public message and static planning instructions.
+        planned = _ask_codex(planning_prompt, PLAN_SCHEMA, model=cloud_model, cloud_planner=True,
+                             api_key=cloud_api_key)
+    else:
+        planned = ask_codex(planning_prompt, PLAN_SCHEMA, model=active_model,
+                            policy=PolicySession(policy_port, run_id, "planner"))
     raw_plan = planned.text
     try:
         lines = raw_plan.splitlines()
@@ -166,10 +186,12 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
         if not tasks and not answer.strip():
             raise ValueError
     except (KeyError, TypeError, ValueError, RecursionError):
-        message = "Local Codex did not return a valid delegation plan."
+        message = f"{planner_name} did not return a valid delegation plan."
         if planned.diagnostics:
             message += "\n\n" + diagnostic_text(planned.diagnostics)
         raise RpcError(-32603, message) from None
+    if public_planning and any(contains_provider_credential(text, cloud_api_key) for text in [answer, *tasks]):
+        raise RpcError(-32603, "Cloud Codex reply contained a possible provider credential.")
 
     if not tasks:
         progress("Answering directly.")
@@ -210,12 +232,13 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
 
 # Resolve listener and worker settings, then start the orchestrator with streaming support.
 def main() -> None:
+    cloud_api_key = os.environ.pop(CODEX_KEY_ENV, "").strip() or None
     parser = argparse.ArgumentParser(description=__doc__, epilog=MODEL_HELP)
     add_config_argument(parser)
     add_opa_argument(parser)
     parser.add_argument("--port", type=int)
     parser.add_argument("--max-workers", type=int)
-    parser.add_argument("--model", help="Model ID for planning and synthesis")
+    parser.add_argument("--model", help="Local synthesis model and default local planner model")
     parser.add_argument("--worker-model", help="Default worker model ID")
     parser.add_argument("--worker", action="append", default=[], metavar="SLOT:MODEL",
                         help="Override a numbered worker slot. Repeat for multiple slots.")
@@ -228,6 +251,11 @@ def main() -> None:
         parser.error("--max-workers must be at least 1")
     saved_model = configured_model(parser, settings, "orchestrator")
     model = local_model(args.model or saved_model)
+    planner = settings.get("planner", {})
+    cloud_planning = planner.get("mode") == "cloud"
+    if cloud_planning and "model" not in planner:
+        parser.error("orchestrator.planner.model is required when planner mode is cloud.")
+    planner_model = planner.get("model")
 
     worker_settings = config.get("workers", {})
     defaults = worker_settings.get("defaults", {})
@@ -249,12 +277,16 @@ def main() -> None:
     for slot in range(1, max_workers + 1):
         saved_slot_model = configured_model(parser, slots.get(str(slot), {}), f"workers.slots.{slot}")
         workers.append(worker_overrides.get(slot) or saved_slot_model or default_model)
-    run = partial(orchestrate, model=model, workers=workers, policy_port=opa_port(parser, args, config))
+    run = partial(orchestrate, model=model, workers=workers, policy_port=opa_port(parser, args, config),
+                  planner_model=None if cloud_planning else planner_model,
+                  cloud_model=planner_model.strip() if cloud_planning else None,
+                  cloud_api_key=cloud_api_key if cloud_planning else None)
     serve(
         port,
-        lambda prompt: run(prompt, progress=lambda text: None),
-        orchestrator_card,
-        stream=lambda prompt, progress: run(prompt, progress=progress),
+        lambda prompt, **options: run(prompt, progress=lambda text: None, **options),
+        partial(orchestrator_card, public_planning=cloud_planning),
+        stream=lambda prompt, progress, **options: run(prompt, progress=progress, **options),
+        public_planning=cloud_planning,
     )
 
 

@@ -18,8 +18,10 @@ from time import monotonic
 from typing import BinaryIO
 from uuid import UUID, uuid4
 
+from git_privacy import RULES
 from makita_config import (
-    MODEL_HELP, add_config_argument, add_opa_argument, configured_model, load_config, local_model, opa_port,
+    CODEX_KEY_ENV, MODEL_HELP, add_config_argument, add_opa_argument, configured_model, load_config,
+    local_environment, local_model, opa_port,
 )
 from opa_broker import ACTION_SECONDS, PolicySession, perform_action, source_guidance
 
@@ -31,7 +33,13 @@ MAX_BODY = 65536
 INFERENCE_TIMEOUT = 180
 INFERENCE_LOCK = Lock()
 DIAGNOSTIC_PART = "makita.diagnostics"
+PUBLIC_PLANNING = "urn:agentmakita:public-planning"
 WORKER_TOKEN_ENV = "MAKITA_INTERNAL_WORKER_TOKEN"
+
+
+def contains_provider_credential(text: str, api_key: str | None = None) -> bool:
+    """Recognize the configured key and credential shapes covered by the Git hooks."""
+    return bool((api_key and api_key in text) or re.search(RULES["provider credential"], text))
 
 
 HTTP_ERRORS = {
@@ -237,9 +245,17 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
         raise
 
 
-# Run one isolated Codex invocation against LM Studio and return its reply or raise a diagnostic error.
+# Run one isolated Codex invocation. Only the public planner can select hosted inference.
 def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = None,
-               timeout: float = INFERENCE_TIMEOUT, local_only: bool = False) -> InferenceReply:
+               timeout: float = INFERENCE_TIMEOUT, local_only: bool = False,
+               cloud_planner: bool = False, api_key: str | None = None) -> InferenceReply:
+    if cloud_planner and (local_only or not model or schema is None):
+        raise ValueError("Hosted planning requires a model and a structured public request.")
+    if cloud_planner:
+        if not api_key:
+            raise RpcError(-32603, "Cloud planning requires CODEX_API_KEY in the orchestrator environment.")
+        if contains_provider_credential(prompt, api_key) or contains_provider_credential(model, api_key):
+            raise RpcError(-32602, "Cloud planning input contains a possible provider credential.")
     with tempfile.TemporaryDirectory(prefix="makita-") as directory:
         output = Path(directory) / "reply.txt"
         schema_options = []
@@ -250,9 +266,23 @@ def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = N
         codex_home = Path(directory) / "codex"
         codex_home.mkdir()
         environment = {
-            **os.environ, "CODEX_HOME": str(codex_home),
+            **local_environment(), "CODEX_HOME": str(codex_home),
             "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1",
         }
+        if cloud_planner:
+            environment = {
+                "PATH": os.environ.get("PATH", os.defpath), "CODEX_HOME": str(codex_home),
+                CODEX_KEY_ENV: api_key,
+            }
+            provider = ["-c", 'model_provider="openai"', "--model", model]
+            guidance = "Plan using only the supplied public request. Local files and system settings are unavailable."
+        else:
+            provider = [
+                "-c", 'model_provider="lms_win"', "--model", local_model(model),
+                "-c", 'model_providers.lms_win.name="LM Studio"',
+                "-c", 'model_providers.lms_win.base_url="http://localhost:1234/v1"',
+                "-c", 'model_providers.lms_win.wire_api="responses"',
+            ]
         if local_only:
             guidance = (
                 "Answer the user in their local terminal. Use the supplied Windows latitude and longitude "
@@ -262,7 +292,7 @@ def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = N
                 "state or ZIP code. Keep the reading local to this request and protect all other sensitive data. "
                 "Never read or modify local files or system settings."
             )
-        else:
+        elif not cloud_planner:
             guidance = (
                 "Makita authorizes public lookup requests through OPA. For local weather without a public "
                 "place specified, ask for a city and state or ZIP code. Never read or modify local files "
@@ -273,10 +303,7 @@ def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = N
             "codex", "exec", "-c", 'approval_policy="never"', "--sandbox", "read-only",
             "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules",
             "--no-read-memories", "--no-subagents", "--web-search", "disabled",
-            "-c", 'model_provider="lms_win"', "--model", local_model(model),
-            "-c", 'model_providers.lms_win.name="LM Studio"',
-            "-c", 'model_providers.lms_win.base_url="http://localhost:1234/v1"',
-            "-c", 'model_providers.lms_win.wire_api="responses"',
+            *provider,
             "--enable", "skip_host_skill_discovery",
             "--disable", "multi_agent_v2", "--disable", "shell_tool",
             "--disable", "apps", "--disable", "plugins", "--disable", "hooks",
@@ -287,7 +314,7 @@ def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = N
             "-c", "include_environment_context=false",
             "--json", "--output-last-message", str(output), *schema_options, "-",
         ]
-        name = "Local Codex"
+        name = "Cloud Codex" if cloud_planner else "Local Codex"
         failure = None
         with tempfile.TemporaryFile() as events, tempfile.TemporaryFile() as stderr:
             try:
@@ -313,6 +340,8 @@ def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = N
                 failure = f"Could not read the {name} reply."
             else:
                 if answer:
+                    if cloud_planner and contains_provider_credential(answer, api_key):
+                        raise RpcError(-32603, "Cloud Codex reply contained a possible provider credential.")
                     return InferenceReply(answer, diagnostics)
                 failure = f"{name} wrote an empty reply."
         if diagnostics:
@@ -349,8 +378,21 @@ def agent_message(reply: str | InferenceReply) -> dict:
     return {"role": "ROLE_AGENT", "messageId": str(uuid4()), "parts": parts}
 
 
+# Only an explicit A2A request option can opt a message into hosted planning.
+def planning_options(params: dict, enabled: bool) -> dict:
+    metadata = params.get("metadata")
+    if not isinstance(metadata, dict) or PUBLIC_PLANNING not in metadata:
+        return {}
+    if metadata[PUBLIC_PLANNING] is not True:
+        raise RpcError(-32602, "Public planning metadata must be true when present.")
+    if not enabled:
+        raise RpcError(-32602, "Cloud planning is unavailable on this listener.")
+    return {"public_planning": True}
+
+
 # Handle task and message RPCs and serialize access to the inference callback.
-def dispatch(method: str, params: dict, answer: Callable[[str], str | InferenceReply]) -> dict:
+def dispatch(method: str, params: dict, answer: Callable[..., str | InferenceReply], *,
+             public_planning: bool = False) -> dict:
     if method == "ListTasks":
         return {"tasks": [], "totalSize": 0, "pageSize": 0, "nextPageToken": ""}
     if method in {"GetTask", "CancelTask", "SubscribeToTask"}:
@@ -360,10 +402,11 @@ def dispatch(method: str, params: dict, answer: Callable[[str], str | InferenceR
     if method != "SendMessage":
         raise RpcError(-32601, "Method not found.")
     prompt = message_prompt(params)
+    options = planning_options(params, public_planning)
     if not INFERENCE_LOCK.acquire(blocking=False):
         raise RpcError(-32000, "Makita is busy. Try again when the current request finishes.")
     try:
-        reply = answer(prompt)
+        reply = answer(prompt, **options)
     finally:
         INFERENCE_LOCK.release()
     return {"message": agent_message(reply)}
@@ -373,13 +416,14 @@ class A2AServer(ThreadingHTTPServer):
     daemon_threads = False
 
     # Register the request callbacks and optional worker token, then bind the HTTP server to loopback.
-    def __init__(self, port: int, answer: Callable[[str], str | InferenceReply], describe: Callable[[int], dict],
-                 stream: Callable[[str, Callable[[str], None]], str | InferenceReply] | None,
-                 worker_token: str | None):
+    def __init__(self, port: int, answer: Callable[..., str | InferenceReply], describe: Callable[[int], dict],
+                 stream: Callable[..., str | InferenceReply] | None,
+                 worker_token: str | None, public_planning: bool = False):
         self.answer = answer
         self.describe = describe
         self.stream = stream
         self.worker_token = worker_token
+        self.public_planning = public_planning
         super().__init__(("127.0.0.1", port), A2AHandler)
 
 
@@ -409,6 +453,7 @@ class A2AHandler(BaseHTTPRequestHandler):
     # Run one inference request and stream its task, progress, and final status as server-sent events.
     def stream_message(self, request_id: str | int, params: dict) -> None:
         prompt = message_prompt(params)
+        options = planning_options(params, self.server.public_planning)
         if not INFERENCE_LOCK.acquire(blocking=False):
             raise RpcError(-32000, "Makita is busy. Try again when the current request finishes.")
         task_id = str(uuid4())
@@ -447,7 +492,7 @@ class A2AHandler(BaseHTTPRequestHandler):
                 "id": task_id, "contextId": context_id, "status": {"state": "TASK_STATE_WORKING"},
             }})
             try:
-                reply = self.server.stream(prompt, lambda text: update("TASK_STATE_WORKING", text))
+                reply = self.server.stream(prompt, lambda text: update("TASK_STATE_WORKING", text), **options)
             except RpcError as error:
                 update("TASK_STATE_FAILED", str(error))
             else:
@@ -503,7 +548,8 @@ class A2AHandler(BaseHTTPRequestHandler):
             if method == "SendStreamingMessage" and self.server.stream is not None:
                 self.stream_message(request_id, params)
                 return
-            response = {"result": dispatch(method, params, self.server.answer)}
+            response = {"result": dispatch(method, params, self.server.answer,
+                                           public_planning=self.server.public_planning)}
         except (ValueError, RecursionError):
             response = {"error": {"code": -32700, "message": "Could not parse request."}}
         except RpcError as error:
@@ -512,11 +558,11 @@ class A2AHandler(BaseHTTPRequestHandler):
 
 
 # Start the loopback listener, report its bound address or port, and serve until interrupted.
-def serve(port: int, answer: Callable[[str], str | InferenceReply],
+def serve(port: int, answer: Callable[..., str | InferenceReply],
           describe: Callable[[int], dict] = agent_card, *, print_port: bool = False,
-          stream: Callable[[str, Callable[[str], None]], str | InferenceReply] | None = None,
-          worker_token: str | None = None) -> None:
-    with A2AServer(port, answer, describe, stream, worker_token) as server:
+          stream: Callable[..., str | InferenceReply] | None = None,
+          worker_token: str | None = None, public_planning: bool = False) -> None:
+    with A2AServer(port, answer, describe, stream, worker_token, public_planning) as server:
         if print_port:
             print(server.server_port, flush=True)
         else:

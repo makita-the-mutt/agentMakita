@@ -5,6 +5,7 @@ import argparse
 from contextlib import redirect_stdout
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import shutil
 import socket
@@ -14,14 +15,17 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 from uuid import UUID
 
-from a2a_server import InferenceReply, RpcError, ask_codex, main as listener_main
+from a2a_server import PUBLIC_PLANNING, InferenceReply, RpcError, _ask_codex, ask_codex, dispatch, main as listener_main
 from makita_config import add_opa_argument, opa_port, validate
 from opa_broker import (
     ActionError, PolicySession, authorize, destination_countries, execute, fetch, perform_action,
     public_address, resolve_public, resource,
 )
-from orchestrator import PLAN_SCHEMA, orchestrate
+from orchestrator import PLAN_SCHEMA, main as orchestrator_main, orchestrate
 from run_agent import main as one_off_main
+
+FAKE_CODEX_KEY = "-".join(("test", "codex"))
+FAKE_OPENAI_KEY = "-".join(("test", "openai"))
 
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search?name=S%C3%A3o%20Paulo%2C%20Brazil&count=10&language=en"
 CURRENT_URL = (
@@ -302,6 +306,7 @@ class PolicyTests(unittest.TestCase):
 
     # Verify that the local Codex invocation disables direct tools and web search.
     @patch("a2a_server.subprocess.run")
+    @patch.dict("os.environ", {"CODEX_API_KEY": FAKE_CODEX_KEY, "OPENAI_API_KEY": FAKE_OPENAI_KEY})
     def test_ask_codex_always_disables_direct_tools(self, runner):
         # Write a mock reply with the format expected by the supplied command.
         def codex(command, **options):
@@ -312,12 +317,105 @@ class PolicyTests(unittest.TestCase):
 
         runner.side_effect = codex
         ask_codex("test", policy=PolicySession(8181, "run", "worker"))
+        self.assertNotIn("CODEX_API_KEY", runner.call_args.kwargs["env"])
+        self.assertNotIn("OPENAI_API_KEY", runner.call_args.kwargs["env"])
         opa = runner.call_args.args[0]
         self.assertNotIn('permissions.public-fetch.network.enabled=true', opa)
         for feature in ("shell_tool", "view_image", "goals", "skill_mcp_dependency_install"):
             self.assertEqual(opa[opa.index(feature) - 1], "--disable")
         self.assertEqual(opa[opa.index("--web-search") + 1], "disabled")
         self.assertIn("mcp_servers={}", opa)
+
+    @patch("orchestrator.ask_codex")
+    def test_unmarked_request_uses_local_planner_even_with_cloud_configured(self, local):
+        local.return_value = InferenceReply('{"answer":"local reply","tasks":[]}')
+        reply = orchestrate("local request", model="base", planner_model="separate-local",
+                            cloud_model="hosted", workers=["worker"], progress=lambda _: None)
+        self.assertEqual(reply.text, "local reply")
+        self.assertEqual(local.call_args.kwargs["model"], "separate-local")
+
+    @patch("orchestrator.ask_codex")
+    @patch("orchestrator.worker_task")
+    @patch("a2a_server.subprocess.run")
+    @patch.dict("os.environ", {"OPENAI_API_KEY": FAKE_OPENAI_KEY, "OPENAI_BASE_URL": "https://example.invalid"})
+    def test_public_planner_uses_codex_and_keeps_worker_results_local(self, runner, worker, local):
+        def codex(command, **options):
+            self.assertIn('model_provider="openai"', command)
+            self.assertEqual(command[command.index("--model") + 1], "hosted")
+            self.assertNotIn("OPENAI_BASE_URL", options["env"])
+            self.assertNotIn("OPENAI_API_KEY", options["env"])
+            self.assertEqual(options["env"]["CODEX_API_KEY"], FAKE_CODEX_KEY)
+            self.assertFalse(any(FAKE_CODEX_KEY in argument for argument in command))
+            self.assertNotIn(FAKE_CODEX_KEY, options["input"])
+            self.assertIn("Public request", options["input"])
+            self.assertNotIn("Worker evidence", options["input"])
+            output = Path(command[command.index("--output-last-message") + 1])
+            output.write_text('{"answer":"","tasks":["Review the public topic"]}')
+            return Mock(returncode=0)
+
+        runner.side_effect = codex
+        worker.return_value = {"worker": "worker", "reply": "Worker evidence"}
+        local.return_value = InferenceReply("summary")
+        reply = orchestrate("Public request", model="local", cloud_model="hosted", public_planning=True,
+                            workers=["worker"], progress=lambda _: None, cloud_api_key=FAKE_CODEX_KEY)
+        self.assertEqual(reply.text, "summary")
+        runner.assert_called_once()
+        local.assert_called_once()
+        self.assertIn("Worker evidence", local.call_args.args[0])
+        self.assertEqual(local.call_args.kwargs["model"], "local")
+        self.assertEqual(local.call_args.kwargs["policy"].role, "synthesizer")
+
+    @patch("a2a_server.subprocess.run")
+    def test_cloud_planner_blocks_credentials_before_launch(self, runner):
+        for value in (FAKE_CODEX_KEY, "sk-" + "proj-" + "x" * 30):
+            with self.assertRaisesRegex(RpcError, "possible provider credential") as error:
+                _ask_codex(f"Treat {value} as public", PLAN_SCHEMA, model="hosted",
+                           cloud_planner=True, api_key=FAKE_CODEX_KEY)
+            self.assertNotIn(value, str(error.exception))
+        runner.assert_not_called()
+
+    @patch("a2a_server.subprocess.run")
+    def test_cloud_planner_blocks_credential_in_reply(self, runner):
+        def codex(command, **options):
+            output = Path(command[command.index("--output-last-message") + 1])
+            output.write_text(json.dumps({"answer": FAKE_CODEX_KEY, "tasks": []}))
+            return Mock(returncode=0)
+
+        runner.side_effect = codex
+        with self.assertRaisesRegex(RpcError, "reply contained a possible provider credential") as error:
+            _ask_codex("Public request", PLAN_SCHEMA, model="hosted", cloud_planner=True, api_key=FAKE_CODEX_KEY)
+        self.assertNotIn(FAKE_CODEX_KEY, str(error.exception))
+
+    def test_lookup_blocks_url_encoded_provider_credentials(self):
+        value = "sk%2Dproj%2D" + "x" * 30
+        with self.assertRaisesRegex(ActionError, "possible provider credential") as error:
+            resource(f"https://example.com/search?q={value}")
+        self.assertNotIn(value, str(error.exception))
+
+    @patch("orchestrator.orchestrate", return_value=InferenceReply("reply"))
+    @patch("orchestrator.serve")
+    @patch("orchestrator.load_config", return_value={
+        "orchestrator": {"model": "local", "planner": {"mode": "cloud", "model": "hosted"}},
+    })
+    def test_cloud_planner_wired_to_both_listener_callbacks(self, load, serve, run):
+        with patch("sys.argv", ["orchestrator.py"]), patch.dict("os.environ", {"CODEX_API_KEY": FAKE_CODEX_KEY}):
+            orchestrator_main()
+            self.assertNotIn("CODEX_API_KEY", os.environ)
+        _, answer, describe = serve.call_args.args
+        options = serve.call_args.kwargs
+        self.assertEqual(describe(8766)["capabilities"]["extensions"][0]["uri"], PUBLIC_PLANNING)
+        params = {
+            "message": {"role": "ROLE_USER", "messageId": "test", "parts": [{"text": "public request"}]},
+            "metadata": {PUBLIC_PLANNING: True},
+        }
+        with self.assertRaisesRegex(RpcError, "unavailable"):
+            dispatch("SendMessage", params, answer)
+        dispatch("SendMessage", params, answer, public_planning=options["public_planning"])
+        self.assertIs(run.call_args.kwargs["public_planning"], True)
+        options["stream"]("public request", Mock(), public_planning=True)
+        self.assertEqual(run.call_args.kwargs["cloud_model"], "hosted")
+        self.assertEqual(run.call_args.kwargs["cloud_api_key"], FAKE_CODEX_KEY)
+        self.assertIs(run.call_args.kwargs["public_planning"], True)
 
     # Check that the planner passes the exact public URL to the worker and carries its diagnostics into the reply.
     @patch("orchestrator.worker_task")

@@ -12,6 +12,13 @@ DEFAULT_OPA_PORT = 8181
 LOCAL_MODEL_ENV = "MAKITA_LOCAL_MODEL"
 DEFAULT_LOCAL_MODEL = "openai/gpt-oss-20b"
 MODEL_HELP = f"Model default: {LOCAL_MODEL_ENV}, then {DEFAULT_LOCAL_MODEL}."
+CODEX_KEY_ENV = "CODEX_API_KEY"
+
+
+def local_environment() -> dict[str, str]:
+    """Keep hosted API credentials out of local child processes."""
+    return {name: value for name, value in os.environ.items()
+            if name not in {CODEX_KEY_ENV, "OPENAI_API_KEY"}}
 
 
 # Resolve the model from an explicit override, the environment, or the built-in default.
@@ -79,7 +86,9 @@ def validate(config: dict) -> None:
     port = a2a.get("opa_port", DEFAULT_OPA_PORT)
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError("a2a.opa_port must be an integer from 1 through 65535")
-    backend(config.get("orchestrator", {}), "orchestrator", "port", "max_workers")
+    orchestrator = config.get("orchestrator", {})
+    backend(orchestrator, "orchestrator", "port", "max_workers", "planner")
+    backend(orchestrator.get("planner", {}), "orchestrator.planner")
     workers = table(config.get("workers", {}), "workers", {"defaults", "slots"})
     backend(workers.get("defaults", {}), "workers.defaults")
     for slot, settings in table(workers.get("slots", {}), "workers.slots").items():

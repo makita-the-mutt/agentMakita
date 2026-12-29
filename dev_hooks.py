@@ -12,6 +12,7 @@ import sys
 import tempfile
 
 from git_privacy import PUBLIC_PATHS, Rejected, check_worktree
+from makita_config import local_environment
 
 
 # Run Git and test commands from the directory containing this script.
@@ -83,7 +84,7 @@ def check_staging(event):
 def file_snapshot():
     paths = subprocess.check_output(
         ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        cwd=ROOT, stderr=subprocess.DEVNULL, timeout=10,
+        cwd=ROOT, stderr=subprocess.DEVNULL, timeout=10, env=local_environment(),
     )
     # Include file metadata so edits can be detected without reading the files' contents.
     digest = hashlib.sha256()
@@ -128,6 +129,7 @@ def run_tests():
         result = subprocess.run(
             [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"],
             cwd=ROOT, capture_output=True, text=True, errors="replace", timeout=TEST_TIMEOUT,
+            env=local_environment(),
         )
     except subprocess.TimeoutExpired:
         return message(f"Makita unit tests timed out after {TEST_TIMEOUT} seconds.")

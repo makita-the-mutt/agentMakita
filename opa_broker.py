@@ -13,8 +13,11 @@ import socket
 import subprocess
 import sys
 import time
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from uuid import uuid4
+
+from git_privacy import RULES
+from makita_config import local_environment
 
 TOOL = "fetch_public_url"
 QUERY_TOOL = "fetch_public_url_with_query"
@@ -44,6 +47,8 @@ class ActionError(Exception):
 def resource(url: object) -> dict:
     if not isinstance(url, str) or len(url) > 2048 or not url.startswith("https://"):
         raise ActionError("Use a public HTTPS URL.")
+    if re.search(RULES["provider credential"], unquote(url)):
+        raise ActionError("Public lookup URL contains a possible provider credential.")
     try:
         parts = urlsplit(url)
     except ValueError:
@@ -248,7 +253,7 @@ def perform_action(url: str, session: PolicySession, invocation_id: str) -> tupl
         result = subprocess.run(
             [sys.executable, "-B", str(Path(__file__).resolve()), "--execute", str(session.port)],
             input=json.dumps(action), text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
-            timeout=ACTION_SECONDS - (time.monotonic() - started),
+            timeout=ACTION_SECONDS - (time.monotonic() - started), env=local_environment(),
         )
         result = json.loads(result.stdout)
     except ActionError as error:
