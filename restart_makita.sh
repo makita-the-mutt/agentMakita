@@ -2,23 +2,46 @@
 # Contains service startup, readiness, and log helpers for restarting LM Studio, OPA, and Makita.
 set -euo pipefail
 
-repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-units=(agentmakita-orchestrator.service agentmakita.service)
-entrypoints=(orchestrator.py a2a_server.py)
-ports=("${MAKITA_PORT:-8766}" "${MAKITA_STANDALONE_PORT:-8765}")
-opa_port=${OPA_PORT:-8181}
-opa_unit=${OPA_UNIT:-agentmakita-opa.service}
-started=$(date '+%Y-%m-%d %H:%M:%S')
-
-if [[ ${1:-} == --help ]]; then
+if [[ $# == 1 && $1 == --help ]]; then
     cat <<'EOF'
-Usage: ./restart_makita.sh
+Usage: ./restart_makita.sh [--public-planning]
 Start stopped components and restart running ones: LM Studio API, OPA, and both Makita user services.
 Show command output, the LM Studio server log, and the systemd journals.
+--public-planning launches the cloud-configured orchestrator in the foreground on port 8767 by default.
+It uses an exported CODEX_API_KEY or prompts for the key with input hidden.
 Overrides: LM_STUDIO_CLI, OPA_UNIT, OPA_PORT, MAKITA_PORT, MAKITA_STANDALONE_PORT.
 EOF
     exit 0
 fi
+
+public_planning=false
+orchestrator_port=8766
+if [[ $# == 1 && $1 == --public-planning ]]; then
+    set +ax
+    public_planning=true
+    orchestrator_port=8767
+    # Keep the key in this shell until the foreground orchestrator starts.
+    export -n CODEX_API_KEY
+    if [[ -t 0 && ! ${CODEX_API_KEY:-} =~ [^[:space:]] ]]; then
+        read -rs -p 'Enter your OpenAI API key ' CODEX_API_KEY || CODEX_API_KEY=
+        printf '\n'
+    fi
+    if [[ ! ${CODEX_API_KEY:-} =~ [^[:space:]] ]]; then
+        printf 'CODEX_API_KEY is required for --public-planning. Export it or enter it at the hidden prompt in a terminal.\n' >&2
+        exit 1
+    fi
+elif (( $# != 0 )); then
+    printf 'Usage: ./restart_makita.sh [--public-planning]\n' >&2
+    exit 2
+fi
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+units=(agentmakita-orchestrator.service agentmakita.service)
+entrypoints=(orchestrator.py a2a_server.py)
+ports=("${MAKITA_PORT:-$orchestrator_port}" "${MAKITA_STANDALONE_PORT:-8765}")
+opa_port=${OPA_PORT:-8181}
+opa_unit=${OPA_UNIT:-agentmakita-opa.service}
+started=$(date '+%Y-%m-%d %H:%M:%S')
 
 if [[ -v LM_STUDIO_CLI ]]; then
     lms=$LM_STUDIO_CLI
@@ -43,6 +66,14 @@ done
 probe() {
     curl --noproxy '*' --silent --fail --max-time 2 --output /dev/null "$1"
 }
+
+if "$public_planning"; then
+    command -v python3 >/dev/null || { printf 'Missing command: python3\n' >&2; exit 1; }
+    if [[ ${ports[0]} == "${ports[1]}" ]] || probe "http://127.0.0.1:${ports[0]}/.well-known/agent-card.json"; then
+        printf 'Port %s is in use by an agentMakita listener or reserved for the standalone listener. Set MAKITA_PORT to a free port.\n' "${ports[0]}" >&2
+        exit 1
+    fi
+fi
 
 # Poll an endpoint until it is ready or the startup deadline expires.
 wait_for() {
@@ -176,6 +207,9 @@ wait_for OPA "$opa_url"
 
 failed=0
 for i in "${!units[@]}"; do
+    if "$public_planning" && (( i == 0 )); then
+        continue
+    fi
     unit=${units[i]}
     port=${ports[i]}
     url="http://127.0.0.1:$port/.well-known/agent-card.json"
@@ -184,4 +218,11 @@ for i in "${!units[@]}"; do
         failed=1
     fi
 done
+if "$public_planning" && (( failed == 0 )); then
+    printf '\n--- Starting the public-planning orchestrator on port %s ---\n' "${ports[0]}"
+    (
+        export CODEX_API_KEY
+        exec python3 -B "$repo/orchestrator.py" --port "${ports[0]}" --opa-port "$opa_port"
+    )
+fi
 exit "$failed"

@@ -195,7 +195,31 @@ Restart the orchestrator after saving either configuration. Local planning requi
 
 Create a key in your OpenAI project. If you previously pasted a key into chat, committed it, or otherwise shared it, revoke it immediately and create a replacement. [OpenAI API keys](https://platform.openai.com/api-keys) · [API key safety](https://help.openai.com/en/articles/5112595-best-practices-for-api-key-safety)
 
-Start LM Studio and OPA, then run this Bash block from the repository root in WSL or Linux. Paste the key only when the hidden prompt appears and press Enter.
+With the cloud planner configured above, open two terminals in the repository root on WSL or Linux with a systemd user manager.
+
+**Terminal 1 — Start the orchestrator and supply the API key**
+
+```bash
+./restart_makita.sh --public-planning
+```
+
+The script uses `CODEX_API_KEY` if it is already exported in this terminal. Otherwise, paste the key at the hidden prompt and press Enter. The script requires a nonblank key before it starts or restarts LM Studio, OPA, and the standalone listener. It then runs the orchestrator in the foreground on port `8767`. Leave Terminal 1 open while you use this instance. Press Ctrl+C there to stop it.
+
+**Terminal 2 — Send a public request to port 8767**
+
+```bash
+python3 -B send_a2a.py --port 8767 --public-planning 'Summarize the benefits of keeping a checklist.'
+```
+
+If you set `MAKITA_PORT` for the restart script, pass that same port to `send_a2a.py --port`. The client’s `--public-planning` flag opts this request into cloud planning. The orchestrator reads the key at startup in Terminal 1.
+
+**If you see `Cloud planning requires CODEX_API_KEY in the orchestrator environment.`**
+
+The orchestrator that received your request started without the key. Without `--port`, the client uses the port in its configuration, which defaults to `8766`. That may reach an older orchestrator or the background service started by plain `./restart_makita.sh`. Make sure the foreground launch in Terminal 1 is still running, then retry with `--port 8767` or the port you set with `MAKITA_PORT`. Exporting the key after the orchestrator starts leaves that process’s environment unchanged.
+
+#### Manual foreground launch
+
+For a manual foreground launch, start LM Studio and OPA first, then run this Bash block. Paste the key only when the hidden prompt appears and press Enter.
 
 ```bash
 (
@@ -207,15 +231,17 @@ Start LM Studio and OPA, then run this Bash block from the repository root in WS
 )
 ```
 
-The subshell keeps the key out of shell history and limits the variable to this launch. Repeat the block when you restart the cloud orchestrator. Use the foreground launch for cloud planning. The background service and restart examples below do not provision the key. Keep it out of TOML, `.env` files, shell profiles, command arguments, Git, prompts, and A2A messages.
+The subshell keeps the key out of shell history and limits the variable to this launch. Repeat the block when you restart the manual cloud orchestrator. Keep the key out of TOML, `.env` files, shell profiles, command arguments, Git, prompts, and A2A messages.
 
 The orchestrator removes `CODEX_API_KEY` from its inherited environment at startup and passes it only to hosted Codex for API authentication. Local inference, workers, and lookup subprocesses do not receive it. Checks reject recognizable provider credentials in cloud requests and brokered lookup URLs. Pattern checks can miss encoded or unfamiliar secrets, so review the complete request before marking it public.
 
-From a second terminal, try a public request without the key.
+For a manual launch on the default port, you can omit `--port` from the client command.
 
 ```bash
 python3 -B send_a2a.py --public-planning 'Summarize the benefits of keeping a checklist.'
 ```
+
+If the foreground launch reports `Address already in use`, another process owns the orchestrator port. If an agentMakita listener is already serving cloud planning, try the client command above. If you need a separate instance, add `--port 8767` to both the `orchestrator.py` launch and the `send_a2a.py` command.
 
 `--public-planning` declares that the entire message is safe to send to OpenAI. Use it only for public text. Ordinary requests still plan locally using the base model. Worker tasks, lookup results, and final synthesis stay on the local inference path. A cloud planner can return a direct answer when the request skips delegation. Public HTTPS lookups still require OPA authorization. A2A clients can opt in by sending `"metadata": {"urn:agentmakita:public-planning": true}` in the request parameters.
 
@@ -282,6 +308,8 @@ When an agentMakita user unit is missing, the script creates it as a transient u
 Watch the terminal for command stdout and stderr. At the end, the script prints the captured LM Studio server log and the OPA and agentMakita entries from the user journal. If that journal returns no entries, it checks the shared journal for the same user services and reports when neither query yields entries.
 
 The script checks OPA on port `8181`, the orchestrator on `8766`, and the standalone listener on `8765`. Set `OPA_PORT`, `MAKITA_PORT`, or `MAKITA_STANDALONE_PORT` to match a custom setup. By default, the script manages OPA as `agentmakita-opa.service` and starts it with the repository policies if the unit is absent. Set `OPA_UNIT` if you already run OPA under a different systemd user unit. If OPA is running in a terminal, stop that instance before running the script. Set `LM_STUDIO_CLI` to select a specific CLI executable, or run `./restart_makita.sh --help` for the list of overrides.
+
+Use `./restart_makita.sh --public-planning` to launch the configured cloud orchestrator in the foreground on port `8767`. See [Set the Codex API key](#set-the-codex-api-key) for the key prompt and client command.
 
 #### Restart individual listeners
 
