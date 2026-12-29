@@ -29,6 +29,8 @@ agentMakita always uses OPA to authorize public HTTPS lookups across the orchest
     - [Outbound country blocking](#outbound-country-blocking)
 - [Git privacy checks](#git-privacy-checks)
   - [Codex during privacy review](#codex-during-privacy-review)
+- [Codex development hooks](#codex-development-hooks)
+- [Local A2A smoke test](#local-a2a-smoke-test)
 
 ## Workflow and architecture
 
@@ -291,3 +293,109 @@ exclude = ["*PASSWORD*", "*PASSWD*", "*CREDENTIAL*", "SSH_AUTH_SOCK"]
 ```
 
 These defaults restrict Codex shell commands and inherited shell variables. The model endpoint has its own connection, so use local inference for privacy review. Codex applies the project file in trusted checkouts and CLI overrides take precedence. [Codex configuration](https://developers.openai.com/codex/config-basic)
+
+## Codex development hooks
+
+From the repository root, copy the example into your local Codex project directory.
+
+```bash
+mkdir -p .codex
+cp --update=none codex-hooks.example.json .codex/hooks.json
+```
+
+If `.codex/hooks.json` already exists, merge the example's event handlers into its `hooks` object. Start a Codex session in the repository, then use `/hooks` to review and trust the commands.
+
+The annotated listing below documents [codex-hooks.example.json](codex-hooks.example.json). Copy the example file for installation because JSON does not support comments.
+
+```jsonc
+// Set up Makita's Codex development checks and test reminders.
+{
+  // Register handlers by Codex lifecycle event.
+  "hooks": {
+    // Check development tool availability when a session starts or resumes.
+    "SessionStart": [
+      {
+        // Match the startup and resume reasons for SessionStart.
+        "matcher": "startup|resume",
+        // List the actions to run for the matched session event.
+        "hooks": [
+          {
+            // Execute the action as a shell command.
+            "type": "command",
+            // Label the development tool check in the Codex hooks browser.
+            "statusMessage": "Makita: Check development tools",
+            // Check PATH for python3, opa, and codex, and report any missing tools.
+            "command": "missing=; for tool in python3 opa codex; do command -v \"$tool\" >/dev/null 2>&1 || missing=\"$missing $tool\"; done; if [ -n \"$missing\" ]; then printf '{\"systemMessage\":\"Makita development tools missing from PATH:%s\"}\\n' \"$missing\"; fi"
+          }
+        ]
+      }
+    ],
+    // Save a baseline before Codex processes the user's prompt.
+    "UserPromptSubmit": [
+      {
+        // List the actions to run whenever a prompt is submitted.
+        "hooks": [
+          {
+            // Execute the action as a shell command.
+            "type": "command",
+            // Label the source snapshot in the Codex hooks browser.
+            "statusMessage": "Makita: Record source baseline",
+            // Run the repository script to record the Python and Rego file snapshot for this turn.
+            "command": "python3 -B \"$(git rev-parse --show-toplevel)/dev_hooks.py\""
+          }
+        ]
+      }
+    ],
+    // Check supported shell commands before Codex runs them.
+    "PreToolUse": [
+      {
+        // Run this handler for the Bash tool.
+        "matcher": "Bash",
+        // List the actions to run before a matching tool call.
+        "hooks": [
+          {
+            // Execute the action as a shell command.
+            "type": "command",
+            // Label the Git staging privacy check in the Codex hooks browser.
+            "statusMessage": "Makita: Review Git staging",
+            // Run the repository script to scan explicit staging paths with the offline privacy checker.
+            "command": "python3 -B \"$(git rev-parse --show-toplevel)/dev_hooks.py\""
+          }
+        ]
+      }
+    ],
+    // Check for source changes when the Codex turn ends.
+    "Stop": [
+      {
+        // List the actions to run at the end of the turn.
+        "hooks": [
+          {
+            // Execute the action as a shell command.
+            "type": "command",
+            // Label the conditional test run in the Codex hooks browser.
+            "statusMessage": "Makita: Run tests after source changes",
+            // Run the repository script to compare snapshots and report unit test results after changes.
+            "command": "python3 -B \"$(git rev-parse --show-toplevel)/dev_hooks.py\"",
+            // Allow up to 65 seconds for the Stop handler, including test execution and reporting.
+            "timeout": 65
+          }
+        ]
+      }
+    ]
+  }
+}
+```
+
+For staging, run `git add -- path/to/file` from the repository root and list each path explicitly. The hook calls the same offline scan as `python3 -B git_privacy.py files`. The repository Git privacy hooks are still required for commits and pushes.
+
+Makita disables Codex hooks in its inference subprocesses.
+
+## Local A2A smoke test
+
+With the local orchestrator running, send a synthetic request over loopback.
+
+```bash
+python3 -B smoke_a2a.py
+```
+
+Use `--port PORT` if your orchestrator uses a port other than 8766. The smoke test requires at least two workers. It checks for successful worker replies, worker shutdown, closed worker ports, and a completed answer with both expected sums.

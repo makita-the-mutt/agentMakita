@@ -11,11 +11,13 @@ import subprocess
 import sys
 
 
+# List the repository-relative paths approved for publication by the local Git hooks.
 PUBLIC_PATHS = {
     b".gitignore", b"AGENTS.md", b"README.md", b"a2a_client.py",
-    b"a2a_server.py", b"config.example.toml", b"git_privacy.py", b"makita_config.py", b"orchestrator.py",
+    b"a2a_server.py", b"codex-hooks.example.json", b"config.example.toml", b"dev_hooks.py",
+    b"git_privacy.py", b"makita_config.py", b"orchestrator.py",
     b"opa_broker.py", b"policies/makita.rego", b"policies/server.rego", b"policies/sources.json",
-    b"restart_makita.sh", b"run_agent.py", b"send_a2a.py",
+    b"restart_makita.sh", b"run_agent.py", b"send_a2a.py", b"smoke_a2a.py",
     b"tests/test_opa.py",
 }
 HOOKS = ("pre-commit", "commit-msg", "pre-push")

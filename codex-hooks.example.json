@@ -1,0 +1,51 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume",
+        "hooks": [
+          {
+            "type": "command",
+            "statusMessage": "Makita: Check development tools",
+            "command": "missing=; for tool in python3 opa codex; do command -v \"$tool\" >/dev/null 2>&1 || missing=\"$missing $tool\"; done; if [ -n \"$missing\" ]; then printf '{\"systemMessage\":\"Makita development tools missing from PATH:%s\"}\\n' \"$missing\"; fi"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "statusMessage": "Makita: Record source baseline",
+            "command": "python3 -B \"$(git rev-parse --show-toplevel)/dev_hooks.py\""
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "statusMessage": "Makita: Review Git staging",
+            "command": "python3 -B \"$(git rev-parse --show-toplevel)/dev_hooks.py\""
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "statusMessage": "Makita: Run tests after source changes",
+            "command": "python3 -B \"$(git rev-parse --show-toplevel)/dev_hooks.py\"",
+            "timeout": 65
+          }
+        ]
+      }
+    ]
+  }
+}

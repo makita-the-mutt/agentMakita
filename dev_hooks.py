@@ -1,0 +1,173 @@
+"""Handle Codex hook events for staging checks and change-triggered unit tests."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+
+from git_privacy import PUBLIC_PATHS, Rejected, check_worktree
+
+
+# Run Git and test commands from the directory containing this script.
+ROOT = Path(__file__).resolve().parent
+# Limit test execution so the Stop hook has time to report the result.
+TEST_TIMEOUT = 45
+# Identify shell operators that can separate commands in the hook input.
+SHELL_BOUNDARIES = re.compile(r"^[;&|()]+$")
+# Show callers the staging command format this hook accepts.
+EXPLICIT_PATHS = "Run git add as a standalone command from the repo root with explicit file paths."
+
+
+# Format an advisory message for Codex to display.
+def message(text):
+    return {"systemMessage": text}
+
+
+# Format a PreToolUse decision that blocks a shell command and explains why.
+def deny(reason):
+    return {"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+    }}
+
+
+# Require direct staging commands to name exact allowlisted files that pass the offline scan.
+def check_staging(event):
+    inputs = event.get("tool_input", {})
+    command = inputs.get("command", "")
+    if "git" not in command or "add" not in command:
+        return {}
+    try:
+        lexer = shlex.shlex(command.replace("\n", ";"), posix=True, punctuation_chars=";&|()")
+        lexer.whitespace_split = True
+        words = list(lexer)
+    except ValueError:
+        return deny(EXPLICIT_PATHS) if re.match(r"\s*git\s+add\b", command) else {}
+    # Look for staging commands anywhere in a compound command before enforcing the standalone form.
+    segments = [[]]
+    for word in words:
+        if SHELL_BOUNDARIES.fullmatch(word):
+            segments.append([])
+        else:
+            segments[-1].append(word)
+    if not any(segment and Path(segment[0]).name == "git" and "add" in segment[1:] for segment in segments):
+        return {}
+    words = shlex.split(command)
+    if words[:2] != ["git", "add"] or any(char in command for char in "\n\r;&|<>`$\\"):
+        return deny(EXPLICIT_PATHS)
+    paths = words[2:]
+    if paths[:1] == ["--"]:
+        paths = paths[1:]
+    cwd = inputs.get("workdir") or event.get("cwd") or str(ROOT)
+    if Path(cwd).resolve() != ROOT or not paths or any(path.startswith("-") for path in paths):
+        return deny(EXPLICIT_PATHS)
+    if any(os.fsencode(path) not in PUBLIC_PATHS for path in paths):
+        return deny("Use exact file paths from the repository publication allowlist.")
+    try:
+        check_worktree(paths)
+    except Rejected as error:
+        return deny(str(error))
+    except OSError:
+        return deny("The offline privacy scan could not read the requested files.")
+    return {}
+
+
+# Fingerprint working-tree Python and Rego paths from Git's tracked and non-ignored file list.
+def file_snapshot():
+    paths = subprocess.check_output(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=ROOT, stderr=subprocess.DEVNULL, timeout=10,
+    )
+    # Include file metadata so edits can be detected without reading the files' contents.
+    digest = hashlib.sha256()
+    for name in sorted(set(paths.split(b"\0"))):
+        if name.endswith((b".py", b".rego")):
+            try:
+                info = (ROOT / os.fsdecode(name)).lstat()
+            except FileNotFoundError:
+                continue
+            digest.update(name + b"\0")
+            digest.update(repr((info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)).encode() + b"\0")
+    return digest.hexdigest()
+
+
+# Locate the checkout and session's baseline in an owner-only temporary directory.
+def baseline_file(session_id):
+    directory = Path(tempfile.gettempdir()) / f"agentmakita-hooks-{os.getuid()}"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise OSError("Unsafe hook state directory")
+    key = hashlib.sha256(os.fsencode(ROOT) + b"\0" + session_id.encode()).hexdigest()
+    return directory / key
+
+
+# Atomically replace the session baseline with the current turn ID and fingerprint.
+def remember_snapshot(baseline, turn_id):
+    snapshot = file_snapshot()
+    with tempfile.NamedTemporaryFile(mode="w", dir=baseline.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump([turn_id, snapshot], stream)
+            stream.close()
+            temporary.replace(baseline)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+# Run the unit suite with a deadline and report its outcome without displaying test output.
+def run_tests():
+    try:
+        result = subprocess.run(
+            [sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests"],
+            cwd=ROOT, capture_output=True, text=True, errors="replace", timeout=TEST_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        return message(f"Makita unit tests timed out after {TEST_TIMEOUT} seconds.")
+    count = re.search(r"^Ran (\d+) tests? in ", result.stderr, re.MULTILINE)
+    skipped = re.search(r"^(?:OK|FAILED) \([^\n]*\bskipped=(\d+)", result.stderr, re.MULTILINE)
+    if result.returncode != 0:
+        return message("Makita unit tests failed. Run python3 -B -m unittest discover -s tests for details.")
+    if not count or count[1] == "0":
+        return message("Makita unit tests ran without discovering any tests.")
+    return message(f"Makita unit tests passed ({count[1]} run, {skipped[1] if skipped else '0'} skipped).")
+
+
+# Dispatch staging checks and compare each completed turn with its saved baseline.
+def run_hook(event):
+    name = event["hook_event_name"]
+    if name == "PreToolUse":
+        return check_staging(event)
+    session_id = event.get("session_id")
+    if name not in {"UserPromptSubmit", "Stop"} or not session_id or event.get("stop_hook_active"):
+        return {}
+    baseline = baseline_file(session_id)
+    turn_id = event.get("turn_id")
+    if name == "UserPromptSubmit":
+        remember_snapshot(baseline, turn_id)
+        return {}
+    try:
+        original_turn, before = json.loads(baseline.read_text())
+    except FileNotFoundError:
+        return {}
+    if original_turn and turn_id and original_turn != turn_id:
+        return {}
+    baseline.unlink(missing_ok=True)
+    return run_tests() if before != file_snapshot() else {}
+
+
+# Read one hook event from standard input and write one JSON response.
+if __name__ == "__main__":
+    try:
+        event = json.load(sys.stdin)
+        output = run_hook(event)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
+        output = message("Makita development hook could not complete its check.")
+    print(json.dumps(output))
