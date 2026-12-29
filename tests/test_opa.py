@@ -1,5 +1,5 @@
-# Contains regression tests for OPA authorization, brokered lookups, and Makita's inference and request flows.
-"""Regression checks for the OPA tool boundary and the Makita entry points."""
+# Contains regression tests for OPA authorization, brokered lookups, and agentMakita's inference and request flows.
+"""Regression checks for the OPA tool boundary and the agentMakita entry points."""
 
 import argparse
 from contextlib import redirect_stdout
@@ -477,7 +477,7 @@ class PolicyTests(unittest.TestCase):
         perform.assert_called_once()
         self.assertEqual(perform.call_args.args[:2], (url, worker_policy))
         self.assertIn(url, reply.text)
-        self.assertIn("Makita worker 1: OPA action succeeded", reply.diagnostics)
+        self.assertIn("agentMakita worker 1: OPA action succeeded", reply.diagnostics)
 
     # Verify that geocoding and current conditions run in one worker and reuse the geocoded coordinates.
     @unittest.skipUnless(shutil.which("opa"), "OPA CLI is unavailable")
@@ -528,7 +528,7 @@ class PolicyTests(unittest.TestCase):
     @patch("a2a_server.perform_action")
     @patch("a2a_server._ask_codex")
     def test_opa_planner_can_explain_local_inspection_limit(self, infer, perform, worker):
-        answer = "Makita cannot inspect this machine's network settings."
+        answer = "agentMakita cannot inspect this machine's network settings."
         infer.return_value = InferenceReply(json.dumps({"answer": answer, "tasks": []}))
         reply = orchestrate("Delegate a lookup of this machine's network settings.",
                             model="local", workers=["local"], progress=lambda _: None)

@@ -1,5 +1,5 @@
-# Contains shared settings defaults and CLI helpers. It loads and validates Makita TOML settings.
-"""Load and validate the operator's Makita settings."""
+# Contains shared settings defaults and CLI helpers. It loads and validates agentMakita TOML settings.
+"""Load and validate the operator's agentMakita settings."""
 
 from argparse import ArgumentParser, Namespace
 from pathlib import Path
@@ -78,7 +78,7 @@ def backend(value: object, name: str, *extra: str, with_mode: bool = True) -> No
         raise ValueError(f"{name}.max_workers must be a positive integer")
 
 
-# Check the structure and values of every supported Makita configuration section.
+# Check the structure and values of every supported agentMakita configuration section.
 def validate(config: dict) -> None:
     table(config, "config", {"a2a", "orchestrator", "workers", "standalone", "one_off"})
     # Accept retired access settings in existing files. Rego now governs every lookup.

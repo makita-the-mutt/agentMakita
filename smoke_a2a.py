@@ -1,4 +1,4 @@
-"""Check request, worker replies, shutdown, and completion on a local Makita orchestrator."""
+"""Check request, worker replies, shutdown, and completion on a local agentMakita orchestrator."""
 
 import argparse
 from contextlib import closing
@@ -17,9 +17,9 @@ PROMPT = (
     "and do no lookups. In the final answer include the sum from each worker."
 )
 # Capture the worker ID and loopback port from a dispatch event.
-SENT = re.compile(r"Sending to Makita worker (\d+) \(local, [^\n]+\) over A2A on port (\d+):")
+SENT = re.compile(r"Sending to agentMakita worker (\d+) \(local, [^\n]+\) over A2A on port (\d+):")
 # Capture the worker ID from a reply event so it can be matched to its dispatch.
-RECEIVED = re.compile(r"Received from Makita worker (\d+) over A2A:")
+RECEIVED = re.compile(r"Received from agentMakita worker (\d+) over A2A:")
 
 
 # Check worker replies, shutdown, closed ports, and final sums. Return a reason if any check fails.
@@ -64,7 +64,7 @@ def main():
     try:
         check_local_listener(args.port)
     except A2AClientError:
-        print("Could not verify a local Makita listener on the requested port.", file=sys.stderr)
+        print("Could not verify a local agentMakita listener on the requested port.", file=sys.stderr)
         return 1
     try:
         with closing(stream_message(args.port, PROMPT, REQUEST_TIMEOUT)) as events:

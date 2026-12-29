@@ -5,7 +5,7 @@
 # Configure permitted public lookups in policies/makita.rego.
 
 [a2a]
-opa_port = 8181  # Loopback OPA port for every Makita entry point.
+opa_port = 8181  # Loopback OPA port for every agentMakita entry point.
 
 [orchestrator]
 port = 8766

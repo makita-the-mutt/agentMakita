@@ -132,14 +132,14 @@ def run_tests():
             env=local_environment(),
         )
     except subprocess.TimeoutExpired:
-        return message(f"Makita unit tests timed out after {TEST_TIMEOUT} seconds.")
+        return message(f"agentMakita unit tests timed out after {TEST_TIMEOUT} seconds.")
     count = re.search(r"^Ran (\d+) tests? in ", result.stderr, re.MULTILINE)
     skipped = re.search(r"^(?:OK|FAILED) \([^\n]*\bskipped=(\d+)", result.stderr, re.MULTILINE)
     if result.returncode != 0:
-        return message("Makita unit tests failed. Run python3 -B -m unittest discover -s tests for details.")
+        return message("agentMakita unit tests failed. Run python3 -B -m unittest discover -s tests for details.")
     if not count or count[1] == "0":
-        return message("Makita unit tests ran without discovering any tests.")
-    return message(f"Makita unit tests passed ({count[1]} run, {skipped[1] if skipped else '0'} skipped).")
+        return message("agentMakita unit tests ran without discovering any tests.")
+    return message(f"agentMakita unit tests passed ({count[1]} run, {skipped[1] if skipped else '0'} skipped).")
 
 
 # Dispatch staging checks and compare each completed turn with its saved baseline.
@@ -171,5 +171,5 @@ if __name__ == "__main__":
         event = json.load(sys.stdin)
         output = run_hook(event)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
-        output = message("Makita development hook could not complete its check.")
+        output = message("agentMakita development hook could not complete its check.")
     print(json.dumps(output))

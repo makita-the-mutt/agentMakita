@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Check Makita's dependencies and offer to install each missing component.
+# Check agentMakita's dependencies and offer to install each missing component.
 set -uo pipefail
 
 usage() {

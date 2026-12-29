@@ -1,4 +1,4 @@
-<!-- Describes Makita's architecture and shows how to configure, run, and review the agent and its policies. -->
+<!-- Describes agentMakita's architecture and shows how to configure, run, and review the agent and its policies. -->
 
 # agentMakita
 
@@ -480,7 +480,7 @@ If `.codex/hooks.json` already exists, merge the example's event handlers into i
 The annotated listing below documents [codex-hooks.example.json](codex-hooks.example.json). Copy the example file for installation because JSON does not support comments.
 
 ```jsonc
-// Set up Makita's Codex development checks and test reminders.
+// Set up agentMakita's Codex development checks and test reminders.
 {
   // Register handlers by Codex lifecycle event.
   "hooks": {
@@ -495,9 +495,9 @@ The annotated listing below documents [codex-hooks.example.json](codex-hooks.exa
             // Execute the action as a shell command.
             "type": "command",
             // Label the development tool check in the Codex hooks browser.
-            "statusMessage": "Makita: Check development tools",
+            "statusMessage": "agentMakita: Check development tools",
             // Check PATH for python3, opa, and codex, and report any missing tools.
-            "command": "missing=; for tool in python3 opa codex; do command -v \"$tool\" >/dev/null 2>&1 || missing=\"$missing $tool\"; done; if [ -n \"$missing\" ]; then printf '{\"systemMessage\":\"Makita development tools missing from PATH:%s\"}\\n' \"$missing\"; fi"
+            "command": "missing=; for tool in python3 opa codex; do command -v \"$tool\" >/dev/null 2>&1 || missing=\"$missing $tool\"; done; if [ -n \"$missing\" ]; then printf '{\"systemMessage\":\"agentMakita development tools missing from PATH:%s\"}\\n' \"$missing\"; fi"
           }
         ]
       }
@@ -511,7 +511,7 @@ The annotated listing below documents [codex-hooks.example.json](codex-hooks.exa
             // Execute the action as a shell command.
             "type": "command",
             // Label the source snapshot in the Codex hooks browser.
-            "statusMessage": "Makita: Record source baseline",
+            "statusMessage": "agentMakita: Record source baseline",
             // Run the repository script to record the Python and Rego file snapshot for this turn.
             "command": "python3 -B \"$(git rev-parse --show-toplevel)/dev_hooks.py\""
           }
@@ -529,7 +529,7 @@ The annotated listing below documents [codex-hooks.example.json](codex-hooks.exa
             // Execute the action as a shell command.
             "type": "command",
             // Label the Git staging privacy check in the Codex hooks browser.
-            "statusMessage": "Makita: Review Git staging",
+            "statusMessage": "agentMakita: Review Git staging",
             // Run the repository script to scan explicit staging paths with the offline privacy checker.
             "command": "python3 -B \"$(git rev-parse --show-toplevel)/dev_hooks.py\""
           }
@@ -545,7 +545,7 @@ The annotated listing below documents [codex-hooks.example.json](codex-hooks.exa
             // Execute the action as a shell command.
             "type": "command",
             // Label the conditional test run in the Codex hooks browser.
-            "statusMessage": "Makita: Run tests after source changes",
+            "statusMessage": "agentMakita: Run tests after source changes",
             // Run the repository script to compare snapshots and report unit test results after changes.
             "command": "python3 -B \"$(git rev-parse --show-toplevel)/dev_hooks.py\"",
             // Allow up to 65 seconds for the Stop handler, including test execution and reporting.
@@ -560,7 +560,7 @@ The annotated listing below documents [codex-hooks.example.json](codex-hooks.exa
 
 For staging, run `git add -- path/to/file` from the repository root and list each path explicitly. The hook calls the same offline scan as `python3 -B git_privacy.py files`. The repository Git privacy hooks are still required for commits and pushes.
 
-Makita disables Codex hooks in its inference subprocesses.
+agentMakita disables Codex hooks in its inference subprocesses.
 
 ## Local A2A smoke test
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Contains the A2A command-line client. It sends text to a local listener and displays progress and replies.
-"""Send text to Makita as an A2A message and print its reply."""
+"""Send text to agentMakita as an A2A message and print its reply."""
 
 import argparse
 from contextlib import closing
@@ -80,7 +80,7 @@ def main() -> int:
         print("\nRequest cancelled.", file=sys.stderr)
         return 130
     except (A2AClientError, AttributeError, KeyError, TypeError) as error:
-        print(f"Could not get a reply from Makita ({terminal_text(str(error))}).", file=sys.stderr)
+        print(f"Could not get a reply from agentMakita ({terminal_text(str(error))}).", file=sys.stderr)
         return 1
     return 0
 

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Contains service startup, readiness, and log helpers for restarting LM Studio, OPA, and Makita.
+# Contains service startup, readiness, and log helpers for restarting LM Studio, OPA, and agentMakita.
 set -euo pipefail
 
 if [[ $# == 1 && $1 == --help ]]; then
     cat <<'EOF'
 Usage: ./restart_makita.sh [--public-planning]
-Start stopped components and restart running ones: LM Studio API, OPA, and both Makita user services.
+Start stopped components and restart running ones: LM Studio API, OPA, and both agentMakita user services.
 Show command output, the LM Studio server log, and the systemd journals.
 --public-planning launches the cloud-configured orchestrator in the foreground on port 8767 by default.
 It uses an exported CODEX_API_KEY or prompts for the key with input hidden.
@@ -100,7 +100,7 @@ start_or_restart_unit() {
     fi
 }
 
-# Start or restart a Makita user unit, creating a transient unit if needed and the port is free of responders.
+# Start or restart an agentMakita user unit, creating a transient unit if needed and the port is free of responders.
 start_makita_unit() {
     local unit=$1 entrypoint=$2 port=$3 url=$4 state python
     state=$(systemctl --user show --property=LoadState --value -- "$unit") || return 1
@@ -120,7 +120,7 @@ start_makita_unit() {
                 "$python" -B -u "$repo/$entrypoint" --port "$port" --opa-port "$opa_port"
             ;;
         *)
-            printf 'Makita user service unavailable: %s (load state: %s)\n' "$unit" "$state" >&2
+            printf 'agentMakita user service unavailable: %s (load state: %s)\n' "$unit" "$state" >&2
             return 1
             ;;
     esac
@@ -139,7 +139,7 @@ fi
 
 lm_log=$(mktemp)
 
-# Print recent OPA and Makita unit logs, using the shared journal if needed.
+# Print recent OPA and agentMakita unit logs, using the shared journal if needed.
 show_service_journals() {
     local entries
     local -a query=(--since "$started" --quiet --no-pager --output=short-iso
@@ -153,7 +153,7 @@ show_service_journals() {
     if [[ -n $entries ]]; then
         printf '%s\n' "$entries"
     else
-        printf 'No journal entries available for the OPA and Makita user services since %s.\n' "$started"
+        printf 'No journal entries available for the OPA and agentMakita user services since %s.\n' "$started"
     fi
 }
 
@@ -172,7 +172,7 @@ show_logs() {
         printf 'No server log lines captured. CLI output is shown above.\n'
     fi
     rm -f -- "$lm_log"
-    printf '\n--- OPA and Makita service journals ---\n'
+    printf '\n--- OPA and agentMakita service journals ---\n'
     show_service_journals
     exit "$result"
 }

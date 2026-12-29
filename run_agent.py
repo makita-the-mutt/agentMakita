@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Contains the one-off CLI. It runs a task with local inference and OPA lookup authorization.
-"""Run a one-off Makita task with local inference and OPA authorization."""
+"""Run a one-off agentMakita task with local inference and OPA authorization."""
 
 import argparse
 from base64 import b64encode
@@ -112,7 +112,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, epilog=MODEL_HELP)
     add_config_argument(parser)
     add_opa_argument(parser)
-    parser.add_argument("prompt", help="Task for Makita")
+    parser.add_argument("prompt", help="Task for agentMakita")
     parser.add_argument("--model", help="Override the LM Studio model ID")
     parser.add_argument("--use-current-location", action=argparse.BooleanOptionalAction, default=True,
                         help="Allow a one-time Windows location reading for direct location requests (default)")

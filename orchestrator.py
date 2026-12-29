@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Contains the A2A coordinator. It plans requests, manages local worker processes, and combines their replies.
-"""Run the Makita orchestrator and delegate to A2A workers on demand."""
+"""Run the agentMakita orchestrator and delegate to A2A workers on demand."""
 
 import argparse
 from collections.abc import Callable
@@ -50,8 +50,8 @@ PLAN_SCHEMA = {
 # Customize the standard Agent Card to advertise orchestration and streaming.
 def orchestrator_card(port: int, *, public_planning: bool = False) -> dict:
     card = agent_card(port)
-    card["name"] = "Makita Orchestrator"
-    card["description"] = "Makita coordinates local A2A workers and authorizes public lookups through OPA."
+    card["name"] = "agentMakita Orchestrator"
+    card["description"] = "agentMakita coordinates local A2A workers and authorizes public lookups through OPA."
     card["capabilities"]["streaming"] = True
     if public_planning:
         card["capabilities"]["extensions"] = [{
@@ -148,14 +148,14 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
         "explain that limitation in answer and leave tasks empty. "
     )
     planning_prompt = (
-        "You are the Makita orchestrator. Delegate read-only work by default, even "
+        "You are the agentMakita orchestrator. Delegate read-only work by default, even "
         "when the user has not requested delegation. "
         f"Put {min(2, len(workers))} to {len(workers)} independent, nonempty task "
         "descriptions in tasks and leave answer empty. For a simple request, assign "
         "separate perspectives, such as drafting an answer and checking its accuracy. "
         "If the user explicitly asks to skip delegation, put your final response in "
         "answer and leave tasks empty. Each task is exactly the text "
-        "a fresh Makita worker will see. Include only the context the worker needs. "
+        "a fresh agentMakita worker will see. Include only the context the worker needs. "
         "Assign independent lookups to workers and combine their results yourself. "
         "Keep steps that depend on an earlier lookup together in a single task. "
         f"{planning_scope}{task_scope} The user's request determines the "
@@ -198,9 +198,9 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
         return InferenceReply(answer, planned.diagnostics)
 
     tasks = tasks[:len(workers)]
-    progress(f"Starting {len(tasks)} Makita worker(s).")
+    progress(f"Starting {len(tasks)} agentMakita worker(s).")
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-        work = [pool.submit(worker_task, f"Makita worker {number}", task, progress,
+        work = [pool.submit(worker_task, f"agentMakita worker {number}", task, progress,
                             model=worker_model, policy=PolicySession(policy_port, run_id, "worker"))
                 for number, (task, worker_model) in enumerate(zip(tasks, workers), start=1)]
         results = [future.result() for future in work]

@@ -1,5 +1,5 @@
 # Contains the loopback A2A HTTP client. It sends requests and decodes replies and progress events.
-"""Send A2A messages to local Makita endpoints."""
+"""Send A2A messages to local agentMakita endpoints."""
 
 from contextlib import contextmanager
 from http.client import HTTPConnection, HTTPException
@@ -25,7 +25,7 @@ def check_local_listener(port: int, *, public_planning: bool = False) -> None:
         extensions = card["capabilities"].get("extensions", [])
         for extension in extensions:
             if extension.get("uri") == "urn:agentmakita:cloud-consent" and extension.get("required") is not False:
-                raise A2AClientError("This listener requires cloud inference. Restart it with the current Makita code.")
+                raise A2AClientError("This listener requires cloud inference. Restart it with the current agentMakita code.")
         if public_planning and not any(extension.get("uri") == PUBLIC_PLANNING for extension in extensions):
             raise A2AClientError("Cloud planning is unavailable on this listener.")
     except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
