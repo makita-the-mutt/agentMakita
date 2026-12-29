@@ -20,6 +20,7 @@ agentMakita always uses OPA to authorize public HTTPS lookups across the orchest
 - [Full config.toml example](#full-configtoml-example)
   - [Model IDs and defaults](#model-ids-and-defaults)
 - [Run the agentMakita orchestrator](#run-the-agentmakita-orchestrator)
+  - [Start the components individually](#start-the-components-individually)
   - [Restart agentMakita](#restart-agentmakita)
     - [Restart individual listeners](#restart-individual-listeners)
 - [A2A client and standalone agent](#a2a-client-and-standalone-agent)
@@ -29,6 +30,7 @@ agentMakita always uses OPA to authorize public HTTPS lookups across the orchest
   - [OPA authorization](#opa-authorization)
     - [Weighted source selection](#weighted-source-selection)
     - [Outbound country blocking](#outbound-country-blocking)
+      - [Set up GeoIP destination lookups](#set-up-geoip-destination-lookups)
 - [Git privacy checks](#git-privacy-checks)
   - [Codex during privacy review](#codex-during-privacy-review)
 - [Codex development hooks](#codex-development-hooks)
@@ -113,53 +115,25 @@ agentMakita was built and tested on Windows with Windows Subsystem for Linux (WS
    export PATH="${CODEX_INSTALL_DIR:-$HOME/.local/bin}:$HOME/.local/bin:$HOME/.lmstudio/bin:$PATH"
    ```
 
-   Run `bash install_dependencies.sh --check` to check dependencies without installing. This mode checks model availability through the running local API. In interactive mode the script can also ask to inspect the local model library, which may start LM Studio. Automatic system packages use APT on Ubuntu or Debian and may require `sudo`. If APT reports stale or missing package metadata, refresh it with `sudo apt update` and rerun. Codex and llmster use their official installers, which may update your user shell profile. Reuse a Windows LM Studio installation by starting its local server before running the script, or make `lms.exe` available in WSL via `PATH` or `LM_STUDIO_CLI`.
+   Run `bash install_dependencies.sh --check` to check dependencies without installing. This mode checks model availability through the running local API. In interactive mode the script can also ask to inspect the local model library, which may start LM Studio. Automatic system packages use APT on Ubuntu or Debian and may require `sudo`. If APT reports stale or missing package metadata, refresh it with `sudo apt update` and rerun. Codex and llmster use their official installers, which may update your user shell profile. To reuse Windows LM Studio from WSL, make `lms.exe` available via `PATH` or set `LM_STUDIO_CLI` to its executable path. The installer can also detect a running Windows LM Studio server through its local API.
 
-2. In LM Studio desktop, download or load a model and start the local server on port `1234`. For headless LM Studio, start the runtime with `lms daemon up` and use the following commands, substituting your selected model. After starting the runtime, you can rerun the installer to check the model library and offer a download for the default model or the model in `MAKITA_LOCAL_MODEL`.
+2. [Download and load a model in LM Studio](#prepare-the-lm-studio-model). agentMakita defaults to `openai/gpt-oss-20b`. If you choose a different model, set its ID in your [saved configuration](#full-configtoml-example).
 
-   ```bash
-   lms get openai/gpt-oss-20b
-   lms load openai/gpt-oss-20b
-   lms server start --port 1234
-   curl -fsS http://127.0.0.1:1234/v1/models
-   ```
-
-   Copy the exact model ID from `/v1/models`. Run the same `curl` command from WSL if you use the desktop app on Windows.
-
-3. Start OPA in its own terminal from the repository root. The bundled API policy permits health checks, source recommendations, and lookup authorization.
+3. From the repository root, run the [restart script](restart_makita.sh) if your Linux or WSL environment has a systemd user manager and access to `lms` or `lms.exe`. It starts stopped components and restarts running ones. It manages the LM Studio API on port `1234`, OPA on `8181`, the orchestrator on `8766`, and the standalone listener on `8765`.
 
    ```bash
-   opa check --strict policies
-   opa run --server --addr=127.0.0.1:8181 --authorization=basic policies
+   ./restart_makita.sh
    ```
 
-4. Start the orchestrator using one of the commands below. Replace `<LM Studio model ID>` with the ID from step 2. If agentMakita is already running, [stop the existing listener](#restart-individual-listeners) before switching launch methods.
+   If you prefer foreground processes or lack a systemd user manager, [start the components individually](#start-the-components-individually). See [Restart agentMakita](#restart-agentmakita) for custom ports and existing services.
 
-   **In a terminal** — Keep this terminal open while agentMakita runs. Press `Ctrl+C` there to stop it.
+4. Send a local test prompt to the orchestrator. If it is running in the foreground, use a second terminal.
 
    ```bash
-   MAKITA_LOCAL_MODEL='<LM Studio model ID>' python3 -B orchestrator.py --config config.example.toml
+   python3 -B send_a2a.py 'Summarize the benefits of keeping a checklist.'
    ```
 
-   **As a Linux systemd user service** — Run these commands to start agentMakita in the background and check its status.
-
-   ```bash
-   systemd-run --user --unit=agentmakita-orchestrator --property=Restart=on-failure --property=RestartSec=3s \
-     --setenv="PATH=$PATH" --setenv='MAKITA_LOCAL_MODEL=<LM Studio model ID>' \
-     "$(command -v python3)" -B "$PWD/orchestrator.py" --config "$PWD/config.example.toml"
-   systemctl --user status agentmakita-orchestrator.service
-   ```
-
-   Both commands use the same example settings and model ID for the orchestrator and its local workers. Keep the LM Studio server running.
-
-5. For public HTTPS lookups, install the GeoIP reader and country database when prompted, or follow the [manual GeoIP setup](#set-up-geoip-for-public-lookups). Send a prompt from the repository directory to the example configuration’s port, `8766`. If agentMakita is running in the foreground, use a second terminal.
-
-   ```bash
-   python3 -B send_a2a.py --config config.example.toml \
-     'Fetch the public NWS point metadata at https://api.weather.gov/points/47.6062,-122.3321 and cite the source.'
-   ```
-
-The systemd service survives closing the terminal. To stop it, run `systemctl --user stop agentmakita-orchestrator.service`. See [Run the agentMakita orchestrator](#run-the-agentmakita-orchestrator) for using saved settings and [Restart agentMakita](#restart-agentmakita) for applying changes.
+5. Set up **GeoIP destination-country lookups**. Install the `maxminddb` reader and Country MMDB when prompted in step 1, or follow the [manual GeoIP setup](#set-up-geoip-destination-lookups). The broker uses these local dependencies to identify the country of each destination IP address before OPA evaluates a brokered HTTPS request. The local test in step 4 works without a GeoIP database.
 
 ### Dependencies
 
@@ -169,7 +143,8 @@ The systemd service survives closing the terminal. To stop it, run `systemctl --
 | Codex CLI | Local inference through `codex exec`. The standalone CLI installation is sufficient for this workflow. [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) |
 | LM Studio desktop or the headless llmster runtime | The local Responses API at `127.0.0.1:1234`. Use a downloaded model that supports structured JSON through that API. agentMakita defaults to `openai/gpt-oss-20b`. Choose a model that fits your hardware and storage. [Codex integration](https://lmstudio.ai/docs/integrations/codex) · [Headless setup](https://lmstudio.ai/docs/developer/core/headless) |
 | Open Policy Agent 1.x | Evaluates the bundled Rego policies for source selection and authorizing brokered requests. It listens on `127.0.0.1:8181` by default. [OPA installation](https://www.openpolicyagent.org/docs#running-opa) |
-| `maxminddb`, a Country MMDB file, DNS, and trusted CA certificates | Required for public HTTPS lookups. Install `maxminddb` in the Python environment you use to run agentMakita. The installer can use the APT package for system Python or pip in an active virtual environment. It offers DB-IP Country Lite, distributed under CC BY 4.0. [Manual GeoIP setup](#set-up-geoip-for-public-lookups) · [IP geolocation by DB-IP](https://db-ip.com/) |
+| `maxminddb` and a Country MMDB file | Local GeoIP destination-country lookups for the OPA policy. Install `maxminddb` in the Python environment you use to run agentMakita. The installer can use the APT package for system Python or pip in an active virtual environment. It offers DB-IP Country Lite, distributed under CC BY 4.0. [Manual GeoIP setup](#set-up-geoip-destination-lookups) · [IP geolocation by DB-IP](https://db-ip.com/) |
+| DNS and trusted CA certificates | Resolve provider hostnames and verify TLS for brokered HTTPS connections. |
 | Bash, curl, GNU coreutils, tar, and gzip | Setup and downloads. Bash is needed to launch the installer. The OPA download also uses `sha256sum`. |
 | Git | Clone the repository and use the privacy and Codex development hooks. [Git downloads](https://git-scm.com/downloads) |
 | systemd user manager, `lms` or `lms.exe`, curl, and GNU coreutils | Optional background service and restart workflow. The restart script uses `systemctl`, `systemd-run`, `journalctl`, and `timeout`. Use the foreground commands if the systemd user manager is unavailable. |
@@ -196,12 +171,46 @@ Use the exact model ID reported by LM Studio. An explicit `--model` takes preced
 
 The orchestrator starts up to five worker processes per request by default. Set `max_workers` in TOML or pass `--max-workers 2` to change the limit. If the port is occupied, set `[orchestrator].port` in TOML or pass the same `--port` to the orchestrator and text client.
 
-For a foreground run with your saved settings, use `python3 -B orchestrator.py`. On Linux with a systemd user manager, start it in the background with the following command.
+### Start the components individually
+
+#### Prepare the LM Studio model
+
+In LM Studio desktop, download and load a model. For headless LM Studio, run the following commands. Substitute your model if you use a different one. If the installer already downloaded the model, skip `lms get`.
+
+```bash
+lms daemon up
+lms get openai/gpt-oss-20b
+lms load openai/gpt-oss-20b
+```
+
+#### Start the LM Studio API
+
+In LM Studio desktop, start the local server on port `1234`. For headless LM Studio, run `lms server start --port 1234`. After the API starts, run the following command from the same shell environment as agentMakita. Copy the exact model ID from the response when configuring a model.
+
+```bash
+curl -fsS http://127.0.0.1:1234/v1/models
+```
+
+#### Start OPA
+
+From the repository root, run the following commands in a separate terminal. Keep the terminal open while OPA runs.
+
+```bash
+opa check --strict policies
+opa run --server --addr=127.0.0.1:8181 --authorization=basic policies
+```
+
+#### Start agentMakita
+
+From the repository root, run `python3 -B orchestrator.py` in its own terminal with your saved settings. To also start the standalone listener, run `python3 -B a2a_server.py` in another terminal. Press `Ctrl+C` in the corresponding terminal to stop a foreground process.
+
+On Linux with a systemd user manager, you can start just the orchestrator in the background and check its status with the following commands.
 
 ```bash
 cd ~/dev/agentMakita
 systemd-run --user --unit=agentmakita-orchestrator --property=Restart=on-failure --property=RestartSec=3s \
   --setenv="PATH=$PATH" "$(command -v python3)" -B "$PWD/orchestrator.py"
+systemctl --user status agentmakita-orchestrator.service
 ```
 
 The service survives terminal closure and restarts on failure while the user manager is running. Start it again after reboot. Keep [LM Studio](https://lmstudio.ai/) running for local agents.
@@ -311,7 +320,7 @@ The bundled OPA policy denies brokered HTTPS lookups if any resolved destination
 
 The country lookup uses the IP address of the provider’s server. For weather, the city in the prompt is a separate input to the weather provider.
 
-##### Set up GeoIP for public lookups
+##### Set up GeoIP destination lookups
 
 1. Install the `maxminddb` package in the Python environment that runs agentMakita. For Ubuntu’s system Python, run the following commands. For a virtual environment, install the package there and use that environment’s Python for the checks and the agent. [MaxMind DB Python reader](https://maxminddb.readthedocs.io/en/latest/)
 
