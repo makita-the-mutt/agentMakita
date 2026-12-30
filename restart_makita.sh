@@ -54,7 +54,7 @@ Usage: ./restart_makita.sh [--local-planning | --public-planning]
        source ./restart_makita.sh [--local-planning | --public-planning]
 Start stopped components and restart running ones: LM Studio API, OPA, and both agentMakita user services.
 List running components and ask for confirmation before restarting them.
-Show command output, the LM Studio server log, and the systemd journals.
+Stream command output, the LM Studio server log, and the OPA and agentMakita service journals while the script runs.
 The default launch runs the public-planning orchestrator in the foreground on port 8766.
 It uses an exported CODEX_API_KEY or OPENAI_API_KEY, in that order, or prompts with input hidden.
 --local-planning uses the background orchestrator service and skips the API key prompt.
@@ -88,7 +88,6 @@ entrypoints=(orchestrator.py a2a_server.py)
 ports=("${MAKITA_PORT:-$orchestrator_port}" "${MAKITA_STANDALONE_PORT:-8765}")
 opa_port=${OPA_PORT:-8181}
 opa_unit=${OPA_UNIT:-agentmakita-opa.service}
-started=$(date '+%Y-%m-%d %H:%M:%S')
 
 if [[ -v LM_STUDIO_CLI ]]; then
     lms=$LM_STUDIO_CLI
@@ -242,48 +241,34 @@ if (( ${#restart_targets[@]} )); then
     fi
 fi
 
-lm_log=$(mktemp)
+log_pids=()
+journal_args=(--since "$(date '+%Y-%m-%d %H:%M:%S')" --no-pager --output=short-iso
+              --user-unit="$opa_unit" --user-unit="${units[0]}" --user-unit="${units[1]}")
 
-# Print recent OPA and agentMakita unit logs, using the shared journal if needed.
-show_service_journals() {
-    local entries
-    local -a query=(--since "$started" --quiet --no-pager --output=short-iso
-                    --user-unit="$opa_unit" --user-unit="${units[0]}" --user-unit="${units[1]}")
-    if entries=$(journalctl --user "${query[@]}" 2>/dev/null) && [[ -n $entries ]]; then
-        printf '%s\n' "$entries"
-        return
-    fi
-    # Without a separate persistent user journal, user services can log to the shared journal.
-    entries=$(journalctl "${query[@]}") || true
-    if [[ -n $entries ]]; then
-        printf '%s\n' "$entries"
-    else
-        printf 'No journal entries available for the OPA and agentMakita user services since %s.\n' "$started"
-    fi
-}
-
-# Stop log capture, show the LM Studio and service logs, and preserve the script's exit status.
-show_logs() {
-    local result=$?
+# Stop only the followers we started. On startup failure, include journal lines still pending delivery.
+stop_log_streams() {
+    local result=$? pid
     trap - EXIT
-    if [[ -n ${lm_log_pid:-} ]]; then
-        kill "$lm_log_pid" 2>/dev/null || true
-        wait "$lm_log_pid" 2>/dev/null || true
+    for pid in "${log_pids[@]}"; do
+        kill "$pid" 2>/dev/null || true
+        wait "$pid" 2>/dev/null || true
+    done
+    if (( result != 0 && result != 130 && result != 143 )); then
+        printf '\n--- Service journal for the failed restart ---\n' >&2
+        journalctl "${journal_args[@]}" >&2 || true
     fi
-    printf '\n--- LM Studio server log ---\n'
-    if [[ -s $lm_log ]]; then
-        cat -- "$lm_log"
-    else
-        printf 'No server log lines captured. CLI output is shown above.\n'
-    fi
-    rm -f -- "$lm_log"
-    printf '\n--- OPA and agentMakita service journals ---\n'
-    show_service_journals
     exit "$result"
 }
-trap show_logs EXIT
+trap stop_log_streams EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+printf '\n--- Following LM Studio, OPA, and agentMakita service logs ---\n'
+# The default journal view includes accessible user and shared journals.
+journalctl --follow --no-tail "${journal_args[@]}" </dev/null &
+log_pids+=("$!")
+"$lms" log stream --source server </dev/null &
+log_pids+=("$!")
 
 for i in "${!units[@]}"; do
     [[ -n ${existing_listener[i]} ]] || continue
@@ -312,8 +297,6 @@ if "$lm_running"; then
 else
     printf '\n--- Starting LM Studio API (not responding) ---\n'
 fi
-timeout --kill-after=2s 90s "$lms" log stream --source server >"$lm_log" 2>&1 &
-lm_log_pid=$!
 if "$lm_running"; then
     timeout --kill-after=2s 30s "$lms" server stop
 fi
@@ -346,7 +329,7 @@ if "$public_planning" && (( failed == 0 )); then
     printf '\n--- Starting the public-planning orchestrator on port %s ---\n' "${ports[0]}"
     (
         export CODEX_API_KEY
-        exec python3 -B "$repo/orchestrator.py" --port "${ports[0]}" --opa-port "$opa_port"
+        exec python3 -B -u "$repo/orchestrator.py" --port "${ports[0]}" --opa-port "$opa_port"
     )
 fi
 exit "$failed"

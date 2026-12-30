@@ -2,6 +2,32 @@
   "$comment": "Provides the OPA source catalog and country blocklist used to rank public HTTPS sources and authorize lookups.",
   "makita_blocked_destination_countries": ["CN", "KP", "RU"],
   "makita_sources": {
+    "yahoo_amzn_quote": {
+      "host": "query1.finance.yahoo.com",
+      "path_pattern": "^/v8/finance/chart/AMZN$",
+      "query_pattern": "^range=1d&interval=1d$",
+      "path_template": "/v8/finance/chart/AMZN?range=1d&interval=1d",
+      "roles": [
+        "worker",
+        "standalone"
+      ],
+      "capability": "stock_quote",
+      "weight": 100,
+      "notes": "Amazon (AMZN) regular-session quote. Read chart.result[0].meta, verify symbol and currency, report regularMarketPrice with regularMarketTime (Unix seconds). Label the session and cite the fetched URL. Report delay only if provided."
+    },
+    "cnbc_amzn_quote": {
+      "host": "quote.cnbc.com",
+      "path_pattern": "^/quote-html-webservice/restQuote/symbolType/symbol$",
+      "query_pattern": "^symbols=AMZN&requestMethod=itv&exthrs=1&output=json$",
+      "path_template": "/quote-html-webservice/restQuote/symbolType/symbol?symbols=AMZN&requestMethod=itv&exthrs=1&output=json",
+      "roles": [
+        "worker",
+        "standalone"
+      ],
+      "capability": "stock_quote",
+      "weight": 90,
+      "notes": "Verify AMZN and currencyCode. Use last and last_time for the regular quote, curmktstatus and realTime if supplied. Label ExtendedMktQuote separately and cite the fetched URL."
+    },
     "open_meteo_geocoding": {
       "host": "geocoding-api.open-meteo.com",
       "path_pattern": "^/v1/search$",

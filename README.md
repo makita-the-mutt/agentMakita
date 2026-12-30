@@ -31,6 +31,7 @@ agentMakita always uses OPA to authorize public HTTPS lookups across the orchest
 - [Permissions and sensitive data](#permissions-and-sensitive-data)
   - [OPA authorization](#opa-authorization)
     - [Weighted source selection](#weighted-source-selection)
+    - [Change and test a source permission](#change-and-test-a-source-permission)
     - [Outbound country blocking](#outbound-country-blocking)
       - [Set up GeoIP destination lookups](#set-up-geoip-destination-lookups)
 - [Git privacy checks](#git-privacy-checks)
@@ -327,7 +328,7 @@ The script starts the LM Studio API on port `1234` using `lms.exe` or `lms`, res
 
 When a required agentMakita user unit is missing, the script creates a transient unit. On Linux and WSL it uses `ss` and `/proc` to identify existing listeners on the selected ports. If the port belongs to another application or checkout, the script exits before restarting any components.
 
-Watch the terminal for command stdout and stderr. At the end, the script prints the captured LM Studio server log and the OPA and agentMakita entries from the user journal. If that journal returns no entries, it checks the shared journal for the same user services and reports when neither query yields entries.
+The restart terminal streams command stdout and stderr, LM Studio server logs, and journal entries for the OPA and agentMakita user services. In public-planning mode, it also shows the foreground orchestrator’s stdout and stderr as requests run. With `--local-planning`, the script returns once startup finishes. To keep watching the background services, run `journalctl --follow --user-unit=agentmakita-opa.service --user-unit=agentmakita-orchestrator.service --user-unit=agentmakita.service`. Substitute your OPA unit name if you set `OPA_UNIT`. For LM Studio, use `lms log stream --source server`.
 
 The script checks OPA on port `8181`, the orchestrator on `8766`, and the standalone listener on `8765`. Set `OPA_PORT`, `MAKITA_PORT`, or `MAKITA_STANDALONE_PORT` to match a custom setup. By default, the script manages OPA as `agentmakita-opa.service` and starts it with the repository policies if the unit is absent. Set `OPA_UNIT` if you already run OPA under a different systemd user unit. If OPA is running in a terminal, stop that instance before running the script. Set `LM_STUDIO_CLI` to select a specific CLI executable, or run `./restart_makita.sh --help` for the list of overrides.
 
@@ -390,9 +391,16 @@ Keep credentials, private logs, personal data, and confidential material out of 
 
 ### OPA authorization
 
-Edit [policies/sources.json](policies/sources.json) to manage source permissions, weights, and the destination country blocklist. After changing the file, run `opa check --strict policies` and restart OPA to load the changes.
+OPA denies brokered requests by default. The current source catalog grants the following permissions to the `worker` and `standalone` roles. The `synthesizer` has no lookup sources and can use the findings returned by workers. [Source catalog and country blocklist](policies/sources.json)
 
-If you customize the Rego rules, retain `data.makita.allow`, `data.makita.allow_destinations`, and `data.makita.sources` along with the corresponding API permissions. [Decision rules](policies/makita.rego) · [API access policy](policies/server.rego)
+| Capability | Permitted HTTPS GET |
+| --- | --- |
+| AMZN stock quote | Yahoo Finance, weight 100, at `query1.finance.yahoo.com/v8/finance/chart/AMZN?range=1d&interval=1d`. CNBC, weight 90, at `quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols=AMZN&requestMethod=itv&exthrs=1&output=json`. |
+| Place geocoding | Open-Meteo at `geocoding-api.open-meteo.com/v1/search` with a URL-encoded public place name, `count=10`, and `language=en`. |
+| Current weather | Open-Meteo at `api.open-meteo.com/v1/forecast` with latitude, longitude, the configured temperature, humidity, weather code and wind speed fields, and `timezone=auto`. |
+| US weather point metadata, daily and hourly forecasts | National Weather Service at `api.weather.gov/points/{latitude},{longitude}`, then `/gridpoints/{office}/{x},{y}/forecast` or `/gridpoints/{office}/{x},{y}/forecast/hourly`. |
+
+For example, when you run `python3 -B send_a2a.py 'What is the price of Amazon stock?'`, a worker can request either listed AMZN API URL. The public webpages `www.cnbc.com/quotes/AMZN` and `finance.yahoo.com/quote/AMZN/` fail the source check because their hosts and paths have no matching entry. Even an approved API URL must pass the destination-country check before the broker fetches the quote.
 
 All public HTTPS lookups go through agentMakita’s OPA broker. The A2A client sends the prompt and the planner assigns lookups to workers. A worker, synthesizer, standalone listener, or one-off invocation can propose up to two distinct URLs. agentMakita requires an explicit Boolean `true` from `POST /v1/data/makita/allow` on the loopback OPA listener before resolving the hostname. It then requires the same approval from `POST /v1/data/makita/allow_destinations` before connecting. A denial, malformed response, timeout, or unavailable OPA blocks the fetch. Text-only answers can still run because they make no brokered requests. Use `--opa-port PORT` or `[a2a].opa_port` if OPA uses a different loopback port.
 
@@ -408,13 +416,40 @@ For a source that requires a query string, set an anchored `query_pattern` that 
 
 The local planner asks OPA for the worker catalog. OPA returns only entries for the requested role, grouped by capability and sorted by weight. The model handling the task selects the capabilities needed for the task before agentMakita adds provider instructions to the prompt. A computer-health question needs no public sources. A weather request with coordinates needs a weather source, while a named place may also require geocoding. The local planner passes the selected sources and their prerequisites to a worker. With public planning, each worker uses the hosted model to select sources for its task. Workers, the synthesizer, the standalone listener, and the one-off command use the catalog for their own roles. OPA still authorizes each exact URL independently. A source's weight and URL template do not grant access.
 
-The bundled catalog allows workers and standalone invocations to fetch National Weather Service point metadata and daily and hourly forecasts, plus global current conditions through Open-Meteo. For example:
+For a lookup that uses two capabilities, try a weather request with a public place name.
 
 ```bash
 python3 -B send_a2a.py 'Get the current weather for São Paulo, Brazil.'
 ```
 
 The worker resolves the public place name to coordinates, then fetches modeled current conditions in the same task. Coordinates supplied in the prompt skip geocoding. Include a state, province, or country to distinguish places with the same name. Both lookups require OPA authorization and pass through the destination-country checks. Measured station observations require a source that provides them. For a text-only deployment, set `makita_sources` to an empty object. [Open-Meteo geocoding](https://open-meteo.com/en/docs/geocoding-api) · [Open-Meteo current conditions](https://open-meteo.com/en/docs)
+
+#### Change and test a source permission
+
+1. Edit `makita_sources` in [policies/sources.json](policies/sources.json). For example, to allow a Yahoo quote for MSFT, copy `yahoo_amzn_quote` to a new entry named `yahoo_msft_quote`. In the copy, change `AMZN` to `MSFT` in both `path_pattern` and `path_template` and update the company and ticker in `notes`. Keep the exact host, anchored query pattern, roles, and `stock_quote` capability. This grants one additional ticker on one provider. To revoke it, remove the entry.
+
+2. From the repository root, validate the policy and evaluate a worker request offline. The second command prints `true` for the existing AMZN entry. Change the ticker in the test path to `MSFT` to check the new permission, then change the role to `synthesizer` to confirm it returns `false`.
+
+   ```bash
+   opa check --strict policies
+   opa eval --format pretty --data policies 'data.makita.allow with input as {
+     "role": "worker",
+     "tool": "fetch_public_url_with_query",
+     "method": "GET",
+     "expires_at_ns": time.now_ns() + 60000000000,
+     "resource": {"scheme": "https", "host": "query1.finance.yahoo.com",
+                  "path": "/v8/finance/chart/AMZN", "query": "range=1d&interval=1d"}
+   }'
+   ```
+
+3. Reload your running OPA instance. For the default managed unit, run `systemctl --user restart agentmakita-opa.service`. For a foreground instance, stop it and repeat the [OPA launch command](#start-opa) from the repository root. Check which sources the live instance offers workers, then rerun your prompt. Adjust the port if you use a custom listener.
+
+   ```bash
+   curl -fsS -H 'Content-Type: application/json' -d '{"input":{"role":"worker"}}' \
+     http://127.0.0.1:8181/v1/data/makita/sources
+   ```
+
+To change the authorization logic itself, edit [policies/makita.rego](policies/makita.rego). Keep the three decision names used by agentMakita. With `--authorization=basic`, OPA’s [API access policy](policies/server.rego) allows `GET /health` and `POST` to `/v1/data/makita/allow`, `/v1/data/makita/allow_destinations`, and `/v1/data/makita/sources`. Other API requests are denied.
 
 #### Outbound country blocking
 

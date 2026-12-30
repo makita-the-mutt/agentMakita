@@ -3,6 +3,7 @@
 import os
 from pathlib import Path
 import pty
+import secrets
 import shutil
 import socket
 import subprocess
@@ -77,7 +78,7 @@ esac
             probe.bind(("127.0.0.1", 0))
             standalone_port = probe.getsockname()[1]
         env = {"PATH": f"{self.bin}:{os.defpath}", "HOME": str(self.repo), "LM_STUDIO_CLI": "lms",
-               "CODEX_API_KEY": "", "ACTIONS": str(actions), "MANAGED_PID": str(managed_pid),
+               "CODEX_API_KEY": secrets.token_hex(16), "ACTIONS": str(actions), "MANAGED_PID": str(managed_pid),
                "MAKITA_PORT": port, "MAKITA_STANDALONE_PORT": str(standalone_port)}
         primary, secondary = pty.openpty()
         try:
@@ -88,6 +89,39 @@ esac
             os.close(secondary)
             os.close(primary)
         return result, actions.read_text() if actions.exists() else ""
+
+    def test_service_logs_reach_terminal_before_foreground_exit(self):
+        for cmd, stream in (("lms", "log stream"), ("journalctl", "--follow")):
+            self.stub(cmd, f"""
+case "$*" in
+    "{stream}"*)
+        echo '{cmd} stdout'
+        echo '{cmd} stderr' >&2
+        echo $$ > '{cmd}.pid'
+        exec sleep 60 ;;
+esac
+""")
+        (self.repo / "orchestrator.py").write_text("""\
+from pathlib import Path
+import time
+for _ in range(100):
+    if all(Path(name).exists() for name in ("lms.pid", "journalctl.pid")):
+        break
+    time.sleep(0.02)
+print("foreground exit")
+""")
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = str(probe.getsockname()[1])
+        result, _ = self.restart(port)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        before_exit, marker, _ = result.stdout.partition("foreground exit")
+        self.assertTrue(marker)
+        for cmd in ("lms", "journalctl"):
+            self.assertIn(f"{cmd} stdout", before_exit)
+            self.assertIn(f"{cmd} stderr", before_exit)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int((self.repo / f"{cmd}.pid").read_text()), 0)
 
     def test_replaces_foreground_on_same_port_after_confirmation(self):
         old, port = self.listener("orchestrator.py")
