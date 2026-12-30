@@ -10,6 +10,12 @@ default allow_destinations := false
 # Dedicated endpoints make worker requests fail closed on pre-identity policy versions.
 default worker_allow := false
 default worker_allow_destinations := false
+default worker_ready := false
+
+# A startup probe proves trust in the signer without granting any lookup.
+worker_ready if {
+    verified_worker_caps == []
+}
 
 worker_allow if {
     input.role == "worker"
@@ -29,6 +35,10 @@ identity_allowed(_) if {
 # The verification key comes only from local policy data. Check the signed nanosecond
 # deadline as well as the JWT NumericDate, which is rounded up to a whole second.
 identity_allowed(source) if {
+    source.capability in verified_worker_caps
+}
+
+verified_worker_caps := claims.caps if {
     input.role == "worker"
     [true, _, claims] = io.jwt.decode_verify(input.worker_token, {
         "cert": data.makita_worker_public_key,
@@ -46,9 +56,10 @@ identity_allowed(source) if {
     is_number(claims.exp)
     is_number(claims.expires_at_ns)
     claims.expires_at_ns <= claims.exp * 1000000000
+    is_number(input.expires_at_ns)
+    input.expires_at_ns > time.now_ns()
     input.expires_at_ns <= claims.expires_at_ns
     is_array(claims.caps)
-    source.capability in claims.caps
 }
 
 # Allow an unexpired HTTPS GET only when a configured source matches the role, host, path, and query.

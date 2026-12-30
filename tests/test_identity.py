@@ -21,7 +21,7 @@ from a2a_client import A2AClientError, reply_text, send_message
 from a2a_server import InferenceReply, select_capabilities
 from opa_broker import ActionError, PolicySession, authorize, perform_action, resource
 from orchestrator import worker_task
-from worker_identity import SECOND, WorkerIdentity, issue_token, prepare_keys, public_pem, signing_key
+from worker_identity import SECOND, WorkerIdentity, check_opa, issue_token, prepare_keys, public_pem, signing_key
 
 ROOT = Path(__file__).resolve().parents[1]
 URL = "https://api.weather.gov/points/40.7357,-74.1724"
@@ -49,6 +49,64 @@ class IdentityTests(unittest.TestCase):
         path.chmod(0o644)
         with self.assertRaises(PermissionError):
             signing_key(self.directory)
+
+    def test_missing_signer_does_not_replace_existing_trust(self):
+        private = self.directory / "signing.pem"
+        private.unlink()
+        with self.assertRaisesRegex(ValueError, "missing"):
+            prepare_keys(self.directory)
+        self.assertFalse(private.exists())
+
+    @patch("opa_broker.policy_query")
+    def test_startup_requires_explicit_decisions_and_accepts_empty_catalog(self, query):
+        for decisions in ([None], [True, True], [True, False, None], [True, False, False, True],
+                          [True, False, False, False, None]):
+            query.side_effect = decisions
+            with self.assertRaises(ValueError):
+                check_opa(8181, self.key)
+        query.side_effect = [True, False, False, False, {}]
+        self.assertEqual(check_opa(8181, self.key), 0)
+
+    @unittest.skipUnless(shutil.which("opa"), "OPA CLI is unavailable")
+    def test_startup_against_local_opa_with_disposable_keys(self):
+        try:
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+        except PermissionError:
+            self.skipTest("requires a loopback socket")
+        env = {"PATH": os.environ["PATH"], "HOME": str(self.directory)}
+        helper = [sys.executable, "-B", "worker_identity.py"]
+        public = subprocess.check_output(helper, cwd=ROOT, env=env, text=True).strip()
+        command = ["opa", "run", "--skip-version-check", "--server", f"--addr=127.0.0.1:{port}",
+                   "--authorization=basic", "policies", public]
+        with subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as server:
+            try:
+                for _ in range(100):
+                    self.assertIsNone(server.poll())
+                    with socket.socket() as client:
+                        if client.connect_ex(("127.0.0.1", port)) == 0:
+                            break
+                    time.sleep(0.02)
+                output = subprocess.check_output([*helper, "--check-opa", str(port)], cwd=ROOT, env=env, text=True)
+                self.assertIn("OPA verified the worker signer", output)
+                with self.assertRaisesRegex(ValueError, "did not accept"):
+                    check_opa(port, self.key)
+
+                # Exercise the two actual decisions for a catalog URL without resolving or fetching it.
+                key = signing_key(Path(public).parent)
+                url = "https://query1.finance.yahoo.com/v8/finance/chart/AMZN?range=1d&interval=1d"
+                token = issue_token(key, self.run_id, "Check AMZN", ["stock_quote"], self.deadline)
+                identity = WorkerIdentity.verify(token, public_pem(key), self.run_id)
+                action = {"role": "worker", "run_id": self.run_id, "invocation_id": identity.invocation_id,
+                          "action_id": str(uuid4()), "worker_token": token, "expires_at_ns": self.deadline,
+                          "resource": resource(url), "method": "GET", "tool": "fetch_public_url_with_query"}
+                authorize(port, action)
+                authorize(port, {**action, "destination_countries": ["US"]}, rule="allow_destinations")
+                with self.assertRaises(ActionError):
+                    authorize(port, {**action, "resource": resource("https://stockanalysis.com/stocks/amzn/")})
+            finally:
+                server.terminate()
 
     def test_task_binding_unique_invocation_and_atomic_replay_guard(self):
         second = issue_token(self.key, self.run_id, TASK, [CAP], self.deadline)

@@ -266,7 +266,7 @@ The script checks `CODEX_API_KEY` first, then `OPENAI_API_KEY`. If either contai
 
 After obtaining the key, the script checks LM Studio, OPA, and both agentMakita listeners and asks before restarting running components. If this checkout’s orchestrator already owns port `8766`, confirming the restart replaces it on the same port. This works for a foreground run and for the agentMakita user service. Leave Terminal 1 open while using the foreground orchestrator.
 
-When creating a new OPA unit, the script prepares the worker signing key and loads the public verification data. If you already run an OPA unit, follow the [OPA upgrade instructions](#start-opa) to enable signed worker lookups.
+On every launch, the script prepares or validates the orchestrator’s worker signing key and checks that OPA trusts it. It can [upgrade the original transient OPA service](#start-opa) after confirmation. The signing key is separate from the OpenAI API key and is also required for worker lookups in local planning mode.
 
 **Terminal 2 — Send a public request**
 
@@ -344,7 +344,15 @@ verification=$(python3 -B worker_identity.py) &&
 
 Run the key helper as the orchestrator user. It creates or reuses a P-256 signing key in `~/.local/share/agentmakita/identity/signing.pem` (mode `0600`) and prints the path to `verification.json`. Pass only that public JSON file alongside the policies to OPA. Never load the identity directory or private key into OPA.
 
-**Upgrading an existing OPA unit** requires running `python3 -B worker_identity.py` once, adding the printed absolute path as a data file alongside the updated policies in the OPA launch command, and reloading the service. The restart script preserves existing unit definitions. Without a signing key, workers receive temporary identities with no lookup permissions. Missing verification data or an older policy also blocks worker lookups.
+**Upgrading an existing OPA service.** Run `./restart_makita.sh` from the original checkout. If the running `agentmakita-opa.service` matches the old transient launch command, the confirmation prompt lists it for recreation with the public verification file. The script preserves permanent and custom service definitions. For those services, run `python3 -B worker_identity.py`, add the printed path alongside the updated policies in the OPA command, and restart that service.
+
+For a manual launch, check the running OPA instance from another terminal before starting agentMakita.
+
+```bash
+python3 -B worker_identity.py --check-opa 8181
+```
+
+The restart script runs this check automatically before restarting agent listeners or LM Studio. OPA must accept a short-lived identity with no capabilities, reject an untrusted signer, and deny both lookup stages for the probe. The check makes no external requests. It reports how many worker capabilities the policy offers. An empty catalog means workers are text-only. A failed check stops the restart. If you start the orchestrator manually without a signing key, it can still delegate text-only tasks.
 
 #### Start agentMakita
 
@@ -504,7 +512,7 @@ The worker resolves the public place name to coordinates, then fetches modeled c
      http://127.0.0.1:8181/v1/data/makita/sources
    ```
 
-To change the authorization logic itself, edit [policies/makita.rego](policies/makita.rego). Keep the five decision names used by agentMakita. With `--authorization=basic`, OPA’s [API access policy](policies/server.rego) allows `GET /health` and `POST` under `/v1/data/makita/` for `sources`, `allow`, `allow_destinations`, `worker_allow` and `worker_allow_destinations`. Other API requests are denied.
+To change the authorization logic itself, edit [policies/makita.rego](policies/makita.rego). Keep the six decision names used by agentMakita. With `--authorization=basic`, OPA’s [API access policy](policies/server.rego) allows `GET /health` and `POST` under `/v1/data/makita/` for `sources`, `allow`, `allow_destinations`, `worker_allow`, `worker_allow_destinations` and `worker_ready`. The startup check uses `worker_ready` to verify the signer. That decision grants no lookup permissions. Other API requests are denied.
 
 #### Outbound country blocking
 

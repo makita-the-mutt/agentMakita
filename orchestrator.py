@@ -79,7 +79,8 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, model:
             key = signing_key()
         except FileNotFoundError:
             # An unprovisioned installation can still run text tasks.
-            progress(f"{name} has no configured signing key. Worker lookups are disabled.")
+            progress(f"{name} is text-only because the orchestrator signing key is missing. "
+                     "Run ./restart_makita.sh to prepare worker identities and check OPA.")
             key = ec.generate_private_key(ec.SECP256R1())
             caps = []
         except (ValueError, TypeError, OSError):
@@ -87,6 +88,8 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, model:
         else:
             caps = select_capabilities(task, source_catalog(policy), partial(_ask_codex, model=model, api_key=api_key),
                                        deadline)
+            if not caps:
+                progress(f"{name} is text-only. No lookup capabilities were selected for this task.")
         if time.monotonic() >= deadline:
             raise A2AClientError("Worker deadline expired during capability selection.")
         worker_token = issue_token(key, policy.run_id, task, caps, expires_at_ns)

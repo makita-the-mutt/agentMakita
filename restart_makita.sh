@@ -54,6 +54,7 @@ Usage: ./restart_makita.sh [--local-planning | --public-planning]
        source ./restart_makita.sh [--local-planning | --public-planning]
 Start stopped components and restart running ones: LM Studio API, OPA, and both agentMakita user services.
 List running components and ask for confirmation before restarting them.
+Prepare worker keys, upgrade the legacy transient OPA service, and verify worker identities with OPA.
 Stream command output, the LM Studio server log, and the OPA and agentMakita service journals while the script runs.
 The default launch runs the public-planning orchestrator in the foreground on port 8766.
 It uses an exported CODEX_API_KEY or OPENAI_API_KEY, in that order, or prompts with input hidden.
@@ -128,7 +129,7 @@ wait_for() {
         fi
         sleep 1
     done
-    printf '%s is ready.\n' "$label"
+    printf '%s is responding.\n' "$label"
 }
 
 # Apply the unit action selected before confirmation.
@@ -173,14 +174,32 @@ start_makita_unit() {
     esac
 }
 
+# Only replace the exact transient command created by the pre-identity script.
+legacy_opa_pid() {
+    local pid
+    [[ $opa_unit == agentmakita-opa.service && -n $opa ]] || return 1
+    [[ $(systemctl --user show --property=Transient --value -- "$opa_unit") == yes ]] || return 1
+    pid=$(systemctl --user show --property=MainPID --value -- "$opa_unit") || return 1
+    [[ $pid =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef $opa ]] || return 1
+    cmp <(printf '%s\0' "$opa" "${opa_args[@]}") "/proc/$pid/cmdline" >/dev/null || return 1
+    printf '%s\n' "$pid"
+}
+
 opa_url="http://127.0.0.1:$opa_port/health"
-opa_state=$(systemctl --user show --property=LoadState --value -- "$opa_unit")
+opa=$(command -v opa || true)
+opa_args=(run --server --addr="127.0.0.1:$opa_port" --authorization=basic "$repo/policies")
+opa_state=$(systemctl --user show --property=LoadState --value -- "$opa_unit") || [[ $opa_state == not-found ]] || exit 1
+legacy_pid=
 if [[ $opa_state != loaded ]]; then
     if [[ $opa_state != not-found || $opa_unit != agentmakita-opa.service ]] || probe "$opa_url"; then
         printf 'OPA is not managed by %s. Set OPA_UNIT to its user service, or stop the foreground OPA instance first.\n' "$opa_unit" >&2
         exit 1
     fi
-    opa=$(command -v opa) || { printf 'Missing command: opa\n' >&2; exit 1; }
+    [[ -n $opa ]] || { printf 'Missing command: opa\n' >&2; exit 1; }
+else
+    legacy_pid=$(legacy_opa_pid) || legacy_pid=
+fi
+if [[ $opa_state == not-found || -n $legacy_pid ]]; then
     "$opa" check --strict "$repo/policies"
 fi
 
@@ -213,6 +232,13 @@ for i in "${!units[@]}"; do
     fi
 done
 for unit in "${managed_units[@]}"; do
+    if [[ $unit == "$opa_unit" && -n $legacy_pid ]]; then
+        restart_targets+=("$unit (recreate legacy transient unit with worker verification data)")
+        continue
+    fi
+    if [[ $unit == "$opa_unit" && $opa_state == not-found ]]; then
+        continue
+    fi
     active_state=$(systemctl --user show --property=ActiveState --value -- "$unit")
     case $active_state in
         active|reloading|refreshing|activating)
@@ -241,11 +267,9 @@ if (( ${#restart_targets[@]} )); then
     fi
 fi
 
-log_pids=()
-if [[ $opa_state != loaded ]]; then
-    verification=$(python3 -B "$repo/worker_identity.py")
-fi
+verification=$(python3 -B "$repo/worker_identity.py")
 
+log_pids=()
 journal_args=(--since "$(date '+%Y-%m-%d %H:%M:%S')" --no-pager --output=short-iso
               --user-unit="$opa_unit" --user-unit="${units[0]}" --user-unit="${units[1]}")
 
@@ -273,6 +297,28 @@ journalctl --follow --no-tail "${journal_args[@]}" </dev/null &
 log_pids+=("$!")
 "$lms" log stream --source server </dev/null &
 log_pids+=("$!")
+
+# Verify worker trust before interrupting listeners or the model server.
+if [[ -n $legacy_pid ]]; then
+    if [[ $(legacy_opa_pid) != "$legacy_pid" ]]; then
+        printf 'The OPA service changed since confirmation. Run the restart again.\n' >&2
+        exit 1
+    fi
+    systemctl --user stop -- "$opa_unit"
+fi
+if [[ $opa_state == loaded && -z $legacy_pid ]]; then
+    start_or_restart_unit "$opa_unit"
+else
+    printf '\n--- Starting %s (creating transient user unit) ---\n' "$opa_unit"
+    systemd-run --user --unit="$opa_unit" --collect --working-directory="$repo" \
+        "$opa" "${opa_args[@]}" "$verification"
+fi
+wait_for 'OPA health endpoint' "$opa_url"
+if ! python3 -B "$repo/worker_identity.py" --check-opa "$opa_port"; then
+    printf 'Restart aborted. Check that %s loads the current policies from %s and the public file %s.\n' \
+        "$opa_unit" "$repo/policies" "$verification" >&2
+    exit 1
+fi
 
 for i in "${!units[@]}"; do
     [[ -n ${existing_listener[i]} ]] || continue
@@ -306,15 +352,6 @@ if "$lm_running"; then
 fi
 timeout --kill-after=2s 30s "$lms" server start --port 1234
 wait_for 'LM Studio API' "$lm_url"
-
-if [[ $opa_state == loaded ]]; then
-    start_or_restart_unit "$opa_unit"
-else
-    printf '\n--- Starting %s (creating transient user unit) ---\n' "$opa_unit"
-    systemd-run --user --unit="$opa_unit" --collect --working-directory="$repo" \
-        "$opa" run --server --addr="127.0.0.1:$opa_port" --authorization=basic "$repo/policies" "$verification"
-fi
-wait_for OPA "$opa_url"
 
 failed=0
 for i in "${!units[@]}"; do

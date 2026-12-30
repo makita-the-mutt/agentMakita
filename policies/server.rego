@@ -6,7 +6,7 @@ import rego.v1
 # Deny requests that do not match an approved endpoint and method.
 default allow := false
 
-# Allow POST requests to evaluate the lookup, destination, and source catalog rules.
+# Allow POST requests for lookups, destinations, the source catalog and the identity probe.
 allow if {
     input.method == "POST"
     input.path in {
@@ -14,6 +14,7 @@ allow if {
         ["v1", "data", "makita", "allow_destinations"],
         ["v1", "data", "makita", "worker_allow"],
         ["v1", "data", "makita", "worker_allow_destinations"],
+        ["v1", "data", "makita", "worker_ready"],
         ["v1", "data", "makita", "sources"],
     }
 }

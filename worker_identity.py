@@ -1,5 +1,6 @@
-"""Issue and consume task identities. Run directly to prepare the local OPA verification key."""
+"""Prepare worker keys or check that local OPA trusts the worker signer."""
 
+import argparse
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
@@ -43,14 +44,16 @@ def signing_key(directory: Path = KEY_DIR) -> ec.EllipticCurvePrivateKey:
 def prepare_keys(directory: Path) -> Path:
     """Initialize once, keeping private material outside the data loaded by OPA."""
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    public = directory / "verification.json"
     try:
         key = signing_key(directory)
     except FileNotFoundError:
+        if public.exists():
+            raise ValueError("Worker signing key is missing for the existing verification data.")
         key = ec.generate_private_key(ec.SECP256R1())
         with os.fdopen(os.open(directory / "signing.pem", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
             out.write(key.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                         serialization.NoEncryption()))
-    public = directory / "verification.json"
     data = {"makita_worker_public_key": public_pem(key)}
     if public.exists():
         if json.loads(public.read_text()) != data:
@@ -124,5 +127,46 @@ class WorkerIdentity:
             return True
 
 
+def check_opa(port: int, key: ec.EllipticCurvePrivateKey) -> int:
+    """Exercise the worker verifier on loopback without requesting a lookup."""
+    from opa_broker import ActionError, policy_query
+
+    def probe(signer):
+        run_id = str(uuid4())
+        deadline = time.time_ns() + 10 * SECOND
+        token = issue_token(signer, run_id, "Startup check", [], deadline)
+        identity = WorkerIdentity.verify(token, public_pem(signer), run_id)
+        return {"role": "worker", "run_id": run_id, "invocation_id": identity.invocation_id,
+                "action_id": str(uuid4()), "expires_at_ns": deadline, "worker_token": token}
+
+    try:
+        signed = probe(key)
+        if policy_query(port, "worker_ready", signed) is not True:
+            raise ValueError("OPA did not accept the configured worker signer.")
+        if policy_query(port, "worker_ready", probe(ec.generate_private_key(ec.SECP256R1()))) is not False:
+            raise ValueError("OPA did not reject an untrusted worker signer.")
+        for rule in ("worker_allow", "worker_allow_destinations"):
+            if policy_query(port, rule, signed) is not False:
+                raise ValueError(f"Expected a denial from OPA's {rule} endpoint.")
+        catalog = policy_query(port, "sources", {"role": "worker"})
+        if not isinstance(catalog, dict):
+            raise ValueError("OPA returned an invalid worker catalog.")
+        return len(catalog)
+    except ActionError as error:
+        raise ValueError(str(error)) from None
+
+
 if __name__ == "__main__":
-    print(prepare_keys(KEY_DIR))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-opa", type=int, metavar="PORT")
+    args = parser.parse_args()
+    try:
+        if args.check_opa is None:
+            print(prepare_keys(KEY_DIR))
+        else:
+            count = check_opa(args.check_opa, signing_key())
+            print(f"OPA verified the worker signer. Available worker capabilities: {count}.")
+            if not count:
+                print("Workers are text-only because OPA lists no worker capabilities.")
+    except (ValueError, OSError, TypeError) as error:
+        parser.exit(1, f"Worker identity check failed: {error}\n")

@@ -40,11 +40,26 @@ class RestartTests(unittest.TestCase):
         for name in ("restart_makita.sh", "restart_listener.py"):
             shutil.copy(REPO / name, self.repo / name)
         (self.repo / "orchestrator.py").write_text(LISTENER)
+        (self.repo / "worker_identity.py").write_text("""\
+import os, sys
+from pathlib import Path
+with open(os.environ["ACTIONS"], "a") as output:
+    print("identity", *sys.argv[1:], file=output)
+if len(sys.argv) == 1:
+    print(Path.cwd() / "verification.json")
+elif Path("reject").exists():
+    sys.exit(1)
+""")
         self.bin = self.repo / "bin"
         self.bin.mkdir()
         # Each system-facing command is confined to this fixture.
         self.stub("systemctl", """
 case "$*" in
+    *LoadState*agentmakita-opa.service)
+        if [ -f absent ]; then echo not-found; exit 4; else echo loaded; fi ;;
+    *Transient*) if [ -f transient ]; then echo yes; else echo no; fi ;;
+    *MainPID*agentmakita-opa.service) cat transient ;;
+    *ActiveState*agentmakita-opa.service) echo active ;;
     *LoadState*agentmakita-orchestrator.service)
         if [ "$MANAGED_PID" = 0 ]; then echo not-found; exit 4; else echo loaded; fi ;;
     *LoadState*) echo loaded ;;
@@ -53,9 +68,15 @@ case "$*" in
     *'stop -- agentmakita-orchestrator.service') kill "$MANAGED_PID" ;;
 esac
 """)
-        self.stub("curl", "exit 0")
-        for cmd in ("systemd-run", "journalctl", "lms"):
+        self.stub("curl", """
+case "$*" in
+    */health) if [ -f absent ]; then exit 1; fi ;;
+esac
+exit 0
+""")
+        for cmd in ("journalctl", "lms", "opa"):
             self.stub(cmd, "exit 0")
+        self.stub("systemd-run", 'if [ -f absent ]; then unlink absent; fi')
 
     def stub(self, command, body):
         path = self.bin / command
@@ -127,6 +148,7 @@ print("foreground exit")
         old, port = self.listener("orchestrator.py")
         cancelled, actions = self.restart(port, answer="n")
         self.assertIn("Restart cancelled", cancelled.stdout)
+        self.assertNotIn("identity", actions)
         self.assertNotIn("server stop", actions)
         self.assertIsNone(old.poll())
         result, actions = self.restart(port)
@@ -135,6 +157,54 @@ print("foreground exit")
         self.assertIn(f"\n{port}\n", result.stdout)
         self.assertIsNotNone(old.poll())
         self.assertNotIn("stop -- agentmakita-orchestrator.service", actions)
+
+    def test_new_unit_loads_public_file_and_checks_worker_identity(self):
+        (self.repo / "absent").touch()
+        _, port = self.listener("orchestrator.py")
+        result, actions = self.restart(port)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn(f"{self.repo}/policies {self.repo}/verification.json", actions)
+        self.assertIn("identity --check-opa 8181", actions)
+
+    def test_loaded_unit_checks_keys_and_aborts_before_other_restarts_on_failure(self):
+        (self.repo / "reject").touch()
+        old, port = self.listener("orchestrator.py")
+        result, actions = self.restart(port)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("verification.json", result.stdout)
+        restart = actions.index("restart -- agentmakita-opa.service")
+        self.assertLess(actions.index("identity\n"), restart)
+        self.assertLess(restart, actions.index("identity --check-opa 8181"))
+        self.assertNotIn("systemd-run", actions)
+        self.assertNotIn("server stop", actions)
+        self.assertIsNone(old.poll())
+
+    def test_only_exact_legacy_transient_command_is_recreated(self):
+        # A shell waiting on stdin gives /proc the old service argv without starting OPA.
+        opa = self.bin / "opa"
+        opa.unlink()
+        opa.symlink_to("/bin/sh")
+        (self.repo / "check").write_text("exit 0\n")
+        (self.repo / "run").write_text("echo ready; read line\n")
+        for extra in ([], ["--custom"]):
+            with self.subTest(extra=extra):
+                args = [opa, "run", "--server", "--addr=127.0.0.1:8181", "--authorization=basic",
+                        self.repo / "policies", *extra]
+                with subprocess.Popen(args, cwd=self.repo, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+                    self.assertEqual(proc.stdout.readline(), b"ready\n")
+                    (self.repo / "transient").write_text(str(proc.pid))
+                    _, port = self.listener("orchestrator.py")
+                    result, actions = self.restart(port)
+                    self.assertEqual(result.returncode, 0, result.stdout)
+                    self.assertIn("identity --check-opa 8181", actions)
+                    if extra:
+                        self.assertIn("restart -- agentmakita-opa.service", actions)
+                        self.assertNotIn("systemd-run", actions)
+                    else:
+                        self.assertIn("recreate legacy transient unit", result.stdout)
+                        self.assertIn("stop -- agentmakita-opa.service", actions)
+                        self.assertIn(f"{self.repo}/policies {self.repo}/verification.json", actions)
+                    (self.repo / "actions").unlink()
 
     def test_stops_owning_unit_before_foreground_launch(self):
         old, port = self.listener("orchestrator.py")
