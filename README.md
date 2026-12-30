@@ -6,7 +6,7 @@
 
 agentMakita is built for a problem that gets harder as you add agents: how do you let several agents tackle a task at once while keeping tight control over what each can do? The Codex-based orchestrator delegates independent subtasks to workers over Agent2Agent (A2A) so they can run in parallel. Open Policy Agent (OPA) authorizes each brokered public HTTPS request under its own short-lived, role-bound action identity. That check applies across the orchestrator, workers, standalone listener, and one-off command.
 
-- **Public mode (default).** The A2A text client sends the full prompt to hosted Codex for planning. Delegated workers use the same cloud model, and when they return findings, the orchestrator combines them locally in [LM Studio](https://lmstudio.ai/).
+- **Public mode (default).** The A2A text client sends the full prompt to hosted Codex for planning. Delegated workers use the same cloud model, and when they return findings, the orchestrator combines them locally in [LM Studio](https://lmstudio.ai/). Even when agents use cloud inference, OPA denies brokered public HTTPS lookups by default. You control which domains, URL paths, and query strings each agent role can access through the [OPA source catalog](#opa-authorization).
 - **Local planning mode (`--local-planning`).** All model inference is strictly local, including planning, worker execution, and final synthesis. Use this mode for private prompts. Public HTTPS lookups still require OPA authorization.
 
 - Use [weighted source selection](#weighted-source-selection) to give the planner a preferred order among sources that serve the same purpose.
