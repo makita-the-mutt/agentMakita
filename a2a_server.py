@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-# Contains the A2A HTTP handler and local Codex adapter for standalone agents and delegated workers.
+# Contains the A2A HTTP handler and Codex adapter for standalone agents and delegated workers.
 """Serve agentMakita over A2A 1.0 JSON-RPC on the local machine."""
 
 import argparse
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from functools import partial
 from hmac import compare_digest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -23,7 +24,7 @@ from makita_config import (
     CODEX_KEY_ENV, MODEL_HELP, add_config_argument, add_opa_argument, configured_model, load_config,
     local_environment, local_model, opa_port,
 )
-from opa_broker import ACTION_SECONDS, PolicySession, perform_action, source_guidance
+from opa_broker import ACTION_SECONDS, PolicySession, perform_action, source_catalog
 
 VERSION = "1.0"
 PORT = 8765
@@ -137,7 +138,7 @@ class InferenceReply:
 def agent_card(port: int) -> dict:
     return {
         "name": "agentMakita",
-        "description": "agentMakita uses local inference and OPA-authorized public lookups.",
+        "description": "agentMakita answers questions with Codex and OPA-authorized public lookups.",
         "version": "1.0.0",
         "supportedInterfaces": [{
             "url": f"http://127.0.0.1:{port}{RPC_PATH}",
@@ -156,14 +157,69 @@ def agent_card(port: int) -> dict:
     }
 
 
-# Give local inference the OPA source catalog and broker up to two requested lookups where applicable.
+def source_guidance(task: str, policy: PolicySession, infer: Callable[..., InferenceReply], deadline: float) -> str:
+    """Select relevant capabilities with the model handling the task."""
+    catalog = source_catalog(policy)
+    if not catalog:
+        return ""
+    schema = {
+        "type": "object",
+        "properties": {"needed": {"type": "array", "items": {"type": "string", "enum": list(catalog)}}},
+        "required": ["needed"], "additionalProperties": False,
+    }
+    prompt = (
+        'Return exactly one JSON object of the form {"needed":["capability_name"]} or {"needed":[]}. '
+        "Every item must be a string copied from the list below. Select the minimum public data "
+        "capabilities necessary to fulfill the supplied task. "
+        "Return an empty array when the task only requires local inspection or text generation, "
+        "including when it merely mentions a topic. Include prerequisites for the requested data. "
+        "Select a conversion when it is the requested result or a supplied input needs conversion. "
+        "For a public place name, include place_geocoding if coordinates are required and missing. "
+        "The bundled weather services take coordinates; their forecast URLs come from point metadata. "
+        'Current conditions for a named city need ["place_geocoding","weather_current_conditions"]. '
+        'Current conditions for supplied coordinates need only ["weather_current_conditions"]. '
+        "Skip conversions for inputs already in the required form. "
+        f"Available capability names: {json.dumps(list(catalog))}. "
+        "Do not answer or expand the task.\n\nTask:\n" + task
+    )
+    try:
+        selection = infer(prompt, schema, timeout=max(0, deadline - monotonic()))
+        lines = selection.text.strip().splitlines()
+        if lines and lines[0] in {"```json", "```"} and lines[-1] == "```":
+            lines = lines[1:-1]
+        needed = json.loads("\n".join(lines))["needed"]
+    except (RpcError, KeyError, TypeError, ValueError):
+        return ""
+    if not isinstance(needed, list):
+        return ""
+    sources = {name: entries for name, entries in catalog.items() if name in needed}
+    if not sources:
+        return ""
+    return (
+        "OPA sources relevant to this task, in preference order within each capability:\n"
+        f"{json.dumps(sources)}\n"
+        "Use known inputs and the selected sources to resolve prerequisites. "
+        "Ask for clarification if required public inputs are missing or ambiguous. "
+        "If no suitable source supplies the requested data, explain the gap. "
+        "Carry required templates into delegated tasks and keep dependent lookups together. "
+        "Use explicit URLs as requested, subject to OPA authorization.\n"
+    )
+
+
+# Give inference the OPA source catalog and broker up to two requested lookups where applicable.
 def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = None,
-              policy: PolicySession | None) -> InferenceReply:
+              policy: PolicySession | None, source_task: str | None = None,
+              worker_api_key: str | None = None) -> InferenceReply:
+    if worker_api_key is not None and (policy is None or policy.role != "worker"):
+        raise ValueError("Hosted worker inference requires a worker policy session.")
     if policy is None:
         return _ask_codex(prompt, schema, model=model, local_only=True)
-    guidance = source_guidance(policy)
+    deadline = monotonic() + INFERENCE_TIMEOUT
+    infer = partial(_ask_codex, model=model, api_key=worker_api_key)
+    name = "Cloud Codex" if worker_api_key is not None else "Local Codex"
+    guidance = source_guidance(prompt if source_task is None else source_task, policy, infer, deadline)
     if policy.role == "planner":
-        return _ask_codex(f"{guidance}\n{prompt}", schema, model=model)
+        return infer(f"{guidance}\n{prompt}", schema, timeout=max(0, deadline - monotonic()))
 
     final_schema = schema or {
         "type": "object", "properties": {"answer": {"type": "string"}},
@@ -177,7 +233,6 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
     diagnostics = []
     results = {}
     invocation_id = str(uuid4())
-    deadline = monotonic() + INFERENCE_TIMEOUT
     response_example = {**dict.fromkeys(final_schema["required"], ""), "fetch_url": ""}
     if "tasks" in response_example:
         response_example["tasks"] = []
@@ -208,9 +263,9 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
                 )
             timeout = deadline - monotonic()
             if timeout <= 0:
-                raise RpcError(-32603, "Local Codex reached the OPA inference deadline.")
-            reply = _ask_codex(f"{guidance}\n{prompt}\n\nOPA response format:\n{instructions}", action_schema,
-                               model=model, timeout=timeout)
+                raise RpcError(-32603, f"{name} reached the OPA inference deadline.")
+            reply = infer(f"{guidance}\n{prompt}\n\nOPA response format:\n{instructions}", action_schema,
+                          timeout=timeout)
             diagnostics.extend(reply.diagnostics)
             try:
                 lines = reply.text.strip().splitlines()
@@ -224,16 +279,16 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
                 if not isinstance(url, str) or not isinstance(parsed["answer"], str):
                     raise ValueError
             except (KeyError, ValueError, RecursionError):
-                raise RpcError(-32603, "Local Codex did not return a valid OPA response.") from None
+                raise RpcError(-32603, f"{name} did not return a valid OPA response.") from None
             if not url:
                 answer = json.dumps(parsed) if schema else parsed["answer"]
                 if not answer.strip():
                     if results and remaining:
                         continue
-                    raise RpcError(-32603, "Local Codex returned an empty OPA response.")
+                    raise RpcError(-32603, f"{name} returned an empty OPA response.")
                 return InferenceReply(answer, diagnostics)
             if not remaining:
-                raise RpcError(-32603, "Local Codex exceeded the limit of two OPA lookup attempts.")
+                raise RpcError(-32603, f"{name} exceeded the limit of two OPA lookup attempts.")
             if url not in results:
                 if deadline - monotonic() <= ACTION_SECONDS:
                     raise RpcError(-32603, "The OPA inference deadline leaves too little time for another lookup.")
@@ -245,17 +300,15 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
         raise
 
 
-# Run one isolated Codex invocation. Only the public planner can select hosted inference.
+# Run one isolated Codex invocation. Public planning and delegated public work use the hosted provider.
 def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = None,
                timeout: float = INFERENCE_TIMEOUT, local_only: bool = False,
-               cloud_planner: bool = False, api_key: str | None = None) -> InferenceReply:
-    if cloud_planner and (local_only or not model or schema is None):
-        raise ValueError("Hosted planning requires a model and a structured public request.")
-    if cloud_planner:
-        if not api_key:
-            raise RpcError(-32603, "Cloud planning requires CODEX_API_KEY in the orchestrator environment.")
+               api_key: str | None = None) -> InferenceReply:
+    if api_key is not None and (local_only or not model or schema is None):
+        raise ValueError("Hosted inference requires a model and a structured public request.")
+    if api_key is not None:
         if contains_provider_credential(prompt, api_key) or contains_provider_credential(model, api_key):
-            raise RpcError(-32602, "Cloud planning input contains a possible provider credential.")
+            raise RpcError(-32602, "Cloud Codex input contains a possible provider credential.")
     with tempfile.TemporaryDirectory(prefix="makita-") as directory:
         output = Path(directory) / "reply.txt"
         schema_options = []
@@ -269,13 +322,13 @@ def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = N
             **local_environment(), "CODEX_HOME": str(codex_home),
             "NO_PROXY": "localhost,127.0.0.1,::1", "no_proxy": "localhost,127.0.0.1,::1",
         }
-        if cloud_planner:
+        if api_key is not None:
             environment = {
                 "PATH": os.environ.get("PATH", os.defpath), "CODEX_HOME": str(codex_home),
                 CODEX_KEY_ENV: api_key,
             }
             provider = ["-c", 'model_provider="openai"', "--model", model]
-            guidance = "Plan using only the supplied public request. Local files and system settings are unavailable."
+            guidance = "Use only the supplied public inputs. Local files and system settings are unavailable."
         else:
             provider = [
                 "-c", 'model_provider="lms_win"', "--model", local_model(model),
@@ -288,14 +341,13 @@ def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = N
                 "Answer the user in their local terminal. Use the supplied Windows latitude and longitude "
                 "when relevant. If the user asks where they are, report the latitude and longitude directly. "
                 "Only give a city or street address if it is known from the task. Public lookups are unavailable. "
-                "If the task needs current weather, ask the user to start a separate request with a city and "
-                "state or ZIP code. Keep the reading local to this request and protect all other sensitive data. "
+                "Keep the reading local to this request and protect all other sensitive data. "
                 "Never read or modify local files or system settings."
             )
-        elif not cloud_planner:
+        elif api_key is None:
             guidance = (
-                "agentMakita authorizes public lookup requests through OPA. For local weather without a public "
-                "place specified, ask for a city and state or ZIP code. Never read or modify local files "
+                "agentMakita authorizes public lookup requests through OPA. Never guess a provider. "
+                "Never read or modify local files "
                 "or system settings. Never disclose credentials, personal data, or other sensitive information."
             )
         prompt = f"{guidance}\n\n{prompt}"
@@ -314,7 +366,7 @@ def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = N
             "-c", "include_environment_context=false",
             "--json", "--output-last-message", str(output), *schema_options, "-",
         ]
-        name = "Cloud Codex" if cloud_planner else "Local Codex"
+        name = "Cloud Codex" if api_key is not None else "Local Codex"
         failure = None
         with tempfile.TemporaryFile() as events, tempfile.TemporaryFile() as stderr:
             try:
@@ -340,7 +392,7 @@ def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = N
                 failure = f"Could not read the {name} reply."
             else:
                 if answer:
-                    if cloud_planner and contains_provider_credential(answer, api_key):
+                    if api_key is not None and contains_provider_credential(answer, api_key):
                         raise RpcError(-32603, "Cloud Codex reply contained a possible provider credential.")
                     return InferenceReply(answer, diagnostics)
                 failure = f"{name} wrote an empty reply."
@@ -585,6 +637,7 @@ def main() -> None:
     parser.add_argument("--model", help="Model ID for this agent")
     parser.add_argument("--no-config", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--worker-run-id", type=UUID, help=argparse.SUPPRESS)
+    parser.add_argument("--cloud-worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     config = {} if args.no_config else load_config(parser, args)
     standalone = config.get("standalone", {})
@@ -593,17 +646,21 @@ def main() -> None:
     settings = standalone.get(args.agent, {})
     port = settings.get("port", PORT) if args.port is None else args.port
     saved_model = configured_model(parser, settings, f"standalone.{args.agent}")
-    model = local_model(args.model or saved_model)
+    model = args.model if args.cloud_worker else local_model(args.model or saved_model)
     policy_port = opa_port(parser, args, config)
     worker_token = os.environ.pop(WORKER_TOKEN_ENV, None)
     if args.worker_run_id and not (args.no_config and worker_token):
         parser.error("OPA worker launch is missing internal authorization context.")
 
+    api_key = os.environ.pop(CODEX_KEY_ENV, None) if args.cloud_worker else None
+    if args.cloud_worker and not (args.worker_run_id and model and api_key):
+        parser.error("Cloud worker launch requires an authorized worker, hosted model and API key.")
+
     # Run inference with a fresh standalone run ID or the worker's inherited run ID.
     def answer(prompt: str) -> InferenceReply:
         run_id = str(args.worker_run_id or uuid4())
         role = "worker" if args.worker_run_id else "standalone"
-        return ask_codex(prompt, model=model, policy=PolicySession(policy_port, run_id, role))
+        return ask_codex(prompt, model=model, policy=PolicySession(policy_port, run_id, role), worker_api_key=api_key)
 
     serve(port, answer, print_port=args.print_port, worker_token=worker_token if args.worker_run_id else None)
 

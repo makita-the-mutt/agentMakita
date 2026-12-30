@@ -88,8 +88,7 @@ def read_windows_location() -> tuple[float, float]:
     if result.returncode == 2:
         raise LocationError("Windows denied location access. Check Windows Settings → Privacy & security → Location.")
     if result.returncode == 3:
-        raise LocationError("Windows location was enabled but did not get a fix within 30 seconds. "
-                            "For weather, enter a city and state or ZIP code instead.")
+        raise LocationError("Windows location was enabled but did not get a fix within 30 seconds.")
     if result.returncode == 4:
         raise LocationError("Windows reported that its location provider is disabled. "
                             "Check Windows Settings → Privacy & security → Location.")

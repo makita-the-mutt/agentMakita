@@ -13,8 +13,8 @@ class A2AClientError(Exception):
     pass
 
 
-# Read the local Agent Card and reject listeners that require cloud inference.
-def check_local_listener(port: int, *, public_planning: bool = False) -> None:
+# Resolve the requested route before sending any prompt. Standalone agents have no planner.
+def check_local_listener(port: int, *, public_planning: bool | None = False) -> bool:
     connection = HTTPConnection("127.0.0.1", port, timeout=5)
     try:
         connection.request("GET", CARD_PATH)
@@ -26,8 +26,12 @@ def check_local_listener(port: int, *, public_planning: bool = False) -> None:
         for extension in extensions:
             if extension.get("uri") == "urn:agentmakita:cloud-consent" and extension.get("required") is not False:
                 raise A2AClientError("This listener requires cloud inference. Restart it with the current agentMakita code.")
+        if public_planning is None:
+            public_planning = card.get("name") != "agentMakita"
         if public_planning and not any(extension.get("uri") == PUBLIC_PLANNING for extension in extensions):
-            raise A2AClientError("Cloud planning is unavailable on this listener.")
+            raise A2AClientError("Cloud planning is unavailable on this listener. "
+                                 "Use --local-planning or select a cloud-capable orchestrator.")
+        return public_planning
     except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
         raise A2AClientError(f"Could not check the listener's cloud routes ({error}).") from error
     finally:

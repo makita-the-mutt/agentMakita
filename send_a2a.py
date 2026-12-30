@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Contains the A2A command-line client. It sends text to a local listener and displays progress and replies.
-"""Send text to agentMakita as an A2A message and print its reply."""
+"""Send text to agentMakita. By default hosted Codex plans the entire message and runs its delegated tasks."""
 
 import argparse
 from contextlib import closing
@@ -23,7 +23,7 @@ def terminal_text(text: str) -> str:
 
 
 # Print streamed progress and return the final reply, with a fallback for listeners without streaming.
-def show_stream(port: int, prompt: str, *, public_planning: bool = False) -> str:
+def show_stream(port: int, prompt: str, *, public_planning: bool) -> str:
     with closing(stream_message(port, prompt, REQUEST_TIMEOUT, public_planning=public_planning)) as messages:
         for event in messages:
             if event.get("error", {}).get("code") == -32004:
@@ -53,8 +53,12 @@ def main() -> int:
     parser.add_argument("--port", type=int)
     parser.add_argument("--json", action="store_true", help="Print one non-streaming A2A response as JSON")
     parser.add_argument("--no-progress", action="store_true", help="Print only the final text answer")
-    parser.add_argument("--public-planning", action="store_true",
-                        help="Use hosted Codex for planning. The entire message must be public.")
+    planning = parser.add_mutually_exclusive_group()
+    planning.add_argument("--local-planning", dest="public_planning", action="store_false",
+                          help="Use local Codex for planning and workers. Use this for private messages.")
+    planning.add_argument("--public-planning", dest="public_planning", action="store_true",
+                          help="Use hosted Codex for planning and workers (default). Use only for public messages.")
+    parser.set_defaults(public_planning=None)
     args = parser.parse_args()
     if args.text is None and sys.stdin.isatty():
         parser.error("Provide text or pipe it into this command.")
@@ -66,15 +70,15 @@ def main() -> int:
         port = load_config(parser, args).get("orchestrator", {}).get("port", PORT)
 
     try:
-        check_local_listener(port, public_planning=args.public_planning)
+        public_planning = check_local_listener(port, public_planning=args.public_planning)
         if args.json:
-            reply = send_message(port, prompt, REQUEST_TIMEOUT, public_planning=args.public_planning)
+            reply = send_message(port, prompt, REQUEST_TIMEOUT, public_planning=public_planning)
             print(json.dumps(reply, indent=2, ensure_ascii=False))
             return int("error" in reply)
         if args.no_progress:
-            answer = reply_text(send_message(port, prompt, REQUEST_TIMEOUT, public_planning=args.public_planning))
+            answer = reply_text(send_message(port, prompt, REQUEST_TIMEOUT, public_planning=public_planning))
         else:
-            answer = show_stream(port, prompt, public_planning=args.public_planning)
+            answer = show_stream(port, prompt, public_planning=public_planning)
         print(terminal_text(answer))
     except KeyboardInterrupt:
         print("\nRequest cancelled.", file=sys.stderr)

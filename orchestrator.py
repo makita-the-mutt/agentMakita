@@ -32,6 +32,7 @@ from opa_broker import PolicySession
 AGENT_DIR = Path(__file__).resolve().parent
 PORT = 8766
 DEFAULT_MAX_WORKERS = 5
+DEFAULT_CLOUD_PLANNER_MODEL = "gpt-6.3-astra"
 STARTUP_TIMEOUT = 10
 WORKER_TIMEOUT = INFERENCE_TIMEOUT + 10
 STOP_TIMEOUT = 3
@@ -56,7 +57,7 @@ def orchestrator_card(port: int, *, public_planning: bool = False) -> dict:
     if public_planning:
         card["capabilities"]["extensions"] = [{
             "uri": PUBLIC_PLANNING,
-            "description": "Optional hosted Codex planning for explicitly public request text.",
+            "description": "Hosted Codex planning and delegated inference for public requests.",
             "required": False,
         }]
     card["skills"][0]["description"] = "Answer directly or coordinate tasks across local workers."
@@ -65,12 +66,16 @@ def orchestrator_card(port: int, *, public_planning: bool = False) -> dict:
 
 # Start a temporary local worker, send one A2A task, and shut down the worker afterward.
 def worker_task(name: str, task: str, progress: Callable[[str], None], *, model: str,
-                policy: PolicySession) -> dict:
+                policy: PolicySession, api_key: str | None = None) -> dict:
     try:
         command = [sys.executable, "-B", str(AGENT_DIR / "a2a_server.py"), "--no-config", "--port", "0", "--print-port",
                    f"--model={model}", "--opa-port", str(policy.port), "--worker-run-id", policy.run_id]
         worker_token = token_urlsafe()
         environment = {**local_environment(), WORKER_TOKEN_ENV: worker_token}
+        if api_key is not None:
+            command.append("--cloud-worker")
+            environment[CODEX_KEY_ENV] = api_key
+        provider = "cloud" if api_key is not None else "local"
         with tempfile.TemporaryFile() as stderr:
             process = subprocess.Popen(
                 command, stdout=subprocess.PIPE, stderr=stderr, start_new_session=True, env=environment,
@@ -94,7 +99,7 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, model:
                         raise A2AClientError("Worker reported an invalid startup port.") from None
                     if not 0 < port <= 65535:
                         raise A2AClientError("Worker reported an invalid startup port.")
-                progress(f"Sending to {name} (local, {model}) over A2A on port {port}:\n{task}")
+                progress(f"Sending to {name} ({provider}, {model}) over A2A on port {port}:\n{task}")
                 diagnostics = []
                 try:
                     reply = send_message(port, task, WORKER_TIMEOUT, worker_token=worker_token)
@@ -144,7 +149,7 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
     planning_scope = (
         "Include any supplied public lookup URL verbatim in the relevant worker task. "
         "Workers can request public HTTPS lookups through OPA. Local system inspection is unavailable, "
-        "including reading this machine's network settings. If the request requires local inspection, "
+        "including checking this computer's health or reading its network settings. If the request requires local inspection, "
         "explain that limitation in answer and leave tasks empty. "
     )
     planning_prompt = (
@@ -166,10 +171,11 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
     )
     if public_planning:
         # Limit the hosted invocation to the public message and static planning instructions.
-        planned = _ask_codex(planning_prompt, PLAN_SCHEMA, model=cloud_model, cloud_planner=True,
-                             api_key=cloud_api_key)
+        if not cloud_api_key:
+            raise RpcError(-32603, "Cloud planning requires CODEX_API_KEY in the orchestrator environment.")
+        planned = _ask_codex(planning_prompt, PLAN_SCHEMA, model=cloud_model, api_key=cloud_api_key)
     else:
-        planned = ask_codex(planning_prompt, PLAN_SCHEMA, model=active_model,
+        planned = ask_codex(planning_prompt, PLAN_SCHEMA, model=active_model, source_task=prompt,
                             policy=PolicySession(policy_port, run_id, "planner"))
     raw_plan = planned.text
     try:
@@ -201,7 +207,9 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
     progress(f"Starting {len(tasks)} agentMakita worker(s).")
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
         work = [pool.submit(worker_task, f"agentMakita worker {number}", task, progress,
-                            model=worker_model, policy=PolicySession(policy_port, run_id, "worker"))
+                            model=cloud_model if public_planning else worker_model,
+                            api_key=cloud_api_key if public_planning else None,
+                            policy=PolicySession(policy_port, run_id, "worker"))
                 for number, (task, worker_model) in enumerate(zip(tasks, workers), start=1)]
         results = [future.result() for future in work]
 
@@ -221,7 +229,7 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
             "or evidence gaps that matter to the answer. Do not invent HTTP statuses, tool calls, "
             f"or reasons for failures. {task_scope}\n\n"
             f"User request:\n{prompt}\n\nWorker results:\n{json.dumps(results, ensure_ascii=False)}",
-            policy=PolicySession(policy_port, run_id, "synthesizer"),
+            policy=PolicySession(policy_port, run_id, "synthesizer"), source_task=prompt,
         )
     except RpcError as error:
         if diagnostics:
@@ -239,9 +247,10 @@ def main() -> None:
     parser.add_argument("--port", type=int)
     parser.add_argument("--max-workers", type=int)
     parser.add_argument("--model", help="Local synthesis model and default local planner model")
-    parser.add_argument("--worker-model", help="Default worker model ID")
+    parser.add_argument("--local-planning", action="store_true", help="Serve local planning only")
+    parser.add_argument("--worker-model", help="Default worker model ID for local planning")
     parser.add_argument("--worker", action="append", default=[], metavar="SLOT:MODEL",
-                        help="Override a numbered worker slot. Repeat for multiple slots.")
+                        help="Override a local worker slot. Repeat for multiple slots.")
     args = parser.parse_args()
     config = load_config(parser, args)
     settings = config.get("orchestrator", {})
@@ -252,10 +261,9 @@ def main() -> None:
     saved_model = configured_model(parser, settings, "orchestrator")
     model = local_model(args.model or saved_model)
     planner = settings.get("planner", {})
-    cloud_planning = planner.get("mode") == "cloud"
-    if cloud_planning and "model" not in planner:
-        parser.error("orchestrator.planner.model is required when planner mode is cloud.")
-    planner_model = planner.get("model")
+    # A model-only planner table in older configurations names an LM Studio model.
+    planner_is_local = planner.get("mode", "local" if "model" in planner else "cloud") == "local"
+    cloud_planning = not (args.local_planning or planner_is_local)
 
     worker_settings = config.get("workers", {})
     defaults = worker_settings.get("defaults", {})
@@ -278,8 +286,8 @@ def main() -> None:
         saved_slot_model = configured_model(parser, slots.get(str(slot), {}), f"workers.slots.{slot}")
         workers.append(worker_overrides.get(slot) or saved_slot_model or default_model)
     run = partial(orchestrate, model=model, workers=workers, policy_port=opa_port(parser, args, config),
-                  planner_model=None if cloud_planning else planner_model,
-                  cloud_model=planner_model.strip() if cloud_planning else None,
+                  planner_model=planner.get("model") if planner_is_local else None,
+                  cloud_model=planner.get("model", DEFAULT_CLOUD_PLANNER_MODEL).strip() if cloud_planning else None,
                   cloud_api_key=cloud_api_key if cloud_planning else None)
     serve(
         port,

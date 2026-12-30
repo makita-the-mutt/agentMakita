@@ -12,13 +12,16 @@ port = 8766
 max_workers = 5
 # model = "<LM Studio model ID>"
 
-# Optional separate planner configuration.
+# Public planning and its delegated workers use the same hosted model (default gpt-6.3-astra).
+# Hosted inference requires CODEX_API_KEY.
+# Use send_a2a.py --local-planning for local planning and local workers.
+# To configure a local-only listener, uncomment the table below.
 # [orchestrator.planner]
 # mode = "local"
 # model = "<LM Studio model ID>"
 # For hosted Codex, use mode = "cloud" and model = "gpt-6.3-astra".
-# Cloud requests require CODEX_API_KEY and send_a2a.py --public-planning.
 
+# Worker model settings below apply to local planning.
 [workers.defaults]
 # model = "<LM Studio model ID>"
 

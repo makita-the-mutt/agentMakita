@@ -10,7 +10,7 @@
       "roles": ["worker", "standalone"],
       "capability": "place_geocoding",
       "weight": 100,
-      "notes": "Use only the public place name and any supplied region or country qualifier, for example Newark%2C%20NJ or S%C3%A3o%20Paulo%2C%20Brazil. Verify the returned name, region and country. Ask for clarification if the intended place is unclear. Pass the matching latitude and longitude into the next lookup."
+      "notes": "Use only the public place name and any supplied region or country qualifier, for example Newark%2C%20NJ or S%C3%A3o%20Paulo%2C%20Brazil. Verify the returned name, region and country. Ask for clarification if the intended place is unclear. Return the matching latitude and longitude."
     },
     "open_meteo_current": {
       "host": "api.open-meteo.com",
@@ -20,7 +20,7 @@
       "roles": ["worker", "standalone"],
       "capability": "weather_current_conditions",
       "weight": 100,
-      "notes": "Global modeled current conditions. Use user-supplied coordinates or call the place geocoder first in the same worker. Use decimal degrees and round to six decimal places if needed. Report the returned local time and units, label the conditions as model estimates, and cite Open-Meteo."
+      "notes": "Global modeled current conditions. Requires latitude and longitude. Use decimal degrees and round to six decimal places if needed. For measured observations use a station observation source. Report the returned local time and units, label modeled conditions as estimates, and cite Open-Meteo."
     },
     "nws_points": {
       "host": "api.weather.gov",

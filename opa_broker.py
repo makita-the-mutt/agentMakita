@@ -102,32 +102,14 @@ def authorize(port: int, action: dict, *, rule: str = "allow") -> None:
         raise ActionError("OPA denied this action.")
 
 
-# Format OPA's ranked source catalog for the current role and explain how to use it.
-def source_guidance(session: PolicySession) -> str:
+# Request only the catalog a role can use. The planner plans work for the worker role.
+def source_catalog(session: PolicySession) -> dict:
     role = "worker" if session.role == "planner" else session.role
     try:
         sources = policy_query(session.port, "sources", {"role": role})
     except ActionError:
-        sources = None
-    if not isinstance(sources, dict):
-        return ("OPA source preferences are unavailable. Do not guess a provider. "
-                "A URL supplied by the user still requires OPA authorization.\n")
-    return (
-        f"OPA source catalog for role {role}, grouped by capability (highest preference first):\n"
-        f"{json.dumps(sources)}\n"
-        "Match the required capability first and prefer the first source whose URL can be constructed "
-        "with known inputs or successful lookup results. Carry the selected URL templates and their "
-        "prerequisites into delegated lookup tasks. Keep dependent lookups together. "
-        "For current weather at a named place, use a matching current-conditions source. "
-        "If it needs coordinates and the user supplied a public place name, use the configured place geocoder "
-        "first, then use its coordinates in the current-weather URL. Delegate both steps to the same worker "
-        "instead of asking the user for coordinates the geocoder can supply. "
-        "Ask for clarification if the results do not identify the requested place. "
-        "Prefer station observations when available. Label modeled current conditions as estimates. "
-        "If the user specifically asks for measured observations, require a station observation source. "
-        "If there is no suitable configured source, explain the gap instead of guessing a provider. "
-        "Use explicit URLs supplied by the user as requested, subject to OPA authorization.\n"
-    )
+        return {}
+    return sources if isinstance(sources, dict) else {}
 
 
 # Check that a resolved address is suitable for a public HTTPS connection.

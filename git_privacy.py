@@ -22,6 +22,8 @@ PUBLIC_PATHS = {
     b"opa_broker.py", b"policies/makita.rego", b"policies/server.rego", b"policies/sources.json",
     b"restart_makita.sh", b"run_agent.py", b"send_a2a.py", b"smoke_a2a.py",
     b"tests/test_opa.py",
+    b"restart_listener.py",
+    b"tests/test_restart.py",
 }
 HOOKS = ("pre-commit", "commit-msg", "pre-push")
 MAX_BYTES = 512 * 1024

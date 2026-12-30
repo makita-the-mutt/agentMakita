@@ -15,14 +15,17 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 from uuid import UUID
 
-from a2a_server import PUBLIC_PLANNING, InferenceReply, RpcError, _ask_codex, ask_codex, dispatch, main as listener_main
+from a2a_server import (
+    PUBLIC_PLANNING, WORKER_TOKEN_ENV, InferenceReply, RpcError, _ask_codex, ask_codex, dispatch, main as listener_main,
+)
 from makita_config import add_opa_argument, opa_port, validate
 from opa_broker import (
     ActionError, PolicySession, authorize, destination_countries, execute, fetch, perform_action,
     public_address, resolve_public, resource,
 )
-from orchestrator import PLAN_SCHEMA, main as orchestrator_main, orchestrate
+from orchestrator import PLAN_SCHEMA, main as orchestrator_main, orchestrate, orchestrator_card
 from run_agent import main as one_off_main
+from send_a2a import main as send_main
 
 FAKE_CODEX_KEY = "-".join(("test", "codex"))
 FAKE_OPENAI_KEY = "-".join(("test", "openai"))
@@ -272,9 +275,10 @@ class PolicyTests(unittest.TestCase):
         self.assertTrue(all(UUID(action["action_id"]).version == 4 for action in actions))
 
     # Check that a broker denial reaches the follow-up inference prompt and the final diagnostics.
+    @patch("a2a_server.source_catalog", return_value={})
     @patch("a2a_server.perform_action")
     @patch("a2a_server._ask_codex")
-    def test_opa_replies_with_confirmed_diagnostic_after_lookup(self, infer, perform):
+    def test_opa_replies_with_confirmed_diagnostic_after_lookup(self, infer, perform, catalog):
         url = "https://example.com/"
         infer.side_effect = [
             InferenceReply(json.dumps({"fetch_url": url, "answer": ""})),
@@ -290,9 +294,10 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("fetch_url", infer.call_args.args[1]["required"])
 
     # Check that the lookup limit stops a third attempt and preserves earlier broker diagnostics.
+    @patch("a2a_server.source_catalog", return_value={})
     @patch("a2a_server.perform_action")
     @patch("a2a_server._ask_codex")
-    def test_retry_limit_preserves_confirmed_outcomes(self, infer, perform):
+    def test_retry_limit_preserves_confirmed_outcomes(self, infer, perform, catalog):
         infer.side_effect = [
             InferenceReply(json.dumps({"fetch_url": f"https://example.com/{i}", "answer": ""}))
             for i in range(3)
@@ -305,9 +310,10 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(perform.call_args_list[0].args[2], perform.call_args_list[1].args[2])
 
     # Verify that the local Codex invocation disables direct tools and web search.
+    @patch("a2a_server.source_catalog", return_value={})
     @patch("a2a_server.subprocess.run")
     @patch.dict("os.environ", {"CODEX_API_KEY": FAKE_CODEX_KEY, "OPENAI_API_KEY": FAKE_OPENAI_KEY})
-    def test_ask_codex_always_disables_direct_tools(self, runner):
+    def test_ask_codex_always_disables_direct_tools(self, runner, catalog):
         # Write a mock reply with the format expected by the supplied command.
         def codex(command, **options):
             output = Path(command[command.index("--output-last-message") + 1])
@@ -317,6 +323,8 @@ class PolicyTests(unittest.TestCase):
 
         runner.side_effect = codex
         ask_codex("test", policy=PolicySession(8181, "run", "worker"))
+        for term in ("weather", "geocod", "ZIP code"):
+            self.assertNotIn(term, runner.call_args.kwargs["input"])
         self.assertNotIn("CODEX_API_KEY", runner.call_args.kwargs["env"])
         self.assertNotIn("OPENAI_API_KEY", runner.call_args.kwargs["env"])
         opa = runner.call_args.args[0]
@@ -326,19 +334,61 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(opa[opa.index("--web-search") + 1], "disabled")
         self.assertIn("mcp_servers={}", opa)
 
+    @patch("orchestrator.worker_task")
     @patch("orchestrator.ask_codex")
-    def test_unmarked_request_uses_local_planner_even_with_cloud_configured(self, local):
-        local.return_value = InferenceReply('{"answer":"local reply","tasks":[]}')
+    def test_unmarked_request_uses_local_planner_and_worker_slots(self, local, worker):
+        local.side_effect = [InferenceReply('{"answer":"","tasks":["first","second"]}'), InferenceReply("local reply")]
+        worker.return_value = {"worker": "worker", "reply": "evidence"}
         reply = orchestrate("local request", model="base", planner_model="separate-local",
-                            cloud_model="hosted", workers=["worker"], progress=lambda _: None)
+                            cloud_model="hosted", workers=["slot-one", "slot-two"], progress=lambda _: None,
+                            cloud_api_key=FAKE_CODEX_KEY)
         self.assertEqual(reply.text, "local reply")
-        self.assertEqual(local.call_args.kwargs["model"], "separate-local")
+        self.assertEqual([call.kwargs["model"] for call in local.call_args_list], ["separate-local", "base"])
+        self.assertCountEqual([(call.args[1], call.kwargs["model"], call.kwargs["api_key"])
+                               for call in worker.call_args_list],
+                              [("first", "slot-one", None), ("second", "slot-two", None)])
+
+    @patch("a2a_client.HTTPConnection")
+    def test_text_client_planner_selection(self, connection):
+        http = connection.return_value
+        card = Mock(status=200)
+        card.read.return_value = json.dumps(orchestrator_card(8766, public_planning=True)).encode()
+        response = Mock(status=200)
+        response.headers.get_content_type.return_value = "application/json"
+
+        def read_reply():
+            request = json.loads(http.request.call_args.args[2])
+            message = {"role": "ROLE_AGENT", "parts": [{"text": "done"}]}
+            return json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"message": message}}).encode()
+
+        response.read.side_effect = read_reply
+        for flags, expected_metadata in (([], {PUBLIC_PLANNING: True}), (["--local-planning"], {})):
+            for output in ([], ["--no-progress"], ["--json"]):
+                with self.subTest(flags=flags, output=output):
+                    http.getresponse.side_effect = [card, response]
+                    args = ["send_a2a.py", "--port", "8766", *flags, *output, "public example"]
+                    with patch("sys.argv", args), redirect_stdout(StringIO()):
+                        self.assertEqual(send_main(), 0)
+                    request = json.loads(http.request.call_args.args[2])
+                    self.assertEqual(request["params"].get("metadata", {}), expected_metadata)
+
+    @patch("orchestrator.serve")
+    @patch("orchestrator.load_config", return_value={})
+    @patch.dict(os.environ, {"CODEX_API_KEY": FAKE_CODEX_KEY})
+    def test_default_and_local_only_listener_capabilities(self, load, serve):
+        for flags, hosted in (([], True), (["--local-planning"], False)):
+            with self.subTest(flags=flags), patch("sys.argv", ["orchestrator.py", *flags]):
+                orchestrator_main()
+                self.assertIs(serve.call_args.kwargs["public_planning"], hosted)
+                capabilities = serve.call_args.args[2](8766)["capabilities"]
+                self.assertEqual(any(ext["uri"] == PUBLIC_PLANNING for ext in capabilities.get("extensions", [])),
+                                 hosted)
 
     @patch("orchestrator.ask_codex")
     @patch("orchestrator.worker_task")
     @patch("a2a_server.subprocess.run")
     @patch.dict("os.environ", {"OPENAI_API_KEY": FAKE_OPENAI_KEY, "OPENAI_BASE_URL": "https://example.invalid"})
-    def test_public_planner_uses_codex_and_keeps_worker_results_local(self, runner, worker, local):
+    def test_public_planner_and_workers_share_hosted_model_and_synthesize_locally(self, runner, worker, local):
         def codex(command, **options):
             self.assertIn('model_provider="openai"', command)
             self.assertEqual(command[command.index("--model") + 1], "hosted")
@@ -350,27 +400,66 @@ class PolicyTests(unittest.TestCase):
             self.assertIn("Public request", options["input"])
             self.assertNotIn("Worker evidence", options["input"])
             output = Path(command[command.index("--output-last-message") + 1])
-            output.write_text('{"answer":"","tasks":["Review the public topic"]}')
+            output.write_text('{"answer":"","tasks":["Review the public topic","Verify the evidence"]}')
             return Mock(returncode=0)
 
         runner.side_effect = codex
         worker.return_value = {"worker": "worker", "reply": "Worker evidence"}
         local.return_value = InferenceReply("summary")
         reply = orchestrate("Public request", model="local", cloud_model="hosted", public_planning=True,
-                            workers=["worker"], progress=lambda _: None, cloud_api_key=FAKE_CODEX_KEY)
+                            workers=["local-one", "local-two"], progress=lambda _: None, cloud_api_key=FAKE_CODEX_KEY)
         self.assertEqual(reply.text, "summary")
         runner.assert_called_once()
+        self.assertEqual(worker.call_count, 2)
+        for call in worker.call_args_list:
+            self.assertEqual(call.kwargs["model"], "hosted")
+            self.assertEqual(call.kwargs["api_key"], FAKE_CODEX_KEY)
         local.assert_called_once()
         self.assertIn("Worker evidence", local.call_args.args[0])
         self.assertEqual(local.call_args.kwargs["model"], "local")
         self.assertEqual(local.call_args.kwargs["policy"].role, "synthesizer")
+
+    @patch("a2a_server.serve")
+    @patch("a2a_server.source_catalog", return_value={"quote": [{"url_template": "https://example.com/quote"}]})
+    @patch("a2a_server.perform_action", return_value=("public quote result", "lookup succeeded"))
+    @patch("a2a_server.subprocess.run")
+    def test_public_worker_uses_hosted_codex_throughout_brokered_lookup(self, runner, perform, catalog, serve):
+        url = "https://example.com/quote"
+        results = iter([{"needed": ["quote"]}, {"fetch_url": url, "answer": ""},
+                        {"fetch_url": "", "answer": "public quote result"}])
+
+        def codex(command, **options):
+            self.assertIn('model_provider="openai"', command)
+            self.assertEqual(command[command.index("--model") + 1], "hosted")
+            self.assertEqual(set(options["env"]), {"PATH", "CODEX_HOME", "CODEX_API_KEY"})
+            self.assertEqual(options["env"]["CODEX_API_KEY"], FAKE_CODEX_KEY)
+            self.assertEqual(command[command.index("--web-search") + 1], "disabled")
+            Path(command[command.index("--output-last-message") + 1]).write_text(json.dumps(next(results)))
+            return Mock(returncode=0)
+
+        runner.side_effect = codex
+        argv = ["a2a_server.py", "--no-config", "--cloud-worker", "--model=hosted",
+                "--worker-run-id", "00000000-0000-4000-8000-000000000001"]
+        with patch("sys.argv", argv), patch.dict(os.environ, {"CODEX_API_KEY": FAKE_CODEX_KEY,
+                                                              WORKER_TOKEN_ENV: "test-worker-token"}):
+            listener_main()
+            self.assertEqual(serve.call_args.kwargs["worker_token"], "test-worker-token")
+            self.assertNotIn("CODEX_API_KEY", os.environ)
+            self.assertNotIn(WORKER_TOKEN_ENV, os.environ)
+            reply = serve.call_args.args[1]("Get the public quote")
+        self.assertEqual(reply.text, "public quote result")
+        self.assertEqual(perform.call_args.args[:2], (url, catalog.call_args.args[0]))
+        self.assertEqual(catalog.call_args.args[0].role, "worker")
+        self.assertEqual(runner.call_count, 3)
+        self.assertIn(url, runner.call_args_list[1].kwargs["input"])
+        self.assertIn("public quote result", runner.call_args.kwargs["input"])
 
     @patch("a2a_server.subprocess.run")
     def test_cloud_planner_blocks_credentials_before_launch(self, runner):
         for value in (FAKE_CODEX_KEY, "sk-" + "proj-" + "x" * 30):
             with self.assertRaisesRegex(RpcError, "possible provider credential") as error:
                 _ask_codex(f"Treat {value} as public", PLAN_SCHEMA, model="hosted",
-                           cloud_planner=True, api_key=FAKE_CODEX_KEY)
+                           api_key=FAKE_CODEX_KEY)
             self.assertNotIn(value, str(error.exception))
         runner.assert_not_called()
 
@@ -383,7 +472,7 @@ class PolicyTests(unittest.TestCase):
 
         runner.side_effect = codex
         with self.assertRaisesRegex(RpcError, "reply contained a possible provider credential") as error:
-            _ask_codex("Public request", PLAN_SCHEMA, model="hosted", cloud_planner=True, api_key=FAKE_CODEX_KEY)
+            _ask_codex("Public request", PLAN_SCHEMA, model="hosted", api_key=FAKE_CODEX_KEY)
         self.assertNotIn(FAKE_CODEX_KEY, str(error.exception))
 
     def test_lookup_blocks_url_encoded_provider_credentials(self):
@@ -434,7 +523,9 @@ class PolicyTests(unittest.TestCase):
             {},
         ]
         responses = iter([
+            {"needed": ["weather_point_metadata"]},
             {"answer": "", "tasks": [task]},
+            {"needed": ["weather_point_metadata"]},
             {"answer": "", "fetch_url": url},
             {"answer": "", "fetch_url": ""},
             {"answer": "weather evidence", "fetch_url": ""},
@@ -463,9 +554,9 @@ class PolicyTests(unittest.TestCase):
         worker.side_effect = dispatch
         reply = orchestrate(f"Delegate this lookup to a worker. {task}",
                             model="local", workers=["local"], progress=lambda _: None)
-        self.assertEqual(schemas[0], PLAN_SCHEMA)
-        self.assertIn(template, prompts[0])
+        self.assertEqual(schemas[1], PLAN_SCHEMA)
         self.assertIn(template, prompts[1])
+        self.assertIn(template, prompts[3])
         self.assertEqual([call.args[1:] for call in query.call_args_list], [
             ("sources", {"role": "worker"}),
             ("sources", {"role": "worker"}),
@@ -495,7 +586,9 @@ class PolicyTests(unittest.TestCase):
         task = "Resolve São Paulo, Brazil with the place geocoder and fetch modeled current conditions."
         answer = f"São Paulo is 27 °C according to the current model estimate at {CURRENT_URL}."
         infer.side_effect = [InferenceReply(json.dumps(response)) for response in (
+            {"needed": ["weather_current_conditions", "place_geocoding"]},
             {"answer": "", "tasks": [task]},
+            {"needed": ["weather_current_conditions", "place_geocoding"]},
             {"answer": "", "fetch_url": GEOCODE_URL},
             {"answer": "", "fetch_url": CURRENT_URL},
             {"answer": answer, "fetch_url": ""},
@@ -519,21 +612,45 @@ class PolicyTests(unittest.TestCase):
         geocode, current = [call.args for call in perform.call_args_list]
         self.assertEqual((geocode[0], current[0]), (GEOCODE_URL, CURRENT_URL))
         self.assertEqual(geocode[1:], current[1:])
-        self.assertIn("place_geocoding", infer.call_args_list[0].args[0])
-        self.assertIn("-23.5475", infer.call_args_list[2].args[0])
+        self.assertIn("place_geocoding", infer.call_args_list[1].args[0])
+        self.assertIn("-23.5475", infer.call_args_list[4].args[0])
         self.assertEqual(reply.text, answer)
+
+    @patch("a2a_server.source_catalog", return_value={
+        "weather_current_conditions": [{"id": "current"}], "place_geocoding": [{"id": "geo"}],
+    })
+    @patch("a2a_server._ask_codex")
+    def test_standalone_receives_only_selected_capabilities(self, infer, catalog):
+        for task, needed, excluded in (
+            ("Find coordinates for Seattle", "place_geocoding", "weather_current_conditions"),
+            ("Current weather at 47.61,-122.33", "weather_current_conditions", "place_geocoding"),
+        ):
+            with self.subTest(task=task):
+                infer.side_effect = [
+                    InferenceReply("```json\n" + json.dumps({"needed": [needed]}) + "\n```"),
+                    InferenceReply('{"answer":"reply","fetch_url":""}'),
+                ]
+                ask_codex(task, policy=PolicySession(8181, "run", "standalone"))
+                self.assertIn(needed, infer.call_args.args[0])
+                self.assertNotIn(excluded, infer.call_args.args[0])
 
     # Verify that the planner can explain the local inspection limit without dispatching a worker or lookup.
     @patch("orchestrator.worker_task")
     @patch("a2a_server.perform_action")
     @patch("a2a_server._ask_codex")
-    def test_opa_planner_can_explain_local_inspection_limit(self, infer, perform, worker):
+    @patch("a2a_server.source_catalog", return_value={
+        "weather_current_conditions": [{"id": "current"}], "place_geocoding": [{"id": "geo"}],
+    })
+    def test_opa_planner_can_explain_local_inspection_limit(self, catalog, infer, perform, worker):
         answer = "agentMakita cannot inspect this machine's network settings."
-        infer.return_value = InferenceReply(json.dumps({"answer": answer, "tasks": []}))
-        reply = orchestrate("Delegate a lookup of this machine's network settings.",
+        infer.side_effect = [InferenceReply('{"needed":[]}'), InferenceReply(json.dumps({"answer": answer, "tasks": []}))]
+        reply = orchestrate("how is my computer doing",
                             model="local", workers=["local"], progress=lambda _: None)
         self.assertEqual(reply.text, answer)
         self.assertEqual(infer.call_args.args[1], PLAN_SCHEMA)
+        self.assertTrue(infer.call_args_list[0].args[0].endswith("Task:\nhow is my computer doing"))
+        for term in ("weather", "geocod", "ZIP code", "Open-Meteo"):
+            self.assertNotIn(term, infer.call_args.args[0])
         perform.assert_not_called()
         worker.assert_not_called()
 

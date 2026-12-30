@@ -9,8 +9,8 @@ Use the README’s architecture and A2A sections to orient yourself, then verify
 
 Choose a Mermaid sequence diagram for the life of a request or a flowchart for caller entry points and trust boundaries. Use the visualization skill when available and an interactive view would help the reader explore routing decisions. Use synthetic content in examples.
 
-- For planner routing, show local planning by default and hosted Codex planning only when an enabled listener receives an explicit public opt-in. Show the direct-answer branch when it matters. With delegation, the orchestrator starts temporary local workers and combines their results locally.
-- For data flow, label what crosses each relevant boundary, such as public request text, a structured plan, worker results, or a public HTTPS lookup. Keep worker results and delegated synthesis on the local side.
+- For planner routing, show hosted Codex planning as the text client default and local planning when the client passes `--local-planning`. The client marks hosted requests on the A2A wire. Show the direct-answer branch when it matters. With delegation, the orchestrator starts temporary worker processes on loopback. Public workers call the hosted planner model and local workers call LM Studio. The orchestrator combines their results locally.
+- For data flow, label what crosses each relevant boundary, such as public request text, a structured plan, worker results, or a public HTTPS lookup. For public workers, show their tasks, selected public source guidance, and brokered results crossing the hosted inference boundary. Show OPA authorization, lookup execution, and final synthesis on the local side.
 - For policy flow, show the broker’s OPA authorization before hostname resolution and destination authorization before connecting. Give denial its own outcome if lookup failure is part of the diagram.
 - For A2A protocol flow, distinguish Agent Card discovery from message delivery and show streamed progress separately from the final reply when streaming is the subject.
 
