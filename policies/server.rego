@@ -12,6 +12,8 @@ allow if {
     input.path in {
         ["v1", "data", "makita", "allow"],
         ["v1", "data", "makita", "allow_destinations"],
+        ["v1", "data", "makita", "worker_allow"],
+        ["v1", "data", "makita", "worker_allow_destinations"],
         ["v1", "data", "makita", "sources"],
     }
 }

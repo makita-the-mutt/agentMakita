@@ -7,16 +7,62 @@ import rego.v1
 default allow := false
 default allow_destinations := false
 
+# Dedicated endpoints make worker requests fail closed on pre-identity policy versions.
+default worker_allow := false
+default worker_allow_destinations := false
+
+worker_allow if {
+    input.role == "worker"
+    allow
+}
+
+worker_allow_destinations if {
+    input.role == "worker"
+    allow_destinations
+}
+
+identity_allowed(_) if {
+    input.role in {"standalone", "synthesizer"}
+    not "worker_token" in object.keys(input)
+}
+
+# The verification key comes only from local policy data. Check the signed nanosecond
+# deadline as well as the JWT NumericDate, which is rounded up to a whole second.
+identity_allowed(source) if {
+    input.role == "worker"
+    [true, _, claims] = io.jwt.decode_verify(input.worker_token, {
+        "cert": data.makita_worker_public_key,
+        "alg": "ES256",
+        "iss": "agentmakita:orchestrator",
+        "aud": "agentmakita:worker",
+        "time": time.now_ns(),
+    })
+    claims.role == input.role
+    claims.run_id == input.run_id
+    claims.invocation_id == input.invocation_id
+    claims.sub == sprintf("agentmakita:worker:%s:%s", [input.run_id, input.invocation_id])
+    is_string(input.action_id)
+    input.action_id != ""
+    is_number(claims.exp)
+    is_number(claims.expires_at_ns)
+    claims.expires_at_ns <= claims.exp * 1000000000
+    input.expires_at_ns <= claims.expires_at_ns
+    is_array(claims.caps)
+    source.capability in claims.caps
+}
+
 # Allow an unexpired HTTPS GET only when a configured source matches the role, host, path, and query.
 allow if {
     input.method == "GET"
     input.resource.scheme == "https"
+    is_number(input.expires_at_ns)
     input.expires_at_ns > time.now_ns()
     some source in data.makita_sources
     input.role in source.roles
     input.resource.host == source.host
     regex.match(source.path_pattern, input.resource.path)
     query_allowed(source)
+    identity_allowed(source)
 }
 
 # Permit the plain fetch tool when the URL has no query and the source expects none.

@@ -242,6 +242,10 @@ if (( ${#restart_targets[@]} )); then
 fi
 
 log_pids=()
+if [[ $opa_state != loaded ]]; then
+    verification=$(python3 -B "$repo/worker_identity.py")
+fi
+
 journal_args=(--since "$(date '+%Y-%m-%d %H:%M:%S')" --no-pager --output=short-iso
               --user-unit="$opa_unit" --user-unit="${units[0]}" --user-unit="${units[1]}")
 
@@ -308,7 +312,7 @@ if [[ $opa_state == loaded ]]; then
 else
     printf '\n--- Starting %s (creating transient user unit) ---\n' "$opa_unit"
     systemd-run --user --unit="$opa_unit" --collect --working-directory="$repo" \
-        "$opa" run --server --addr="127.0.0.1:$opa_port" --authorization=basic "$repo/policies"
+        "$opa" run --server --addr="127.0.0.1:$opa_port" --authorization=basic "$repo/policies" "$verification"
 fi
 wait_for OPA "$opa_url"
 

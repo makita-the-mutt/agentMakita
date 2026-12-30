@@ -10,13 +10,17 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 from uuid import UUID
 
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from worker_identity import SECOND, WorkerIdentity, issue_token, public_pem
 from a2a_server import (
-    PUBLIC_PLANNING, WORKER_TOKEN_ENV, InferenceReply, RpcError, _ask_codex, ask_codex, dispatch, main as listener_main,
+    PUBLIC_PLANNING, InferenceReply, RpcError, _ask_codex, ask_codex, dispatch, main as listener_main,
 )
 from makita_config import add_opa_argument, opa_port, validate
 from opa_broker import (
@@ -38,6 +42,23 @@ CURRENT_URL = (
 
 
 class PolicyTests(unittest.TestCase):
+    def worker_fixture(self, task="test", run_id="run"):
+        key = ec.generate_private_key(ec.SECP256R1())
+        caps = ["place_geocoding", "weather_current_conditions", "weather_point_metadata", "quote"]
+        token = issue_token(key, run_id, task, caps, time.time_ns() + 120 * SECOND)
+        return WorkerIdentity.verify(token, public_pem(key), run_id), public_pem(key)
+
+    def worker_policy(self, command):
+        identity, public_key = self.worker_fixture()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        data = Path(directory.name) / "verification.json"
+        data.write_text(json.dumps({"makita_worker_public_key": public_key}))
+        command.extend(["--data", str(data)])
+        return {"run_id": identity.run_id, "invocation_id": identity.invocation_id,
+                "worker_token": identity.token, "action_id": "lookup"}
+
+
     # Check OPA port defaults and overrides, including compatibility with legacy settings.
     def test_opa_is_always_configured(self):
         parser = argparse.ArgumentParser()
@@ -216,6 +237,7 @@ class PolicyTests(unittest.TestCase):
     def test_weather_policy_permits_only_configured_queries(self):
         command = ["opa", "eval", "--data", "policies", "--stdin-input", "--format", "raw",
                    "data.makita.allow_destinations"]
+        context = self.worker_policy(command)
         query = "fetch_public_url_with_query"
         plain = "fetch_public_url"
         for url, tool, role, countries, expected in [
@@ -235,6 +257,8 @@ class PolicyTests(unittest.TestCase):
                     "resource": resource(url), "tool": tool, "role": role, "method": "GET",
                     "destination_countries": countries, "expires_at_ns": time.time_ns() + 60_000_000_000,
                 }
+                if role == "worker":
+                    action.update(context)
                 result = subprocess.run(command, input=json.dumps(action), cwd=Path(__file__).resolve().parents[1],
                                         check=True, text=True, capture_output=True)
                 self.assertIs(json.loads(result.stdout), expected)
@@ -249,6 +273,7 @@ class PolicyTests(unittest.TestCase):
         }
         command = ["opa", "eval", "--data", "policies", "--stdin-input", "--format", "raw",
                    "data.makita.allow_destinations"]
+        action.update(self.worker_policy(command))
         for countries, expected in [
             (["US", "CA"], True), (["CN"], False), (["KP"], False),
             (["US", "RU"], False), (["US", None], False), ([], False), ("US", False),
@@ -263,9 +288,11 @@ class PolicyTests(unittest.TestCase):
     @patch("opa_broker.subprocess.run")
     def test_each_call_has_a_fresh_action_id_and_sanitized_diagnostic(self, runner):
         runner.return_value.stdout = '{"status":"succeeded", "text":"fixture response"}'
-        session = PolicySession(8181, "run", "worker")
+        identity, _ = self.worker_fixture()
+        self.assertTrue(identity.claim_task("test"))
+        session = PolicySession(8181, "run", "worker", identity)
         for _ in range(2):
-            output, note = perform_action("https://example.com/path", session, "invocation")
+            output, note = perform_action("https://example.com/path", session, identity.invocation_id)
             self.assertIn("fixture response", output)
             self.assertNotIn("fixture response", note)
             self.assertNotIn("example.com", note)
@@ -425,7 +452,7 @@ class PolicyTests(unittest.TestCase):
     @patch("a2a_server.subprocess.run")
     def test_public_worker_uses_hosted_codex_throughout_brokered_lookup(self, runner, perform, catalog, serve):
         url = "https://example.com/quote"
-        results = iter([{"needed": ["quote"]}, {"fetch_url": url, "answer": ""},
+        results = iter([{"fetch_url": url, "answer": ""},
                         {"fetch_url": "", "answer": "public quote result"}])
 
         def codex(command, **options):
@@ -440,18 +467,25 @@ class PolicyTests(unittest.TestCase):
         runner.side_effect = codex
         argv = ["a2a_server.py", "--no-config", "--cloud-worker", "--model=hosted",
                 "--worker-run-id", "00000000-0000-4000-8000-000000000001"]
-        with patch("sys.argv", argv), patch.dict(os.environ, {"CODEX_API_KEY": FAKE_CODEX_KEY,
-                                                              WORKER_TOKEN_ENV: "test-worker-token"}):
+        identity, public_key = self.worker_fixture("Get the public quote", argv[-1])
+        context = StringIO(json.dumps({"token": identity.token, "public_key": public_key}))
+        with patch("sys.argv", argv), patch("sys.stdin", context), patch.dict(os.environ, {"CODEX_API_KEY": FAKE_CODEX_KEY}):
             listener_main()
-            self.assertEqual(serve.call_args.kwargs["worker_token"], "test-worker-token")
+            self.assertTrue(serve.call_args.kwargs["worker_token"] == identity.token)
             self.assertNotIn("CODEX_API_KEY", os.environ)
-            self.assertNotIn(WORKER_TOKEN_ENV, os.environ)
-            reply = serve.call_args.args[1]("Get the public quote")
+            answer = serve.call_args.args[1]
+            with self.assertRaises(RpcError):
+                answer("Change the task")
+            reply = answer("Get the public quote")
+            with self.assertRaises(RpcError):
+                answer("Get the public quote")
+        self.assertEqual(perform.call_args.args[2], identity.invocation_id)
+        self.assertTrue(all(identity.token not in str(call) for call in runner.call_args_list))
         self.assertEqual(reply.text, "public quote result")
         self.assertEqual(perform.call_args.args[:2], (url, catalog.call_args.args[0]))
         self.assertEqual(catalog.call_args.args[0].role, "worker")
-        self.assertEqual(runner.call_count, 3)
-        self.assertIn(url, runner.call_args_list[1].kwargs["input"])
+        self.assertEqual(runner.call_count, 2)
+        self.assertIn(url, runner.call_args_list[0].kwargs["input"])
         self.assertIn("public quote result", runner.call_args.kwargs["input"])
 
     @patch("a2a_server.subprocess.run")

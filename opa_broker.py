@@ -18,6 +18,7 @@ from uuid import uuid4
 
 from git_privacy import RULES
 from makita_config import local_environment
+from worker_identity import SECOND, WorkerIdentity
 
 TOOL = "fetch_public_url"
 QUERY_TOOL = "fetch_public_url_with_query"
@@ -37,6 +38,7 @@ class PolicySession:
     port: int
     run_id: str
     role: str
+    identity: WorkerIdentity | None = None
 
 
 class ActionError(Exception):
@@ -92,9 +94,11 @@ def policy_query(port: int, rule: str, inputs: dict) -> object:
 
 # Require an explicit true decision from OPA before proceeding with the action.
 def authorize(port: int, action: dict, *, rule: str = "allow") -> None:
-    decision = policy_query(port, rule, action)
+    # An older policy must never silently accept a worker without checking the JWT.
+    endpoint = f"worker_{rule}" if action.get("role") == "worker" else rule
+    decision = policy_query(port, endpoint, action)
     if type(decision) is not bool:
-        raise ActionError(f"OPA did not return a boolean decision. Check that data.makita.{rule} is loaded.")
+        raise ActionError(f"OPA did not return a boolean decision. Check that data.makita.{endpoint} is loaded.")
     if not decision:
         if rule == "allow_destinations":
             raise ActionError("OPA denied the resolved destinations. A country is blocked or unknown, "
@@ -223,19 +227,30 @@ def perform_action(url: str, session: PolicySession, invocation_id: str) -> tupl
     action_id = str(uuid4())
     started = time.monotonic()
     try:
+        if session.role == "worker" or session.identity:
+            if (session.role != "worker" or not session.identity
+                    or not session.identity.claim_action(session.run_id, invocation_id, action_id)):
+                raise ActionError("Worker authorization is missing, expired or already used.")
+            if not session.identity.caps:
+                raise ActionError("No lookup capabilities were granted to this worker.")
         target = resource(url)
         # Use a distinct tool ID so policies predating query support reject these requests.
         action = {
             "action_id": action_id, "run_id": session.run_id, "invocation_id": invocation_id,
             "role": session.role, "tool": QUERY_TOOL if "query" in target else TOOL,
             "method": "GET", "resource": target,
-            "expires_at_ns": time.time_ns() + ACTION_SECONDS * 1_000_000_000,
+            "expires_at_ns": time.time_ns() + ACTION_SECONDS * SECOND,
         }
+        timeout = ACTION_SECONDS - (time.monotonic() - started)
+        if session.identity:
+            action["worker_token"] = session.identity.token
+            action["expires_at_ns"] = min(action["expires_at_ns"], session.identity.expires_at_ns)
+            timeout = min(timeout, session.identity.remaining())
         # Supervise the entire action, including OPA, DNS and reads, against one hard deadline.
         result = subprocess.run(
             [sys.executable, "-B", str(Path(__file__).resolve()), "--execute", str(session.port)],
             input=json.dumps(action), text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
-            timeout=ACTION_SECONDS - (time.monotonic() - started), env=local_environment(),
+            timeout=timeout, env=local_environment(),
         )
         result = json.loads(result.stdout)
     except ActionError as error:

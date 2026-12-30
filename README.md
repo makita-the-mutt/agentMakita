@@ -4,7 +4,9 @@
 
 > **Disclaimer** — This is my personal exploratory work and is not associated with my employer.
 
-agentMakita is built for a problem that gets harder as you add agents: how do you let several agents tackle a task at once while keeping tight control over what each can do? The Codex-based orchestrator delegates independent subtasks to workers over Agent2Agent (A2A) so they can run in parallel. Open Policy Agent (OPA) evaluates each brokered public HTTPS request against policy using the role assigned by agentMakita, the requested URL, the action deadline, and the resolved destination countries. That check applies across the orchestrator, workers, standalone listener, and one-off command.
+**Why agentMakita?** agentMakita focuses on **agentic security**. It lets you manage multiple agents running in parallel while enforcing limits on what each agent can do, which resources it can access, and how long its permissions last.
+
+agentMakita uses Codex to break a request into subtasks and delegate them to parallel workers over Agent2Agent (A2A). The orchestrator gives each worker a [short-lived, signed identity](#short-lived-worker-identities) that limits it to one task, a deadline, and selected capabilities. Before a worker can fetch public data, [Open Policy Agent (OPA)](#opa-authorization) verifies the identity and checks the URL against your policies. After DNS resolution, OPA repeats those checks and verifies that every destination country is allowed before the broker connects.
 
 - **Public mode (default).** The A2A text client sends the full prompt to hosted Codex for planning. Delegated workers use the same cloud model, and when they return findings, the orchestrator combines them locally in [LM Studio](https://lmstudio.ai/). Even when agents use cloud inference, OPA denies brokered public HTTPS lookups by default. You control which domains, URL paths, and query strings each agent role can access through the [OPA source catalog](#opa-authorization).
 - **Local planning mode (`--local-planning`).** All model inference is strictly local, including planning, worker execution, and final synthesis. Use this mode for private prompts. Public HTTPS lookups still require OPA authorization.
@@ -15,6 +17,8 @@ agentMakita is built for a problem that gets harder as you add agents: how do yo
 ## Table of contents
 
 - [Workflow and architecture](#workflow-and-architecture)
+  - [How a worker gets its identity](#how-a-worker-gets-its-identity)
+  - [How OPA authorizes a lookup](#how-opa-authorizes-a-lookup)
   - [Request flows](#request-flows)
 - [Getting started](#getting-started)
   - [Dependencies](#dependencies)
@@ -31,6 +35,7 @@ agentMakita is built for a problem that gets harder as you add agents: how do yo
   - [Device location](#device-location)
 - [Permissions and sensitive data](#permissions-and-sensitive-data)
   - [OPA authorization](#opa-authorization)
+    - [Short-lived worker identities](#short-lived-worker-identities)
     - [Weighted source selection](#weighted-source-selection)
     - [Change and test a source permission](#change-and-test-a-source-permission)
     - [Outbound country blocking](#outbound-country-blocking)
@@ -42,54 +47,87 @@ agentMakita is built for a problem that gets harder as you add agents: how do yo
 
 ## Workflow and architecture
 
-The agents and Codex CLI run on your computer, and A2A messages travel over loopback. agentMakita brokers public lookups for every entry point and checks OPA before each outbound request.
+### How a worker gets its identity
+
+The client, orchestrator, workers, broker, and OPA run on your computer. A2A messages travel over loopback. The default route uses hosted Codex for planning, capability selection, and worker inference. With `--local-planning`, those calls go to LM Studio. Final synthesis always runs locally.
 
 ```mermaid
 ---
 config:
-  theme: base
-  themeVariables:
-    fontSize: "18px"
-  flowchart:
-    nodeSpacing: 18
-    rankSpacing: 24
+  sequence:
+    mirrorActors: false
+    actorMargin: 28
+    messageMargin: 22
 ---
-flowchart LR
-    subgraph computer["Your computer"]
-        terminal["Terminal"]
-        sender["Text-to-A2A client<br/>send_a2a.py"]
-        orchestrator["Orchestrator agent<br/>orchestrator.py · :8766"]
-        workers["Worker agents<br/>a2a_server.py · up to 5 by default"]
-        standalone["Standalone agent<br/>a2a_server.py · :8765"]
-        launcher["One-off launcher<br/>run_agent.py"]
-        codex["Local Codex CLI"]
-        broker["agentMakita action broker<br/>Per-request policy checks"]
-        opa["Open Policy Agent · 127.0.0.1:8181<br/>Rego allow or deny decision"]
+sequenceDiagram
+    participant C as A2A client
+    participant O as Orchestrator
+    participant M as Codex model
+    participant W as Worker
+    participant P as Broker + OPA
 
-        subgraph lmstudio["LM Studio"]
-            inference["localhost:1234/v1<br/>Configured local model"]
-        end
-
-        terminal <-->|"1. Prompt<br/>8. Output"| sender
-        sender <-->|"2. Agent Card and request<br/>8. Progress and reply"| orchestrator
-        orchestrator <-->|"4. A2A subtasks<br/>6. A2A findings"| workers
-        orchestrator <-->|"3. Local plan if requested<br/>7. Synthesize"| codex
-        workers <-->|"5. Local worker inference"| codex
-        codex <-->|"Local inference"| inference
-
-        sender <--> standalone
-        standalone <--> codex
-        terminal <--> launcher
-        launcher <--> codex
-        codex -->|"Structured lookup request"| broker
-        broker <-->|"Evaluate each action"| opa
+    C->>O: Check Agent Card
+    C->>O: Prompt and mode
+    O->>M: Plan the request
+    M-->>O: Independent subtasks
+    O-->>C: Stream progress
+    Note over O,P: Each subtask runs in parallel with its own 180-second budget
+    O->>P: Request worker source catalog
+    P-->>O: Sources grouped by capability
+    O->>M: Task and available<br/>capabilities
+    M-->>O: Selected capabilities
+    O->>O: Sign a short-lived JWT
+    Note over O,W: Worker role, run and invocation IDs,<br/>task hash, capabilities and deadline
+    O->>W: Start worker with JWT and public key via pipe
+    O->>W: A2A task with bearer JWT
+    W->>W: Verify signature, deadline<br/>and task hash. Admit once.
+    W->>M: Task and selected<br/>source guidance
+    opt Public lookup requested
+        M-->>W: Proposed URL
+        W->>P: URL, JWT and action ID
+        P-->>W: Public data or denial
+        W->>M: Lookup result or failure
     end
-
-    orchestrator <-->|"3. Default plan"| hosted["Hosted Codex"]
-    workers <-->|"5. Default worker inference"| hosted
-    public_web["Public web"]
-    broker -->|"Approved HTTPS GET"| public_web
+    M-->>W: Findings
+    W-->>O: Return findings over A2A
+    O->>O: Stop this worker
+    O->>M: Combine findings<br/>locally in LM Studio
+    M-->>O: Final answer
+    O-->>C: Deliver final answer
 ```
+
+The signing key stays with the orchestrator. Model calls receive neither the key nor the JWT. A direct answer skips worker creation and synthesis.
+
+### How OPA authorizes a lookup
+
+The local broker checks each proposed URL against [the Rego policy](policies/makita.rego) and [source catalog](policies/sources.json). Each attempt has up to 12 seconds and must finish before the worker identity expires. A denial, timeout, or missing decision stops the lookup.
+
+```mermaid
+---
+config:
+  flowchart:
+    wrappingWidth: 390
+    rankSpacing: 32
+---
+flowchart TD
+    worker["Worker receives a proposed URL"] --> action["Check deadline and record a fresh action ID<br/>At most two attempts per invocation"]
+    action -->|"JWT, IDs, URL and deadline"| first["1. OPA before DNS<br/>worker_allow<br/>Verify JWT with the configured public key<br/>Check role, IDs, expiry and signed capability<br/>Match HTTPS GET, host, path and query"]
+    first -->|Allow| dns["Broker resolves public IP addresses<br/>and maps each to a country using local GeoIP"]
+    dns --> second["2. OPA before connection<br/>worker_allow_destinations<br/>Repeat the identity and URL checks<br/>Require every country to be known and allowed"]
+    second -->|Allow| fetch["Broker sends HTTPS GET to an approved IP<br/>The JWT stays local"]
+    first -->|Deny| blocked["Stop and report failure<br/>No HTTPS request"]
+    second -->|Deny| blocked
+    fetch --> result["Return public data to the worker"]
+
+    classDef policy fill:#e8f0ff,stroke:#37599b,color:#142c55,stroke-width:2px
+    classDef deny fill:#ffefed,stroke:#b74236,color:#76231a
+    classDef success fill:#e4f6ed,stroke:#257a51,color:#16472f
+    class first,second policy
+    class blocked deny
+    class fetch,result success
+```
+
+The worker rejects repeated task submissions and duplicate action IDs in memory. OPA checks each request independently. The standalone listener and one-off command use the same two policy stages under the `standalone` role without a worker JWT.
 
 ### Request flows
 
@@ -98,8 +136,8 @@ flowchart LR
 | 1 | Terminal → Text client | You enter or pipe in a prompt. |
 | 2 | Text client ↔ Orchestrator | The client checks the Agent Card and sends the A2A request. |
 | 3 | Orchestrator ↔ Codex | Codex plans two or more independent worker tasks by default, up to `max_workers`. If the limit is one, it plans one task. If you ask to skip delegation, it answers directly and skips to step 8. |
-| 4 | Orchestrator → Workers | The orchestrator starts workers on demand and sends each an A2A subtask. |
-| 5 | Workers ↔ Codex | Each worker uses the hosted planner model for public planning or its configured local model for local planning. |
+| 4 | Orchestrator → Workers | The orchestrator selects capabilities, signs a one-task identity, and starts a fresh worker for each A2A subtask. |
+| 5 | Workers ↔ Codex | Each worker verifies its task, uses the selected model, and sends any proposed lookup through the local broker and OPA. |
 | 6 | Workers → Orchestrator | Workers return findings over A2A. The orchestrator stops each worker as it finishes. |
 | 7 | Orchestrator ↔ Codex | Codex combines the worker findings into a final answer. |
 | 8 | Orchestrator → Text client → Terminal | The client shows progress as work happens, including the workers called, subtasks sent, and findings returned. It prints the final answer when the run finishes. |
@@ -163,6 +201,7 @@ If you set `MAKITA_PORT` for the restart script, use that value with `--port`. P
 | Dependency | Used for |
 | --- | --- |
 | Python 3.11+ with SSL and `tomllib` | The CLI, orchestrator, A2A client and listeners, broker, and tests. A2A uses the Python standard library. [Python downloads](https://www.python.org/downloads/) |
+| `PyJWT[crypto]>=2` | Signs and verifies delegated worker identities. The installer offers `python3-jwt` and `python3-cryptography` for system Python or the PyJWT crypto extra in a virtual environment. |
 | Codex CLI | Local inference through `codex exec`. The standalone CLI installation is sufficient for this workflow. [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) |
 | LM Studio desktop or the headless llmster runtime | The local Responses API at `127.0.0.1:1234`. Use a downloaded model that supports structured JSON through that API. agentMakita defaults to `openai/gpt-oss-20b`. Choose a model that fits your hardware and storage. [Codex integration](https://lmstudio.ai/docs/integrations/codex) · [Headless setup](https://lmstudio.ai/docs/developer/core/headless) |
 | Open Policy Agent 1.x | Evaluates the bundled Rego policies for source selection and authorizing brokered requests. It listens on `127.0.0.1:8181` by default. [OPA installation](https://www.openpolicyagent.org/docs#running-opa) |
@@ -226,6 +265,8 @@ source ./restart_makita.sh
 The script checks `CODEX_API_KEY` first, then `OPENAI_API_KEY`. If either contains a nonblank key, it skips the prompt. Otherwise, paste the key at the hidden prompt and press Enter. When sourced in Bash, the script exports a newly entered key as both variables. Later restarts in the same shell reuse the key. The exports last until you close that shell or run `unset CODEX_API_KEY OPENAI_API_KEY`. For a single launch, run `./restart_makita.sh`, which keeps a newly entered key scoped to that launch.
 
 After obtaining the key, the script checks LM Studio, OPA, and both agentMakita listeners and asks before restarting running components. If this checkout’s orchestrator already owns port `8766`, confirming the restart replaces it on the same port. This works for a foreground run and for the agentMakita user service. Leave Terminal 1 open while using the foreground orchestrator.
+
+When creating a new OPA unit, the script prepares the worker signing key and loads the public verification data. If you already run an OPA unit, follow the [OPA upgrade instructions](#start-opa) to enable signed worker lookups.
 
 **Terminal 2 — Send a public request**
 
@@ -297,8 +338,13 @@ From the repository root, run the following commands in a separate terminal. Kee
 
 ```bash
 opa check --strict policies
-opa run --server --addr=127.0.0.1:8181 --authorization=basic policies
+verification=$(python3 -B worker_identity.py) &&
+  opa run --server --addr=127.0.0.1:8181 --authorization=basic policies "$verification"
 ```
+
+Run the key helper as the orchestrator user. It creates or reuses a P-256 signing key in `~/.local/share/agentmakita/identity/signing.pem` (mode `0600`) and prints the path to `verification.json`. Pass only that public JSON file alongside the policies to OPA. Never load the identity directory or private key into OPA.
+
+**Upgrading an existing OPA unit** requires running `python3 -B worker_identity.py` once, adding the printed absolute path as a data file alongside the updated policies in the OPA launch command, and reloading the service. The restart script preserves existing unit definitions. Without a signing key, workers receive temporary identities with no lookup permissions. Missing verification data or an older policy also blocks worker lookups.
 
 #### Start agentMakita
 
@@ -403,11 +449,19 @@ OPA denies brokered requests by default. The current source catalog grants the f
 
 For example, when you run `python3 -B send_a2a.py 'What is the price of Amazon stock?'`, a worker can request either listed AMZN API URL. The public webpages `www.cnbc.com/quotes/AMZN` and `finance.yahoo.com/quote/AMZN/` fail the source check because their hosts and paths have no matching entry. Even an approved API URL must pass the destination-country check before the broker fetches the quote.
 
-All public HTTPS lookups go through agentMakita’s OPA broker. The A2A client sends the prompt and the planner assigns lookups to workers. A worker, synthesizer, standalone listener, or one-off invocation can propose up to two distinct URLs. agentMakita requires an explicit Boolean `true` from `POST /v1/data/makita/allow` on the loopback OPA listener before resolving the hostname. It then requires the same approval from `POST /v1/data/makita/allow_destinations` before connecting. A denial, malformed response, timeout, or unavailable OPA blocks the fetch. Text-only answers can still run because they make no brokered requests. Use `--opa-port PORT` or `[a2a].opa_port` if OPA uses a different loopback port.
+All public HTTPS lookups go through agentMakita’s OPA broker. The A2A client sends the prompt and the planner assigns lookups to workers. A worker, synthesizer, standalone listener, or one-off invocation can propose up to two distinct URLs. For workers the broker requires an explicit Boolean `true` from `POST /v1/data/makita/worker_allow` before resolving the hostname and from `POST /v1/data/makita/worker_allow_destinations` before connecting. Other roles use `allow` and `allow_destinations` on the same loopback listener. A denial, malformed response, timeout, or unavailable OPA blocks the fetch. Text-only answers can still run because they make no brokered requests. Use `--opa-port PORT` or `[a2a].opa_port` if OPA uses a different loopback port.
 
 OPA receives `run_id`, `invocation_id`, `action_id`, `role` (`worker`, `synthesizer`, or `standalone`), `tool`, `method` (`GET`), `resource` (`scheme`, `host`, `path`, and `query` when present), and `expires_at_ns`. Plain URLs use `fetch_public_url`. URLs with query strings use `fetch_public_url_with_query`. agentMakita shares a run ID across stages of a request, generates a fresh action ID for each attempted lookup, and reports the ID and outcome in diagnostics. The listener and OPA endpoint assume trusted local operators.
 
 The broker supports public HTTPS GET on port 443 and returns up to 64 KiB of text or JSON. It verifies TLS and rejects nonpublic addresses, redirects, URL credentials, and fragments. OPA denies query strings unless the matching source explicitly permits them. The decision and fetch share a 12-second deadline.
+
+#### Short-lived worker identities
+
+Before launching each worker, the orchestrator signs an ES256 JWT with subject `agentmakita:worker:<run_id>:<invocation_id>`, role `worker`, both IDs, a SHA-256 digest of the task text and the selected capabilities (`caps`). The 180-second worker budget starts before capability selection. The signed `expires_at_ns` enforces the exact deadline even though JWT `exp` rounds up to seconds. Each lookup has at most 12 seconds and must finish within that budget. OPA verifies the signature, issuer, audience, scope and deadline at both authorization stages.
+
+The worker receives its JWT and public key through a startup pipe. The JWT also travels in the loopback A2A authorization header, broker stdin and local OPA input (`worker_token`). Keep OPA input logging and tracing disabled or redact this field. The JWT stays out of model prompts, command arguments, environment variables and progress messages.
+
+Each worker admits its assigned task once and tracks up to two distinct action IDs in memory for that invocation. The orchestrator terminates the worker on completion. Replay tracking covers the worker process. OPA decisions are stateless, and local processes running as the same user remain trusted. Run `python3 -B -m unittest discover -s tests -p test_identity.py` to exercise the flow with disposable keys.
 
 #### Weighted source selection
 
@@ -415,7 +469,7 @@ Under `makita_sources`, give each source a unique ID and set its lowercase `host
 
 For a source that requires a query string, set an anchored `query_pattern` that matches the entire URL-encoded query and include the query in `path_template`. OPA matches `path_pattern` against the path and `query_pattern` against the string after `?` in its original parameter order. A source without `query_pattern` permits plain paths only.
 
-The local planner asks OPA for the worker catalog. OPA returns only entries for the requested role, grouped by capability and sorted by weight. The model handling the task selects the capabilities needed for the task before agentMakita adds provider instructions to the prompt. A computer-health question needs no public sources. A weather request with coordinates needs a weather source, while a named place may also require geocoding. The local planner passes the selected sources and their prerequisites to a worker. With public planning, each worker uses the hosted model to select sources for its task. Workers, the synthesizer, the standalone listener, and the one-off command use the catalog for their own roles. OPA still authorizes each exact URL independently. A source's weight and URL template do not grant access.
+The local planner asks OPA for the worker catalog. OPA returns only entries for the requested role, grouped by capability and sorted by weight. The model handling the task selects the capabilities needed for the task before agentMakita adds provider instructions to the prompt. A computer-health question needs no public sources. A weather request with coordinates needs a weather source, while a named place may also require geocoding. Before starting each worker, the orchestrator asks the configured worker model to select capabilities for that subtask. This uses the hosted model for public planning. Invalid selections grant no capabilities. Workers, the synthesizer, the standalone listener, and the one-off command use the catalog for their own roles. OPA still authorizes each exact URL independently. A source's weight and URL template do not grant access.
 
 For a lookup that uses two capabilities, try a weather request with a public place name.
 
@@ -429,12 +483,12 @@ The worker resolves the public place name to coordinates, then fetches modeled c
 
 1. Edit `makita_sources` in [policies/sources.json](policies/sources.json). For example, to allow a Yahoo quote for MSFT, copy `yahoo_amzn_quote` to a new entry named `yahoo_msft_quote`. In the copy, change `AMZN` to `MSFT` in both `path_pattern` and `path_template` and update the company and ticker in `notes`. Keep the exact host, anchored query pattern, roles, and `stock_quote` capability. This grants one additional ticker on one provider. To revoke it, remove the entry.
 
-2. From the repository root, validate the policy and evaluate a worker request offline. The second command prints `true` for the existing AMZN entry. Change the ticker in the test path to `MSFT` to check the new permission, then change the role to `synthesizer` to confirm it returns `false`.
+2. From the repository root, validate the policy and evaluate a standalone request offline. The second command prints `true` for the existing AMZN entry. Change the ticker in the test path to `MSFT` to check the new permission, then change the role to `synthesizer` to confirm it returns `false`.
 
    ```bash
    opa check --strict policies
    opa eval --format pretty --data policies 'data.makita.allow with input as {
-     "role": "worker",
+     "role": "standalone",
      "tool": "fetch_public_url_with_query",
      "method": "GET",
      "expires_at_ns": time.now_ns() + 60000000000,
@@ -450,7 +504,7 @@ The worker resolves the public place name to coordinates, then fetches modeled c
      http://127.0.0.1:8181/v1/data/makita/sources
    ```
 
-To change the authorization logic itself, edit [policies/makita.rego](policies/makita.rego). Keep the three decision names used by agentMakita. With `--authorization=basic`, OPA’s [API access policy](policies/server.rego) allows `GET /health` and `POST` to `/v1/data/makita/allow`, `/v1/data/makita/allow_destinations`, and `/v1/data/makita/sources`. Other API requests are denied.
+To change the authorization logic itself, edit [policies/makita.rego](policies/makita.rego). Keep the five decision names used by agentMakita. With `--authorization=basic`, OPA’s [API access policy](policies/server.rego) allows `GET /health` and `POST` under `/v1/data/makita/` for `sources`, `allow`, `allow_destinations`, `worker_allow` and `worker_allow_destinations`. Other API requests are denied.
 
 #### Outbound country blocking
 

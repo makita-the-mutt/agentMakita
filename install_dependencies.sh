@@ -59,9 +59,9 @@ apt_install() {
         return 1
     fi
     if (( EUID == 0 )); then
-        apt-get install -- "$1"
+        apt-get install -- "$@"
     elif has sudo; then
-        sudo apt-get install -- "$1"
+        sudo apt-get install -- "$@"
     else
         printf 'Installing %s with APT requires sudo or an administrator.\n' "$1" >&2
         return 1
@@ -80,22 +80,29 @@ check_certs() {
 
 check_reader() { python3 -B -c 'import maxminddb' 2>/dev/null; }
 
-install_reader() {
+check_identity() { python3 -B -c 'import jwt; from jwt.algorithms import ECAlgorithm; from cryptography.hazmat.primitives.asymmetric import ec; raise SystemExit(int(jwt.__version__.split(".")[0]) < 2)' 2>/dev/null; }
+
+install_python_modules() {
+    local module=$1
+    shift
     if ! check_python; then
-        printf 'Set up Python 3.11+ before installing maxminddb.\n' >&2
+        printf 'Set up Python 3.11+ before installing %s.\n' "$module" >&2
         return 1
     fi
     local interpreter
     interpreter=$(python3 -B -c 'import sys; print(sys.executable)') || return 1
     if [[ $kernel == Linux && $interpreter == /usr/bin/python3 ]] && has apt-get; then
-        apt_install python3-maxminddb
+        apt_install "$@"
     elif python3 -B -c 'import sys; sys.exit(sys.prefix == sys.base_prefix)' && python3 -B -m pip --version >/dev/null 2>&1; then
-        python3 -B -m pip install maxminddb
+        python3 -B -m pip install "$module"
     else
         printf 'Activate a Python virtual environment with pip, then rerun this installer.\n' >&2
         return 1
     fi
 }
+
+install_reader() { install_python_modules maxminddb python3-maxminddb; }
+install_identity() { install_python_modules 'PyJWT[crypto]>=2' python3-jwt python3-cryptography; }
 
 download() {
     curl --disable --proto '=https' --proto-redir '=https' -fsSL "$@"
@@ -235,6 +242,7 @@ ensure 'GNU coreutils (timeout and sha256sum)' check_coreutils apt_install coreu
 ensure 'Codex CLI' has install_codex codex
 ensure 'OPA 1.x' check_opa install_opa
 ensure 'LM Studio local inference (llmster or desktop)' check_lm_studio install_lm_studio
+ensure 'PyJWT with cryptography' check_identity install_identity
 ensure 'Python maxminddb' check_reader install_reader
 ensure 'Country MMDB (DB-IP Country Lite, CC BY 4.0)' check_db install_db "$db_path"
 

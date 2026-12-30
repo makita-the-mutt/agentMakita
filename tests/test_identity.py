@@ -1,0 +1,195 @@
+"""Offline worker identity and policy checks using disposable keys and synthetic tasks."""
+
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from cryptography.hazmat.primitives.asymmetric import ec
+import jwt
+
+from a2a_client import A2AClientError, reply_text, send_message
+from a2a_server import InferenceReply, select_capabilities
+from opa_broker import ActionError, PolicySession, authorize, perform_action, resource
+from orchestrator import worker_task
+from worker_identity import SECOND, WorkerIdentity, issue_token, prepare_keys, public_pem, signing_key
+
+ROOT = Path(__file__).resolve().parents[1]
+URL = "https://api.weather.gov/points/40.7357,-74.1724"
+TASK = "Check point metadata."
+CAP = "weather_point_metadata"
+
+
+class IdentityTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        self.public = prepare_keys(self.directory)
+        self.key = signing_key(self.directory)
+        self.run_id = str(uuid4())
+        self.deadline = time.time_ns() + 90 * SECOND
+        self.token = issue_token(self.key, self.run_id, TASK, [CAP], self.deadline)
+        self.identity = WorkerIdentity.verify(self.token, public_pem(self.key), self.run_id)
+
+    def test_private_key_stays_owner_only_and_public_document_is_stable(self):
+        path = self.directory / "signing.pem"
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(json.loads(self.public.read_text()) == {"makita_worker_public_key": public_pem(self.key)})
+        self.assertEqual(prepare_keys(self.directory), self.public)
+        path.chmod(0o644)
+        with self.assertRaises(PermissionError):
+            signing_key(self.directory)
+
+    def test_task_binding_unique_invocation_and_atomic_replay_guard(self):
+        second = issue_token(self.key, self.run_id, TASK, [CAP], self.deadline)
+        other = WorkerIdentity.verify(second, public_pem(self.key), self.run_id)
+        self.assertNotEqual(self.identity.invocation_id, other.invocation_id)
+        self.assertFalse(self.identity.claim_task(TASK + " Different text."))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(sum(pool.map(self.identity.claim_task, [TASK] * 8)), 1)
+        self.assertFalse(self.token in repr(self.identity))
+        with self.assertRaises(ValueError):
+            WorkerIdentity.verify(self.token, public_pem(self.key), str(uuid4()))
+        with self.assertRaises(ValueError):
+            WorkerIdentity.verify(self.token, public_pem(ec.generate_private_key(ec.SECP256R1())), self.run_id)
+        with patch("worker_identity.time.time_ns", return_value=self.deadline):
+            self.assertFalse(other.claim_task(TASK))
+            with self.assertRaises(ValueError):
+                WorkerIdentity.verify(self.token, public_pem(self.key), self.run_id)
+
+    def test_selection_fails_closed(self):
+        for reply in ('{"needed":["unknown"]}', '{"needed":[1]}', '{}', 'invalid'):
+            self.assertEqual(select_capabilities(TASK, {CAP: []}, Mock(return_value=InferenceReply(reply)),
+                                                 time.monotonic() + 10), [])
+
+    @patch("opa_broker.subprocess.run")
+    def test_expired_and_unscoped_workers_cannot_launch_broker(self, runner):
+        token = issue_token(self.key, self.run_id, TASK, [], self.deadline)
+        unscoped = WorkerIdentity.verify(token, public_pem(self.key), self.run_id)
+        self.assertTrue(unscoped.claim_task(TASK))
+        session = PolicySession(1, self.run_id, "worker", unscoped)
+        _, note = perform_action(URL, session, unscoped.invocation_id)
+        self.assertIn("No lookup capabilities", note)
+
+        self.assertTrue(self.identity.claim_task(TASK))
+        session = PolicySession(1, self.run_id, "worker", self.identity)
+        with patch("worker_identity.time.time_ns", return_value=self.deadline):
+            _, note = perform_action(URL, session, self.identity.invocation_id)
+        self.assertIn("expired", note)
+        runner.assert_not_called()
+
+    @patch("opa_broker.policy_query", return_value=None)
+    def test_no_fallback_to_legacy_policy(self, query):
+        action = {"role": "worker"}
+        for rule in ("allow", "allow_destinations"):
+            with self.assertRaises(ActionError):
+                authorize(1, action, rule=rule)
+            query.assert_called_once_with(1, "worker_" + rule, action)
+            query.reset_mock()
+
+    @patch("opa_broker.subprocess.run")
+    def test_action_gate_and_deadline(self, runner):
+        runner.return_value.stdout = '{"status":"succeeded","text":"ok"}'
+        invocation = self.identity.invocation_id
+        session = PolicySession(1, self.run_id, "worker", self.identity)
+        perform_action(URL, PolicySession(1, self.run_id, "worker"), invocation)
+        perform_action(URL, session, invocation)
+        self.assertTrue(self.identity.claim_task(TASK))
+        perform_action(URL, session, "wrong")
+        perform_action(URL, PolicySession(1, "wrong", "worker", self.identity), invocation)
+        runner.assert_not_called()
+        with patch("worker_identity.time.time_ns", return_value=self.deadline - SECOND), \
+                patch("opa_broker.uuid4", side_effect=["first", "first", "second", "third"]):
+            for _ in range(4):
+                _, note = perform_action(URL, session, invocation)
+                self.assertFalse(self.token in note)
+        self.assertEqual(runner.call_count, 2)
+        for call, expected in zip(runner.call_args_list, ["first", "second"]):
+            action = json.loads(call.kwargs["input"])
+            self.assertEqual(action["action_id"], expected)
+            self.assertEqual(action["expires_at_ns"], self.deadline)
+            self.assertLessEqual(call.kwargs["timeout"], 1)
+            self.assertTrue(action["worker_token"] == self.token)
+            self.assertFalse(self.token in str(call.args) or self.token in str(call.kwargs["env"]))
+
+    @unittest.skipUnless(shutil.which("opa"), "OPA CLI is unavailable")
+    def test_opa_checks_signature_scope_and_deadline_at_both_stages(self):
+        def decision(rule, action, *, trusted=True):
+            command = ["opa", "eval", "--data", "policies", "--stdin-input", "--format", "raw"]
+            if trusted:
+                command.extend(["--data", str(self.public)])
+            result = subprocess.run([*command, "data.makita." + rule], cwd=ROOT, input=json.dumps(action),
+                                    check=True, text=True, capture_output=True)
+            return json.loads(result.stdout)
+
+        action = {"run_id": self.run_id, "invocation_id": self.identity.invocation_id, "action_id": "first",
+                  "worker_token": self.token, "resource": resource(URL), "role": "worker", "method": "GET",
+                  "tool": "fetch_public_url", "destination_countries": ["US"], "expires_at_ns": self.deadline}
+        claims = jwt.decode(self.token, public_pem(self.key), algorithms=["ES256"], audience="agentmakita:worker")
+        forged = jwt.encode(claims, ec.generate_private_key(ec.SECP256R1()), algorithm="ES256")
+        for rule in ("worker_allow", "worker_allow_destinations"):
+            self.assertIs(decision(rule, action), True)
+            self.assertIs(decision(rule, action, trusted=False), False)
+            for change in ({"run_id": "other"}, {"invocation_id": "other"}, {"action_id": ""},
+                           {"expires_at_ns": self.deadline + 1}, {"worker_token": forged},
+                           {"role": "standalone"}, {"worker_token": "invalid"}):
+                self.assertIs(decision(rule, {**action, **change}), False)
+            for update in ({"caps": []}, {"caps": ["stock_quote"]}, {"exp": int(time.time()) - 1},
+                           {"role": "planner"}, {"sub": "other"}, {"iss": "other"}, {"aud": "other"}):
+                invalid = jwt.encode({**claims, **update}, self.key, algorithm="ES256")
+                self.assertIs(decision(rule, {**action, "worker_token": invalid}), False)
+            self.assertIs(decision(rule, {k: v for k, v in action.items() if k != "worker_token"}), False)
+        self.assertIs(decision("allow", {**action, "role": "standalone"}), False)
+        self.assertIs(decision("allow", {**action, "worker_token": None}), False)
+
+    def test_worker_process_with_synthetic_codex(self):
+        try:
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+        except PermissionError:
+            self.skipTest("requires a loopback socket")
+        codex = self.directory / "codex"
+        codex.write_text(f"""#!{sys.executable} -B
+import json, os, pathlib, sys
+prompt = sys.stdin.read()
+assert 'eyJ' not in prompt and not any('eyJ' in value for value in os.environ.values())
+pathlib.Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(
+    json.dumps({{'answer':'fixture reply', 'fetch_url':''}}))
+""")
+        codex.chmod(0o700)
+        env = {"PATH": str(self.directory), "HOME": str(self.directory)}
+
+        def exercise_worker(port, task, timeout, *, worker_token):
+            identity = WorkerIdentity.verify(worker_token, public_pem(self.key), self.run_id)
+            self.assertEqual(identity.caps, (CAP,))
+            with self.assertRaisesRegex(A2AClientError, "403"):
+                send_message(port, task, timeout, worker_token="wrong")
+            with self.assertRaisesRegex(A2AClientError, "invalid"):
+                reply_text(send_message(port, task + " altered", timeout, worker_token=worker_token))
+            reply = send_message(port, task, timeout, worker_token=worker_token)
+            with self.assertRaisesRegex(A2AClientError, "already used"):
+                reply_text(send_message(port, task, timeout, worker_token=worker_token))
+            return reply
+
+        with patch.dict(os.environ, env, clear=True), patch("orchestrator.signing_key", return_value=self.key), \
+                patch("orchestrator.send_message", side_effect=exercise_worker), \
+                patch("orchestrator.source_catalog", return_value={CAP: []}), \
+                patch("orchestrator._ask_codex", return_value=InferenceReply(json.dumps({"needed": [CAP]}))) as select:
+            result = worker_task("test", TASK, Mock(), model="fixture", policy=PolicySession(port, self.run_id, "worker"))
+        self.assertEqual(result.get("reply"), "fixture reply", result.get("error"))
+        select.assert_called_once()
+
+
+if __name__ == "__main__":
+    unittest.main()

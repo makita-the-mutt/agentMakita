@@ -13,12 +13,14 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import tempfile
 from threading import Lock
 from time import monotonic
 from typing import BinaryIO
 from uuid import UUID, uuid4
 
+from worker_identity import WorkerIdentity
 from git_privacy import RULES
 from makita_config import (
     CODEX_KEY_ENV, MODEL_HELP, add_config_argument, add_opa_argument, configured_model, load_config,
@@ -35,7 +37,6 @@ INFERENCE_TIMEOUT = 180
 INFERENCE_LOCK = Lock()
 DIAGNOSTIC_PART = "makita.diagnostics"
 PUBLIC_PLANNING = "urn:agentmakita:public-planning"
-WORKER_TOKEN_ENV = "MAKITA_INTERNAL_WORKER_TOKEN"
 
 
 def contains_provider_credential(text: str, api_key: str | None = None) -> bool:
@@ -157,11 +158,10 @@ def agent_card(port: int) -> dict:
     }
 
 
-def source_guidance(task: str, policy: PolicySession, infer: Callable[..., InferenceReply], deadline: float) -> str:
-    """Select relevant capabilities with the model handling the task."""
-    catalog = source_catalog(policy)
+def select_capabilities(task: str, catalog: dict, infer: Callable[..., InferenceReply], deadline: float) -> list[str]:
+    """Ask the task model for a subset of the configured capabilities."""
     if not catalog:
-        return ""
+        return []
     schema = {
         "type": "object",
         "properties": {"needed": {"type": "array", "items": {"type": "string", "enum": list(catalog)}}},
@@ -188,10 +188,18 @@ def source_guidance(task: str, policy: PolicySession, infer: Callable[..., Infer
         if lines and lines[0] in {"```json", "```"} and lines[-1] == "```":
             lines = lines[1:-1]
         needed = json.loads("\n".join(lines))["needed"]
-    except (RpcError, KeyError, TypeError, ValueError):
+    except (RpcError, KeyError, TypeError, ValueError, RecursionError):
+        return []
+    if not isinstance(needed, list) or not all(isinstance(name, str) and name in catalog for name in needed):
+        return []
+    return [name for name in catalog if name in needed]
+
+
+def source_guidance(task: str, policy: PolicySession, infer: Callable[..., InferenceReply], deadline: float) -> str:
+    if policy.identity and not policy.identity.caps:
         return ""
-    if not isinstance(needed, list):
-        return ""
+    catalog = source_catalog(policy)
+    needed = policy.identity.caps if policy.identity else select_capabilities(task, catalog, infer, deadline)
     sources = {name: entries for name, entries in catalog.items() if name in needed}
     if not sources:
         return ""
@@ -214,7 +222,8 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
         raise ValueError("Hosted worker inference requires a worker policy session.")
     if policy is None:
         return _ask_codex(prompt, schema, model=model, local_only=True)
-    deadline = monotonic() + INFERENCE_TIMEOUT
+    budget = min(INFERENCE_TIMEOUT, policy.identity.remaining()) if policy.identity else INFERENCE_TIMEOUT
+    deadline = monotonic() + budget
     infer = partial(_ask_codex, model=model, api_key=worker_api_key)
     name = "Cloud Codex" if worker_api_key is not None else "Local Codex"
     guidance = source_guidance(prompt if source_task is None else source_task, policy, infer, deadline)
@@ -232,7 +241,7 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
     }
     diagnostics = []
     results = {}
-    invocation_id = str(uuid4())
+    invocation_id = policy.identity.invocation_id if policy.identity else str(uuid4())
     response_example = {**dict.fromkeys(final_schema["required"], ""), "fetch_url": ""}
     if "tasks" in response_example:
         response_example["tasks"] = []
@@ -648,9 +657,16 @@ def main() -> None:
     saved_model = configured_model(parser, settings, f"standalone.{args.agent}")
     model = args.model if args.cloud_worker else local_model(args.model or saved_model)
     policy_port = opa_port(parser, args, config)
-    worker_token = os.environ.pop(WORKER_TOKEN_ENV, None)
-    if args.worker_run_id and not (args.no_config and worker_token):
-        parser.error("OPA worker launch is missing internal authorization context.")
+    identity = None
+    if args.worker_run_id:
+        if not args.no_config:
+            parser.error("OPA worker launch requires isolated settings.")
+        try:
+            with sys.stdin as pipe:
+                context = json.load(pipe)
+            identity = WorkerIdentity.verify(context["token"], context["public_key"], str(args.worker_run_id))
+        except (OSError, KeyError, TypeError, ValueError, RecursionError):
+            parser.error("Missing, invalid or expired worker identity.")
 
     api_key = os.environ.pop(CODEX_KEY_ENV, None) if args.cloud_worker else None
     if args.cloud_worker and not (args.worker_run_id and model and api_key):
@@ -658,11 +674,15 @@ def main() -> None:
 
     # Run inference with a fresh standalone run ID or the worker's inherited run ID.
     def answer(prompt: str) -> InferenceReply:
-        run_id = str(args.worker_run_id or uuid4())
-        role = "worker" if args.worker_run_id else "standalone"
-        return ask_codex(prompt, model=model, policy=PolicySession(policy_port, run_id, role), worker_api_key=api_key)
+        if identity:
+            if not identity.claim_task(prompt):
+                raise RpcError(-32602, "Worker task is invalid, expired or already used.")
+            policy = PolicySession(policy_port, identity.run_id, "worker", identity)
+        else:
+            policy = PolicySession(policy_port, str(uuid4()), "standalone")
+        return ask_codex(prompt, model=model, policy=policy, worker_api_key=api_key)
 
-    serve(port, answer, print_port=args.print_port, worker_token=worker_token if args.worker_run_id else None)
+    serve(port, answer, print_port=args.print_port, worker_token=identity.token if identity else None)
 
 
 if __name__ == "__main__":

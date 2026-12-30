@@ -9,25 +9,28 @@ from functools import partial
 import json
 import os
 from pathlib import Path
-from secrets import token_urlsafe
 import selectors
 import signal
 import subprocess
 import sys
 import tempfile
+import time
 from uuid import uuid4
+
+from cryptography.hazmat.primitives.asymmetric import ec
 
 from a2a_client import A2AClientError, reply_text, send_message
 from a2a_server import (
-    INFERENCE_TIMEOUT, PUBLIC_PLANNING, WORKER_TOKEN_ENV, InferenceReply, RpcError, _ask_codex,
+    INFERENCE_TIMEOUT, PUBLIC_PLANNING, InferenceReply, RpcError, _ask_codex,
     agent_card, ask_codex, contains_provider_credential, diagnostic_text,
-    process_status, serve, worker_startup_error,
+    process_status, select_capabilities, serve, worker_startup_error,
 )
 from makita_config import (
     CODEX_KEY_ENV, DEFAULT_OPA_PORT, MODEL_HELP, add_config_argument, add_opa_argument, configured_model,
     load_config, local_environment, local_model, opa_port,
 )
-from opa_broker import PolicySession
+from opa_broker import PolicySession, source_catalog
+from worker_identity import SECOND, issue_token, public_pem, signing_key
 
 AGENT_DIR = Path(__file__).resolve().parent
 PORT = 8766
@@ -70,20 +73,39 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, model:
     try:
         command = [sys.executable, "-B", str(AGENT_DIR / "a2a_server.py"), "--no-config", "--port", "0", "--print-port",
                    f"--model={model}", "--opa-port", str(policy.port), "--worker-run-id", policy.run_id]
-        worker_token = token_urlsafe()
-        environment = {**local_environment(), WORKER_TOKEN_ENV: worker_token}
+        deadline = time.monotonic() + INFERENCE_TIMEOUT
+        expires_at_ns = time.time_ns() + INFERENCE_TIMEOUT * SECOND
+        try:
+            key = signing_key()
+        except FileNotFoundError:
+            # An unprovisioned installation can still run text tasks.
+            progress(f"{name} has no configured signing key. Worker lookups are disabled.")
+            key = ec.generate_private_key(ec.SECP256R1())
+            caps = []
+        except (ValueError, TypeError, OSError):
+            raise A2AClientError("Worker signing key is invalid or inaccessible.") from None
+        else:
+            caps = select_capabilities(task, source_catalog(policy), partial(_ask_codex, model=model, api_key=api_key),
+                                       deadline)
+        if time.monotonic() >= deadline:
+            raise A2AClientError("Worker deadline expired during capability selection.")
+        worker_token = issue_token(key, policy.run_id, task, caps, expires_at_ns)
+        environment = local_environment()
         if api_key is not None:
             command.append("--cloud-worker")
             environment[CODEX_KEY_ENV] = api_key
         provider = "cloud" if api_key is not None else "local"
         with tempfile.TemporaryFile() as stderr:
             process = subprocess.Popen(
-                command, stdout=subprocess.PIPE, stderr=stderr, start_new_session=True, env=environment,
+                command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr,
+                start_new_session=True, env=environment,
             )
             try:
+                with process.stdin as pipe:
+                    pipe.write(json.dumps({"token": worker_token, "public_key": public_pem(key)}).encode())
                 with selectors.DefaultSelector() as ready:
                     ready.register(process.stdout, selectors.EVENT_READ)
-                    if not ready.select(STARTUP_TIMEOUT):
+                    if not ready.select(min(STARTUP_TIMEOUT, deadline - time.monotonic())):
                         raise A2AClientError(f"Worker startup timed out after {STARTUP_TIMEOUT} seconds.")
                     line = process.stdout.readline()
                     if not line:
@@ -102,7 +124,10 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, model:
                 progress(f"Sending to {name} ({provider}, {model}) over A2A on port {port}:\n{task}")
                 diagnostics = []
                 try:
-                    reply = send_message(port, task, WORKER_TIMEOUT, worker_token=worker_token)
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise A2AClientError("Worker deadline expired during startup.")
+                    reply = send_message(port, task, remaining, worker_token=worker_token)
                     answer = reply_text(reply, diagnostics=diagnostics)
                 except A2AClientError as error:
                     if (code := process.poll()) is not None:

@@ -21,7 +21,7 @@ PUBLIC_PATHS = {
     b"git_privacy.py", b"install_dependencies.sh", b"makita_config.py", b"orchestrator.py",
     b"opa_broker.py", b"policies/makita.rego", b"policies/server.rego", b"policies/sources.json",
     b"restart_makita.sh", b"run_agent.py", b"send_a2a.py", b"smoke_a2a.py",
-    b"tests/test_opa.py",
+    b"tests/test_opa.py", b"worker_identity.py", b"tests/test_identity.py",
     b"restart_listener.py",
     b"tests/test_restart.py",
 }
