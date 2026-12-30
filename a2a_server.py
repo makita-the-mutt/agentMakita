@@ -26,7 +26,7 @@ from makita_config import (
     CODEX_KEY_ENV, MODEL_HELP, add_config_argument, add_opa_argument, configured_model, load_config,
     local_environment, local_model, opa_port,
 )
-from opa_broker import ACTION_SECONDS, PolicySession, perform_action, source_catalog
+from opa_broker import ACTION_SECONDS, ActionError, PolicySession, perform_action, source_catalog
 
 VERSION = "1.0"
 PORT = 8765
@@ -158,7 +158,8 @@ def agent_card(port: int) -> dict:
     }
 
 
-def select_capabilities(task: str, catalog: dict, infer: Callable[..., InferenceReply], deadline: float) -> list[str]:
+def select_capabilities(task: str, catalog: dict, infer: Callable[..., InferenceReply], deadline: float,
+                        *, strict: bool = False) -> list[str]:
     """Ask the task model for a subset of the configured capabilities."""
     if not catalog:
         return []
@@ -175,7 +176,8 @@ def select_capabilities(task: str, catalog: dict, infer: Callable[..., Inference
         "including when it merely mentions a topic. Include prerequisites for the requested data. "
         "Select a conversion when it is the requested result or a supplied input needs conversion. "
         "For a public place name, include place_geocoding if coordinates are required and missing. "
-        "The bundled weather services take coordinates; their forecast URLs come from point metadata. "
+        "Current weather, active US weather alerts and air quality take coordinates. "
+        "Forecast URLs come from point metadata. NYC notifications and subway status need no coordinates. "
         'Current conditions for a named city need ["place_geocoding","weather_current_conditions"]. '
         'Current conditions for supplied coordinates need only ["weather_current_conditions"]. '
         "Skip conversions for inputs already in the required form. "
@@ -188,17 +190,26 @@ def select_capabilities(task: str, catalog: dict, infer: Callable[..., Inference
         if lines and lines[0] in {"```json", "```"} and lines[-1] == "```":
             lines = lines[1:-1]
         needed = json.loads("\n".join(lines))["needed"]
-    except (RpcError, KeyError, TypeError, ValueError, RecursionError):
+    except RpcError:
+        if strict:
+            raise ActionError("Capability selection failed during inference.") from None
         return []
+    except (KeyError, TypeError, ValueError, RecursionError):
+        needed = None
     if not isinstance(needed, list) or not all(isinstance(name, str) and name in catalog for name in needed):
+        if strict:
+            raise ActionError("The model returned an invalid capability selection.")
         return []
     return [name for name in catalog if name in needed]
 
 
-def source_guidance(task: str, policy: PolicySession, infer: Callable[..., InferenceReply], deadline: float) -> str:
-    if policy.identity and not policy.identity.caps:
-        return ""
-    catalog = source_catalog(policy)
+def source_guidance(task: str, policy: PolicySession, infer: Callable[..., InferenceReply], deadline: float,
+                    catalog: dict | None = None) -> str:
+    if catalog is None:
+        try:
+            catalog = source_catalog(policy)
+        except ActionError:
+            return ""
     needed = policy.identity.caps if policy.identity else select_capabilities(task, catalog, infer, deadline)
     sources = {name: entries for name, entries in catalog.items() if name in needed}
     if not sources:
@@ -217,16 +228,22 @@ def source_guidance(task: str, policy: PolicySession, infer: Callable[..., Infer
 # Give inference the OPA source catalog and broker up to two requested lookups where applicable.
 def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = None,
               policy: PolicySession | None, source_task: str | None = None,
-              worker_api_key: str | None = None) -> InferenceReply:
+              worker_api_key: str | None = None, catalog: dict | None = None,
+              timeout: float = INFERENCE_TIMEOUT) -> InferenceReply:
     if worker_api_key is not None and (policy is None or policy.role != "worker"):
         raise ValueError("Hosted worker inference requires a worker policy session.")
     if policy is None:
         return _ask_codex(prompt, schema, model=model, local_only=True)
-    budget = min(INFERENCE_TIMEOUT, policy.identity.remaining()) if policy.identity else INFERENCE_TIMEOUT
+    budget = min(timeout, policy.identity.remaining()) if policy.identity else timeout
     deadline = monotonic() + budget
     infer = partial(_ask_codex, model=model, api_key=worker_api_key)
     name = "Cloud Codex" if worker_api_key is not None else "Local Codex"
-    guidance = source_guidance(prompt if source_task is None else source_task, policy, infer, deadline)
+    text_only = policy.role == "synthesizer" or (
+        policy.role == "worker" and (not policy.identity or not policy.identity.caps)
+    )
+    guidance = "" if text_only else source_guidance(
+        prompt if source_task is None else source_task, policy, infer, deadline, catalog
+    )
     if policy.role == "planner":
         return infer(f"{guidance}\n{prompt}", schema, timeout=max(0, deadline - monotonic()))
 
@@ -242,17 +259,23 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
     diagnostics = []
     results = {}
     invocation_id = policy.identity.invocation_id if policy.identity else str(uuid4())
-    response_example = {**dict.fromkeys(final_schema["required"], ""), "fetch_url": ""}
-    if "tasks" in response_example:
-        response_example["tasks"] = []
+    if text_only:
+        response_format = (
+            'Return one JSON object with a nonempty "answer" string. Lookups are unavailable. '
+            "Use supplied evidence, cite its sources and clearly identify any verification gaps. "
+            "Never claim you attempted a lookup or infer safety from missing data."
+        )
+    else:
+        response_example = dict.fromkeys(action_schema["required"], "")
+        response_format = (
+            "Return one JSON object. Use exactly these keys, as in this example: "
+            f"{json.dumps(response_example)}. "
+            'To finish, set fetch_url to "" and put a nonempty response in answer. '
+            "When using lookup results, report only what they support and cite their public sources. "
+        )
     try:
-        for remaining in (2, 1, 0):
-            instructions = (
-                "Return one JSON object. Use exactly these keys, as in this example: "
-                f"{json.dumps(response_example)}. "
-                'To finish, set fetch_url to "" and put a nonempty response in answer. '
-                "When using lookup results, report only what they support and cite their public sources. "
-            )
+        for remaining in range(0 if text_only else 2, -1, -1):
+            instructions = response_format
             if remaining:
                 instructions += (
                     "If essential evidence is still missing and you know a new public HTTPS URL that provides it, "
@@ -260,7 +283,7 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
                     "URLs with no credentials, fragments, or personal information. "
                     "Use query strings only as specified by a configured source template. "
                 )
-            else:
+            elif not text_only:
                 instructions += 'This is your final response. Set fetch_url to "". '
             if results:
                 instructions += (
@@ -273,7 +296,8 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
             timeout = deadline - monotonic()
             if timeout <= 0:
                 raise RpcError(-32603, f"{name} reached the OPA inference deadline.")
-            reply = infer(f"{guidance}\n{prompt}\n\nOPA response format:\n{instructions}", action_schema,
+            reply = infer(f"{guidance}\n{prompt}\n\nResponse format:\n{instructions}",
+                          final_schema if text_only else action_schema,
                           timeout=timeout)
             diagnostics.extend(reply.diagnostics)
             try:
@@ -283,7 +307,7 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
                 parsed = json.loads("\n".join(lines))
                 if not isinstance(parsed, dict):
                     raise ValueError
-                url = parsed["fetch_url"]
+                url = "" if text_only else parsed["fetch_url"]
                 parsed = {key: parsed[key] for key in final_schema["required"]}
                 if not isinstance(url, str) or not isinstance(parsed["answer"], str):
                     raise ValueError

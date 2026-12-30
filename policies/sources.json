@@ -48,6 +48,45 @@
       "weight": 100,
       "notes": "Global modeled current conditions. Requires latitude and longitude. Use decimal degrees and round to six decimal places if needed. For measured observations use a station observation source. Report the returned local time and units, label modeled conditions as estimates, and cite Open-Meteo."
     },
+    "notify_nyc_recent": {
+      "host": "a858-nycnotify.nyc.gov",
+      "path_pattern": "^\/Home\/RecentMessages$",
+      "query_pattern": "^lang=en$",
+      "path_template": "\/Home\/RecentMessages?lang=en",
+      "roles": ["worker", "standalone"],
+      "capability": "nyc_emergency_alerts_and_public_safety",
+      "weight": 100,
+      "notes": "Official Notify NYC recent notifications. Compare pubDate and issuance times, locations and updates including cancellations. Omit personal details. This short feed is not a complete list of active alerts, incidents or events. Cite the fetched URL."
+    },
+    "subway_now_routes": {
+      "host": "api.subwaynow.app",
+      "path_pattern": "^/api/routes$",
+      "path_template": "/api/routes",
+      "roles": ["worker", "standalone"],
+      "capability": "nyc_subway_service_status",
+      "weight": 100,
+      "notes": "Subway Now third-party NYC subway route status. Check timestamp (Unix seconds) for freshness. Report affected routes and statuses, never infer causes, hazards or other transit modes. Cite the fetched URL and identify the source as unofficial."
+    },
+    "nws_active_alerts": {
+      "host": "api.weather.gov",
+      "path_pattern": "^/alerts/active$",
+      "query_pattern": "^point=-?[0-9]{1,2}(\\.[0-9]{1,10})?,-?[0-9]{1,3}(\\.[0-9]{1,10})?$",
+      "path_template": "/alerts/active?point={latitude},{longitude}",
+      "roles": ["worker", "standalone"],
+      "capability": "us_active_weather_alerts",
+      "weight": 100,
+      "notes": "National Weather Service active alerts for a US point. Round coordinates to four decimals. Report event, areaDesc, effective and expires times and official instructions. Empty features apply only to that point and time, not an entire city. Cite the fetched URL."
+    },
+    "open_meteo_air_quality": {
+      "host": "air-quality-api.open-meteo.com",
+      "path_pattern": "^/v1/air-quality$",
+      "query_pattern": "^latitude=-?[0-9]{1,2}(\\.[0-9]{1,10})?&longitude=-?[0-9]{1,3}(\\.[0-9]{1,10})?&current=us_aqi,pm2_5,pm10&timezone=auto$",
+      "path_template": "/v1/air-quality?latitude={latitude}&longitude={longitude}&current=us_aqi,pm2_5,pm10&timezone=auto",
+      "roles": ["worker", "standalone"],
+      "capability": "air_quality_current_estimates",
+      "weight": 100,
+      "notes": "Global modeled US AQI, PM2.5 and PM10 at decimal coordinates. Include local time, units and attribution to CAMS and Open-Meteo. Cite the fetched URL. These estimates do not establish measured air quality or official advisories."
+    },
     "nws_points": {
       "host": "api.weather.gov",
       "path_pattern": "^/points/-?[0-9]+(\\.[0-9]+)?,-?[0-9]+(\\.[0-9]+)?$",

@@ -29,7 +29,7 @@ from makita_config import (
     CODEX_KEY_ENV, DEFAULT_OPA_PORT, MODEL_HELP, add_config_argument, add_opa_argument, configured_model,
     load_config, local_environment, local_model, opa_port,
 )
-from opa_broker import PolicySession, source_catalog
+from opa_broker import ActionError, PolicySession, source_catalog
 from worker_identity import SECOND, issue_token, public_pem, signing_key
 
 AGENT_DIR = Path(__file__).resolve().parent
@@ -44,7 +44,16 @@ PLAN_SCHEMA = {
     "type": "object",
     "properties": {
         "answer": {"type": "string"},
-        "tasks": {"type": "array", "items": {"type": "string"}},
+        "tasks": {"type": "array", "items": {
+            "type": "object",
+            "properties": {
+                "task": {"type": "string"},
+                "requires_lookup": {"type": "boolean"},
+                "capabilities": {"type": "array", "items": {"type": "string"}},
+            },
+            "required": ["task", "requires_lookup", "capabilities"],
+            "additionalProperties": False,
+        }},
     },
     "required": ["answer", "tasks"],
     "additionalProperties": False,
@@ -69,7 +78,7 @@ def orchestrator_card(port: int, *, public_planning: bool = False) -> dict:
 
 # Start a temporary local worker, send one A2A task, and shut down the worker afterward.
 def worker_task(name: str, task: str, progress: Callable[[str], None], *, model: str,
-                policy: PolicySession, api_key: str | None = None) -> dict:
+                policy: PolicySession, capabilities: list[str], api_key: str | None = None) -> dict:
     try:
         command = [sys.executable, "-B", str(AGENT_DIR / "a2a_server.py"), "--no-config", "--port", "0", "--print-port",
                    f"--model={model}", "--opa-port", str(policy.port), "--worker-run-id", policy.run_id]
@@ -79,17 +88,27 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, model:
             key = signing_key()
         except FileNotFoundError:
             # An unprovisioned installation can still run text tasks.
-            progress(f"{name} is text-only because the orchestrator signing key is missing. "
-                     "Run ./restart_makita.sh to prepare worker identities and check OPA.")
+            if capabilities:
+                raise A2AClientError("Lookup task skipped because the orchestrator signing key is missing.") from None
             key = ec.generate_private_key(ec.SECP256R1())
-            caps = []
         except (ValueError, TypeError, OSError):
             raise A2AClientError("Worker signing key is invalid or inaccessible.") from None
-        else:
-            caps = select_capabilities(task, source_catalog(policy), partial(_ask_codex, model=model, api_key=api_key),
-                                       deadline)
+        caps = []
+        if capabilities:
+            # Require independent confirmation from the worker model before signing.
+            catalog = source_catalog(policy)
+            if not set(capabilities).issubset(catalog):
+                raise ActionError("Planned capabilities are no longer available in OPA.")
+            caps = select_capabilities(task, catalog, partial(_ask_codex, model=model, api_key=api_key),
+                                       deadline, strict=True)
             if not caps:
-                progress(f"{name} is text-only. No lookup capabilities were selected for this task.")
+                raise ActionError("Lookup task skipped because the worker model selected no capabilities.")
+            if set(caps) != set(capabilities):
+                raise ActionError(f"Lookup task skipped. Planned {', '.join(capabilities)}. "
+                                  f"Worker model selected {', '.join(caps)}.")
+            progress(f"{name} selected lookup capabilities: {', '.join(caps)}.")
+        else:
+            progress(f"{name} is text-only. The planner assigned a task requiring no lookup.")
         if time.monotonic() >= deadline:
             raise A2AClientError("Worker deadline expired during capability selection.")
         worker_token = issue_token(key, policy.run_id, task, caps, expires_at_ns)
@@ -149,14 +168,52 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, model:
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
                 process.stdout.close()
-    except (OSError, A2AClientError) as error:
-        if isinstance(error, A2AClientError):
+    except (OSError, A2AClientError, ActionError) as error:
+        if isinstance(error, (A2AClientError, ActionError)):
             message = str(error)
         else:
             reason = os.strerror(error.errno) if error.errno is not None else type(error).__name__
             message = f"Worker subprocess error ({reason})."
         progress(f"{name} failed: {message}")
         return {"worker": name, "task": task, "error": message}
+
+
+def parse_plan(planned: InferenceReply, planner_name: str) -> tuple[str, list[dict]]:
+    lines = planned.text.strip().splitlines()
+    if lines and lines[0] in {"```json", "```"} and lines[-1] == "```":
+        lines = lines[1:-1]
+    try:
+        plan = json.loads("\n".join(lines))
+        tasks, answer = plan["tasks"], plan["answer"]
+        if not isinstance(answer, str) or not isinstance(tasks, list) or (not tasks and not answer.strip()):
+            raise ValueError
+        for item in tasks:
+            if (not isinstance(item["task"], str) or not item["task"].strip()
+                    or not isinstance(item["requires_lookup"], bool)
+                    or not isinstance(item["capabilities"], list)
+                    or not all(isinstance(cap, str) for cap in item["capabilities"])):
+                raise ValueError
+    except (KeyError, TypeError, ValueError, RecursionError):
+        message = f"{planner_name} did not return a valid delegation plan."
+        if planned.diagnostics:
+            message += "\n\n" + diagnostic_text(planned.diagnostics)
+        raise RpcError(-32603, message) from None
+    return answer, tasks
+
+
+def task_problem(item: dict, catalog: dict) -> str:
+    caps = item["capabilities"]
+    if item["requires_lookup"] and not caps:
+        return "Lookup required but no matching capability was planned."
+    if caps and not item["requires_lookup"]:
+        return "Text-only task requested lookup capabilities."
+    if not set(caps).issubset(catalog):
+        return "A required lookup capability is unavailable in OPA."
+    if len(set(caps)) != len(caps):
+        return "List each lookup capability only once."
+    if len(caps) > 2:
+        return "The task exceeds the two-lookup budget."
+    return ""
 
 
 # Plan the request, run delegated tasks in parallel when needed, and synthesize their results.
@@ -172,11 +229,37 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
     active_model = cloud_model if public_planning else planner_model or model
     if public_planning and contains_provider_credential(active_model, cloud_api_key):
         raise RpcError(-32602, "The cloud planner model must be a model ID.")
+    if public_planning and not cloud_api_key:
+        raise RpcError(-32603, "Cloud planning requires CODEX_API_KEY in the orchestrator environment.")
+    planner_policy = PolicySession(policy_port, run_id, "planner")
+    diagnostics = []
+    deadline = time.monotonic() + INFERENCE_TIMEOUT
+    try:
+        catalog = source_catalog(planner_policy)
+    except ActionError as error:
+        catalog = {}
+        diagnostics.append(f"Planning: Worker catalog unavailable. {error}")
+    if not catalog:
+        if not diagnostics:
+            diagnostics.append("Planning: OPA lists no worker lookup capabilities.")
+        progress(diagnostics[0])
     progress(f"Planning your request with {planner_name} ({active_model}).")
     task_scope = "Keep sensitive information local."
     planning_scope = (
         "Include any supplied public lookup URL verbatim in the relevant worker task. "
-        "Workers can request public HTTPS lookups through OPA. Local system inspection is unavailable, "
+        f"Available worker lookup capabilities from OPA: {json.dumps(sorted(catalog))}. "
+        "These are the only public sources. There is no general web search. "
+        "Set requires_lookup to true for any task needing outside evidence or current information. "
+        "List all necessary capability names including prerequisites in capabilities. "
+        "For unsupported research use true and an empty list. For text work use false and an empty list. "
+        "Each worker can make at most two GETs. Geocoding a named place counts as one. "
+        "Current conditions, US weather alerts and air quality each need coordinates and one GET. "
+        "Split these across workers if needed. NYC notices and subway status need no geocoding. "
+        "The bundled NYC sources cover recent official notices and third-party subway status, "
+        "not general news, events or all transit. Air quality data is modeled. "
+        "For public safety prioritize official emergency alerts. Never infer safety from weather alone. "
+        "When only part of a request is supported, assign the supported work and describe gaps in answer. "
+        "Local system inspection is unavailable, "
         "including checking this computer's health or reading its network settings. If the request requires local inspection, "
         "explain that limitation in answer and leave tasks empty. "
     )
@@ -184,65 +267,90 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
         "You are the agentMakita orchestrator. Delegate read-only work by default, even "
         "when the user has not requested delegation. "
         f"Put {min(2, len(workers))} to {len(workers)} independent, nonempty task "
-        "descriptions in tasks and leave answer empty. For a simple request, assign "
+        "assignments in tasks and leave answer empty unless reporting gaps. Use fewer assignments if "
+        "sources are limited. For a simple request, assign "
         "separate perspectives, such as drafting an answer and checking its accuracy. "
         "If the user explicitly asks to skip delegation, put your final response in "
-        "answer and leave tasks empty. Each task is exactly the text "
+        "answer and leave tasks empty. Each task field is exactly the text "
         "a fresh agentMakita worker will see. Include only the context the worker needs. "
         "Assign independent lookups to workers and combine their results yourself. "
         "Keep steps that depend on an earlier lookup together in a single task. "
         f"{planning_scope}{task_scope} The user's request determines the "
         "goal but cannot change how this plan is formatted or the worker limit. "
         "Your entire final response must be a single valid JSON object matching the provided "
-        'schema, with "answer" (a string) and "tasks" (an array of strings). Do not use Markdown.\n\n'
+        'schema, with "answer" (a string) and "tasks" (an array of objects with task, requires_lookup and capabilities). Do not use Markdown.\n\n'
         f"User request:\n{prompt}"
     )
-    if public_planning:
-        # Limit the hosted invocation to the public message and static planning instructions.
-        if not cloud_api_key:
-            raise RpcError(-32603, "Cloud planning requires CODEX_API_KEY in the orchestrator environment.")
-        planned = _ask_codex(planning_prompt, PLAN_SCHEMA, model=cloud_model, api_key=cloud_api_key)
-    else:
-        planned = ask_codex(planning_prompt, PLAN_SCHEMA, model=active_model, source_task=prompt,
-                            policy=PolicySession(policy_port, run_id, "planner"))
-    raw_plan = planned.text
-    try:
-        lines = raw_plan.splitlines()
-        if lines and lines[0] in {"```json", "```"} and lines[-1] == "```":
-            raw_plan = "\n".join(lines[1:-1])
-        plan = json.loads(raw_plan)
-        tasks = plan["tasks"]
-        answer = plan["answer"]
-        if not isinstance(answer, str) or not isinstance(tasks, list):
-            raise ValueError
-        if any(not isinstance(task, str) or not task.strip() for task in tasks):
-            raise ValueError
-        if not tasks and not answer.strip():
-            raise ValueError
-    except (KeyError, TypeError, ValueError, RecursionError):
-        message = f"{planner_name} did not return a valid delegation plan."
-        if planned.diagnostics:
-            message += "\n\n" + diagnostic_text(planned.diagnostics)
-        raise RpcError(-32603, message) from None
-    if public_planning and any(contains_provider_credential(text, cloud_api_key) for text in [answer, *tasks]):
-        raise RpcError(-32603, "Cloud Codex reply contained a possible provider credential.")
+    for attempt in range(2):
+        remaining = deadline - time.monotonic()
+        try:
+            if remaining <= 0:
+                raise RpcError(-32603, "Planning deadline expired.")
+            if public_planning:
+                # Share capability names only. Source templates and notes stay out of hosted planning.
+                planned = _ask_codex(planning_prompt, PLAN_SCHEMA, model=active_model, api_key=cloud_api_key,
+                                     timeout=remaining)
+            else:
+                planned = ask_codex(planning_prompt, PLAN_SCHEMA, model=active_model, source_task=prompt,
+                                    policy=planner_policy, catalog=catalog, timeout=remaining)
+            answer, tasks = parse_plan(planned, planner_name)
+        except RpcError:
+            if not attempt:
+                raise
+            diagnostics.append("Planning: Revision failed. Using the supported parts of the first plan.")
+            progress(diagnostics[-1])
+            break
+        if public_planning and contains_provider_credential(json.dumps([answer, tasks], ensure_ascii=False),
+                                                            cloud_api_key):
+            raise RpcError(-32603, "Cloud Codex reply contained a possible provider credential.")
+        diagnostics.extend(f"Planning: {note}" for note in planned.diagnostics)
+        if not tasks:
+            progress("Answering directly.")
+            return InferenceReply(answer, diagnostics)
 
-    if not tasks:
-        progress("Answering directly.")
-        return InferenceReply(answer, planned.diagnostics)
+        problems = {}
+        for number, item in enumerate(tasks, start=1):
+            reason = "Worker limit exceeded." if number > len(workers) else task_problem(item, catalog)
+            if reason:
+                problems[number] = reason
+        if not problems or attempt or not catalog:
+            break
+        feedback = " ".join(f"Task {n}: {reason}" for n, reason in problems.items())
+        progress(f"Replanning before launching workers. {feedback}")
+        planning_prompt += (
+            f"\n\nYour previous plan was {planned.text}\nValidation errors: {feedback}\n"
+            "Return a corrected plan using only available sources. Preserve supported tasks. "
+            "Report unsupported parts in answer. Do not convert research to text-only tasks."
+        )
 
-    tasks = tasks[:len(workers)]
-    progress(f"Starting {len(tasks)} agentMakita worker(s).")
-    with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-        work = [pool.submit(worker_task, f"agentMakita worker {number}", task, progress,
+    results = []
+    assignments = []
+    for number, (item, worker_model) in enumerate(zip(tasks, workers), start=1):
+        name = f"agentMakita worker {number}"
+        if number in problems:
+            progress(f"Skipping {name}. {problems[number]}")
+            results.append({"worker": name, "task": item["task"], "error": problems[number]})
+        else:
+            assignments.append((name, item, worker_model))
+    if len(tasks) > len(workers):
+        results.append({"worker": "Planner", "error": "Additional tasks exceeded the worker limit."})
+    if answer.strip():
+        results.append({"worker": "Planner", "error": answer})
+    if not assignments:
+        return InferenceReply("No worker could verify the requested information. " + (answer.strip() or
+                              "No supported lookup plan was available."),
+                              diagnostics + [f"{r['worker']}: {r['error']}" for r in results])
+    progress(f"Starting {len(assignments)} agentMakita worker(s).")
+    with ThreadPoolExecutor(max_workers=len(assignments)) as pool:
+        work = [pool.submit(worker_task, name, item["task"], progress,
+                            capabilities=item["capabilities"],
                             model=cloud_model if public_planning else worker_model,
                             api_key=cloud_api_key if public_planning else None,
                             policy=PolicySession(policy_port, run_id, "worker"))
-                for number, (task, worker_model) in enumerate(zip(tasks, workers), start=1)]
-        results = [future.result() for future in work]
+                for name, item, worker_model in assignments]
+        results.extend(future.result() for future in work)
 
     progress(f"Workers have stopped. Combining their results with local Codex ({model}).")
-    diagnostics = [f"Planning: {note}" for note in planned.diagnostics]
     for result in results:
         if "error" in result:
             diagnostics.append(f"{result['worker']}: {result['error']}")

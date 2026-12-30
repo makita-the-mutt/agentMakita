@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import MagicMock, Mock, patch
+from urllib.parse import urljoin
 from uuid import UUID
 
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -39,17 +40,37 @@ CURRENT_URL = (
     "https://api.open-meteo.com/v1/forecast?latitude=-23.5475&longitude=-46.63611"
     "&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m&timezone=auto"
 )
+NYC_SOURCES = {
+    "nyc_emergency_alerts_and_public_safety": urljoin(
+        "https://a858-nycnotify.nyc.gov/Home/", "RecentMessages?lang=en",
+    ),
+    "nyc_subway_service_status": "https://api.subwaynow.app/api/routes",
+    "us_active_weather_alerts": "https://api.weather.gov/alerts/active?point=40.7143,-74.0060",
+    "air_quality_current_estimates": (
+        "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=40.71427&longitude=-74.00597"
+        "&current=us_aqi,pm2_5,pm10&timezone=auto"
+    ),
+}
+
+
+def assignment(task, *caps):
+    return {"task": task, "requires_lookup": bool(caps), "capabilities": list(caps)}
+
+
+def plan(*tasks, answer=""):
+    return InferenceReply(json.dumps({"answer": answer, "tasks": list(tasks)}))
 
 
 class PolicyTests(unittest.TestCase):
-    def worker_fixture(self, task="test", run_id="run"):
+    def worker_fixture(self, task="test", run_id="run", caps=None):
         key = ec.generate_private_key(ec.SECP256R1())
-        caps = ["place_geocoding", "weather_current_conditions", "weather_point_metadata", "quote"]
+        if caps is None:
+            caps = ["place_geocoding", "weather_current_conditions", "weather_point_metadata", "quote"]
         token = issue_token(key, run_id, task, caps, time.time_ns() + 120 * SECOND)
         return WorkerIdentity.verify(token, public_pem(key), run_id), public_pem(key)
 
-    def worker_policy(self, command):
-        identity, public_key = self.worker_fixture()
+    def worker_policy(self, command, caps=None):
+        identity, public_key = self.worker_fixture(caps=caps)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         data = Path(directory.name) / "verification.json"
@@ -263,6 +284,25 @@ class PolicyTests(unittest.TestCase):
                                         check=True, text=True, capture_output=True)
                 self.assertIs(json.loads(result.stdout), expected)
 
+    @unittest.skipUnless(shutil.which("opa"), "OPA CLI is unavailable")
+    def test_nyc_sources_require_exact_url_and_signed_capability(self):
+        for cap, url in NYC_SOURCES.items():
+            command = ["opa", "eval", "--data", "policies", "--stdin-input", "--format", "raw",
+                       "data.makita.worker_allow_destinations"]
+            context = self.worker_policy(command, [cap])
+            other = next(value for key, value in NYC_SOURCES.items() if key != cap)
+            extra = url + ("&" if "?" in url else "?") + "extra=1"
+            for target, expected in ((url, True), (other, False), (extra, False)):
+                with self.subTest(cap=cap, target=target):
+                    action = {
+                        **context, "resource": resource(target), "role": "worker", "method": "GET",
+                        "tool": "fetch_public_url_with_query" if "?" in target else "fetch_public_url",
+                        "destination_countries": ["US"], "expires_at_ns": time.time_ns() + 10_000_000_000,
+                    }
+                    result = subprocess.run(command, input=json.dumps(action), cwd=Path(__file__).resolve().parents[1],
+                                            check=True, text=True, capture_output=True)
+                    self.assertIs(json.loads(result.stdout), expected)
+
     # Check that Rego rejects any blocked or unknown country and requires a nonempty list.
     @unittest.skipUnless(shutil.which("opa"), "OPA CLI is unavailable")
     def test_opa_country_policy_checks_every_destination(self):
@@ -300,6 +340,24 @@ class PolicyTests(unittest.TestCase):
         self.assertNotEqual(actions[0]["action_id"], actions[1]["action_id"])
         self.assertTrue(all(action["run_id"] == "run" and action["role"] == "worker" for action in actions))
         self.assertTrue(all(UUID(action["action_id"]).version == 4 for action in actions))
+
+    @patch("a2a_server.source_catalog")
+    @patch("a2a_server.perform_action")
+    @patch("a2a_server._ask_codex")
+    def test_text_only_roles_cannot_propose_or_execute_lookups(self, infer, perform, catalog):
+        identity, _ = self.worker_fixture(caps=[])
+        infer.return_value = InferenceReply('{"answer":"unverified","fetch_url":"https://example.com/"}')
+        for policy in (PolicySession(1, "run", "worker", identity), PolicySession(1, "run", "synthesizer")):
+            with self.subTest(role=policy.role):
+                reply = ask_codex("Report evidence gaps.", policy=policy)
+                self.assertEqual(reply.text, "unverified")
+                prompt, schema = infer.call_args.args
+                self.assertNotIn("fetch_url", schema["properties"])
+                self.assertNotIn("fetch_url", prompt)
+                self.assertIn("Lookups are unavailable", prompt)
+        self.assertEqual(infer.call_count, 2)
+        catalog.assert_not_called()
+        perform.assert_not_called()
 
     # Check that a broker denial reaches the follow-up inference prompt and the final diagnostics.
     @patch("a2a_server.source_catalog", return_value={})
@@ -363,8 +421,9 @@ class PolicyTests(unittest.TestCase):
 
     @patch("orchestrator.worker_task")
     @patch("orchestrator.ask_codex")
-    def test_unmarked_request_uses_local_planner_and_worker_slots(self, local, worker):
-        local.side_effect = [InferenceReply('{"answer":"","tasks":["first","second"]}'), InferenceReply("local reply")]
+    @patch("orchestrator.source_catalog", return_value={})
+    def test_unmarked_request_uses_local_planner_and_worker_slots(self, catalog, local, worker):
+        local.side_effect = [plan(assignment("first"), assignment("second")), InferenceReply("local reply")]
         worker.return_value = {"worker": "worker", "reply": "evidence"}
         reply = orchestrate("local request", model="base", planner_model="separate-local",
                             cloud_model="hosted", workers=["slot-one", "slot-two"], progress=lambda _: None,
@@ -374,6 +433,80 @@ class PolicyTests(unittest.TestCase):
         self.assertCountEqual([(call.args[1], call.kwargs["model"], call.kwargs["api_key"])
                                for call in worker.call_args_list],
                               [("first", "slot-one", None), ("second", "slot-two", None)])
+
+    @patch("orchestrator.source_catalog", return_value={k: [{}] for k in (*NYC_SOURCES, "place_geocoding")})
+    @patch("orchestrator._ask_codex")
+    @patch("orchestrator.ask_codex", return_value=InferenceReply("summary"))
+    @patch("orchestrator.worker_task", return_value={"worker": "fixture", "reply": "evidence"})
+    def test_cloud_replans_nyc_research_once_before_dispatch(self, worker, local, hosted, catalog):
+        alerts, transit, warnings, air = NYC_SOURCES
+        missing = {"task": "Check events", "requires_lookup": True, "capabilities": []}
+        supported = [
+            assignment("Check NYC notices", alerts), assignment("Check subway", transit),
+            assignment("Check warnings", "place_geocoding", warnings),
+            assignment("Check AQI", "place_geocoding", air),
+        ]
+        hosted.side_effect = [
+            plan(missing, assignment("Check weather", "place_geocoding", warnings, air)),
+            plan(*supported, assignment("Check incidents", "unknown"), answer="Events unavailable"),
+        ]
+        progress = Mock()
+        reply = orchestrate("Is it safe in NYC today?", model="local", workers=["local"] * 5,
+                            cloud_model="hosted", public_planning=True, cloud_api_key=FAKE_CODEX_KEY, progress=progress)
+        self.assertEqual(hosted.call_count, 2)
+        self.assertIn("two-lookup budget", hosted.call_args.args[0])
+        self.assertIn("no matching capability", hosted.call_args.args[0])
+        self.assertCountEqual([(call.args[1], call.kwargs["capabilities"]) for call in worker.call_args_list],
+                              [(task["task"], task["capabilities"]) for task in supported])
+        self.assertIn("Events unavailable", local.call_args.args[0])
+        self.assertIn("Check incidents", local.call_args.args[0])
+        self.assertIn("unavailable in OPA", " ".join(reply.diagnostics))
+
+    @patch("orchestrator.source_catalog", return_value={"nyc_subway_service_status": [{}]})
+    @patch("orchestrator.ask_codex")
+    @patch("orchestrator.worker_task", return_value={"worker": "fixture", "reply": "evidence"})
+    def test_failed_revision_keeps_only_supported_assignments(self, worker, local, catalog):
+        cap = "nyc_subway_service_status"
+        initial = plan(assignment("Check subway", cap), assignment("Duplicate", cap, cap),
+                       {**assignment("Text task", cap), "requires_lookup": False})
+        for failure in (InferenceReply("invalid plan"), RpcError(-32603, "Timed out")):
+            with self.subTest(failure=failure):
+                worker.reset_mock()
+                local.side_effect = [initial, failure, InferenceReply("summary")]
+                reply = orchestrate("Check transit", model="local", workers=["local"] * 3, progress=Mock())
+                worker.assert_called_once()
+                self.assertEqual(worker.call_args.args[1], "Check subway")
+                self.assertIn("Revision failed", " ".join(reply.diagnostics))
+                self.assertIn("only once", local.call_args.args[0])
+                self.assertIn("Text-only task requested", local.call_args.args[0])
+
+    @patch("orchestrator.source_catalog", return_value={"quote": [{}]})
+    @patch("orchestrator._ask_codex")
+    @patch("orchestrator.worker_task")
+    def test_decoded_plan_fields_are_checked_before_replanning(self, worker, hosted, catalog):
+        encoded = "".join(f"\\u{ord(c):04x}" for c in FAKE_CODEX_KEY)
+        unsafe = plan(assignment("Check quote", FAKE_CODEX_KEY))
+        hosted.return_value = InferenceReply(unsafe.text.replace(FAKE_CODEX_KEY, encoded))
+        with self.assertRaisesRegex(RpcError, "possible provider credential"):
+            orchestrate("Check quote", model="local", workers=["local"], progress=Mock(),
+                        cloud_model="hosted", public_planning=True, cloud_api_key=FAKE_CODEX_KEY)
+        hosted.assert_called_once()
+        worker.assert_not_called()
+
+    @patch("orchestrator.worker_task")
+    @patch("orchestrator.ask_codex")
+    @patch("opa_broker.policy_query")
+    def test_missing_catalog_does_not_launch_research(self, query, infer, worker):
+        infer.return_value = plan(assignment("Check subway", "nyc_subway_service_status"))
+        for response, reason in (({}, "lists no worker"), (None, "invalid source catalog"),
+                                 (ActionError("OPA unavailable"), "OPA unavailable")):
+            with self.subTest(reason=reason):
+                query.side_effect = [response]
+                reply = orchestrate("Check subway", model="local", workers=["local"], progress=Mock())
+                self.assertIn(reason, " ".join(reply.diagnostics))
+                self.assertIn("No worker could verify", reply.text)
+        self.assertEqual(infer.call_count, 3)
+        worker.assert_not_called()
 
     @patch("a2a_client.HTTPConnection")
     def test_text_client_planner_selection(self, connection):
@@ -415,7 +548,10 @@ class PolicyTests(unittest.TestCase):
     @patch("orchestrator.worker_task")
     @patch("a2a_server.subprocess.run")
     @patch.dict("os.environ", {"OPENAI_API_KEY": FAKE_OPENAI_KEY, "OPENAI_BASE_URL": "https://example.invalid"})
-    def test_public_planner_and_workers_share_hosted_model_and_synthesize_locally(self, runner, worker, local):
+    @patch("orchestrator.source_catalog", return_value={
+        "nyc_subway_service_status": [{"notes": "fixture-private", "url_template": "https://example.invalid/"}],
+    })
+    def test_public_planner_and_workers_share_hosted_model_and_synthesize_locally(self, catalog, runner, worker, local):
         def codex(command, **options):
             self.assertIn('model_provider="openai"', command)
             self.assertEqual(command[command.index("--model") + 1], "hosted")
@@ -427,7 +563,10 @@ class PolicyTests(unittest.TestCase):
             self.assertIn("Public request", options["input"])
             self.assertNotIn("Worker evidence", options["input"])
             output = Path(command[command.index("--output-last-message") + 1])
-            output.write_text('{"answer":"","tasks":["Review the public topic","Verify the evidence"]}')
+            self.assertIn("nyc_subway_service_status", options["input"])
+            self.assertNotIn("fixture-private", options["input"])
+            self.assertNotIn("example.invalid", options["input"])
+            output.write_text(plan(assignment("Review the public topic"), assignment("Verify the evidence")).text)
             return Mock(returncode=0)
 
         runner.side_effect = codex
@@ -554,12 +693,10 @@ class PolicyTests(unittest.TestCase):
                                          "notes": "Use known coordinates."}]},
             {"weather_point_metadata": [{"id": "nws_points", "url_template": template,
                                          "notes": "Use known coordinates."}]},
-            {},
         ]
         responses = iter([
             {"needed": ["weather_point_metadata"]},
-            {"answer": "", "tasks": [task]},
-            {"needed": ["weather_point_metadata"]},
+            {"answer": "", "tasks": [assignment(task, "weather_point_metadata")]},
             {"answer": "", "fetch_url": url},
             {"answer": "", "fetch_url": ""},
             {"answer": "weather evidence", "fetch_url": ""},
@@ -581,7 +718,10 @@ class PolicyTests(unittest.TestCase):
 
         # Run delegated inference in-process with the worker's supplied model and policy.
         def dispatch(name, task, progress, **options):
-            reply = ask_codex(task, model=options["model"], policy=options["policy"])
+            session = options["policy"]
+            identity, _ = self.worker_fixture(task, session.run_id, options["capabilities"])
+            reply = ask_codex(task, model=options["model"],
+                              policy=PolicySession(session.port, session.run_id, "worker", identity))
             return {"worker": name, "reply": reply.text, "diagnostics": reply.diagnostics}
 
         runner.side_effect = codex
@@ -590,17 +730,17 @@ class PolicyTests(unittest.TestCase):
                             model="local", workers=["local"], progress=lambda _: None)
         self.assertEqual(schemas[1], PLAN_SCHEMA)
         self.assertIn(template, prompts[1])
-        self.assertIn(template, prompts[3])
+        self.assertIn(template, prompts[2])
         self.assertEqual([call.args[1:] for call in query.call_args_list], [
             ("sources", {"role": "worker"}),
             ("sources", {"role": "worker"}),
-            ("sources", {"role": "synthesizer"}),
         ])
         self.assertEqual(worker.call_args.args[1], task)
         worker_policy = worker.call_args.kwargs["policy"]
         self.assertEqual(worker_policy.role, "worker")
         perform.assert_called_once()
-        self.assertEqual(perform.call_args.args[:2], (url, worker_policy))
+        self.assertEqual(perform.call_args.args[0], url)
+        self.assertEqual(perform.call_args.args[1].run_id, worker_policy.run_id)
         self.assertIn(url, reply.text)
         self.assertIn("agentMakita worker 1: OPA action succeeded", reply.diagnostics)
 
@@ -616,13 +756,12 @@ class PolicyTests(unittest.TestCase):
             input='{"role":"worker"}', cwd=Path(__file__).resolve().parents[1],
             check=True, text=True, capture_output=True,
         )
-        query.side_effect = [json.loads(catalog.stdout), json.loads(catalog.stdout), {}]
+        query.side_effect = [json.loads(catalog.stdout), json.loads(catalog.stdout)]
         task = "Resolve São Paulo, Brazil with the place geocoder and fetch modeled current conditions."
         answer = f"São Paulo is 27 °C according to the current model estimate at {CURRENT_URL}."
         infer.side_effect = [InferenceReply(json.dumps(response)) for response in (
             {"needed": ["weather_current_conditions", "place_geocoding"]},
-            {"answer": "", "tasks": [task]},
-            {"needed": ["weather_current_conditions", "place_geocoding"]},
+            {"answer": "", "tasks": [assignment(task, "weather_current_conditions", "place_geocoding")]},
             {"answer": "", "fetch_url": GEOCODE_URL},
             {"answer": "", "fetch_url": CURRENT_URL},
             {"answer": answer, "fetch_url": ""},
@@ -635,7 +774,10 @@ class PolicyTests(unittest.TestCase):
 
         # Run the worker's inference in-process with its supplied OPA session.
         def dispatch(name, task, progress, **options):
-            reply = ask_codex(task, policy=options["policy"])
+            session = options["policy"]
+            identity, _ = self.worker_fixture(task, session.run_id, options["capabilities"])
+            reply = ask_codex(task, model=options["model"],
+                              policy=PolicySession(session.port, session.run_id, "worker", identity))
             return {"worker": name, "reply": reply.text, "diagnostics": reply.diagnostics}
 
         worker.side_effect = dispatch
@@ -647,7 +789,7 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual((geocode[0], current[0]), (GEOCODE_URL, CURRENT_URL))
         self.assertEqual(geocode[1:], current[1:])
         self.assertIn("place_geocoding", infer.call_args_list[1].args[0])
-        self.assertIn("-23.5475", infer.call_args_list[4].args[0])
+        self.assertIn("-23.5475", infer.call_args_list[3].args[0])
         self.assertEqual(reply.text, answer)
 
     @patch("a2a_server.source_catalog", return_value={
@@ -672,7 +814,7 @@ class PolicyTests(unittest.TestCase):
     @patch("orchestrator.worker_task")
     @patch("a2a_server.perform_action")
     @patch("a2a_server._ask_codex")
-    @patch("a2a_server.source_catalog", return_value={
+    @patch("orchestrator.source_catalog", return_value={
         "weather_current_conditions": [{"id": "current"}], "place_geocoding": [{"id": "geo"}],
     })
     def test_opa_planner_can_explain_local_inspection_limit(self, catalog, infer, perform, worker):
@@ -683,7 +825,8 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(reply.text, answer)
         self.assertEqual(infer.call_args.args[1], PLAN_SCHEMA)
         self.assertTrue(infer.call_args_list[0].args[0].endswith("Task:\nhow is my computer doing"))
-        for term in ("weather", "geocod", "ZIP code", "Open-Meteo"):
+        self.assertIn("place_geocoding", infer.call_args.args[0])
+        for term in ('"id": "geo"', "ZIP code", "Open-Meteo"):
             self.assertNotIn(term, infer.call_args.args[0])
         perform.assert_not_called()
         worker.assert_not_called()
@@ -691,8 +834,9 @@ class PolicyTests(unittest.TestCase):
     # Check that planning, delegated work, and synthesis share one OPA run ID and retain worker diagnostics.
     @patch("orchestrator.worker_task")
     @patch("orchestrator.ask_codex")
-    def test_orchestration_shares_one_run_across_roles(self, infer, worker):
-        infer.side_effect = [InferenceReply('{"answer":"","tasks":["lookup"]}'), InferenceReply("summary")]
+    @patch("orchestrator.source_catalog", return_value={"quote": [{}]})
+    def test_orchestration_shares_one_run_across_roles(self, catalog, infer, worker):
+        infer.side_effect = [plan(assignment("lookup", "quote")), InferenceReply("summary")]
         worker.return_value = {"worker": "worker", "reply": "evidence", "diagnostics": ["OPA action denied"]}
         reply = orchestrate("test", model="local", workers=["local"], progress=lambda _: None)
         scopes = [infer.call_args_list[0].kwargs["policy"], worker.call_args.kwargs["policy"],

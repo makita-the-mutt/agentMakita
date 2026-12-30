@@ -109,11 +109,12 @@ def authorize(port: int, action: dict, *, rule: str = "allow") -> None:
 # Request only the catalog a role can use. The planner plans work for the worker role.
 def source_catalog(session: PolicySession) -> dict:
     role = "worker" if session.role == "planner" else session.role
-    try:
-        sources = policy_query(session.port, "sources", {"role": role})
-    except ActionError:
-        return {}
-    return sources if isinstance(sources, dict) else {}
+    sources = policy_query(session.port, "sources", {"role": role})
+    if not isinstance(sources, dict) or any(
+        not name or not isinstance(entries, list) or not entries for name, entries in sources.items()
+    ):
+        raise ActionError("OPA returned an invalid source catalog.")
+    return sources
 
 
 # Check that a resolved address is suitable for a public HTTPS connection.

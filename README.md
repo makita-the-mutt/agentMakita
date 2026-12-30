@@ -11,16 +11,18 @@ agentMakita uses Codex to break a request into subtasks and delegate them to par
 - **Public mode (default).** The A2A text client sends the full prompt to hosted Codex for planning. Delegated workers use the same cloud model, and when they return findings, the orchestrator combines them locally in [LM Studio](https://lmstudio.ai/). Even when agents use cloud inference, OPA denies brokered public HTTPS lookups by default. You control which domains, URL paths, and query strings each agent role can access through the [OPA source catalog](#opa-authorization).
 - **Local planning mode (`--local-planning`).** All model inference is strictly local, including planning, worker execution, and final synthesis. Use this mode for private prompts. Public HTTPS lookups still require OPA authorization.
 
-- Use [weighted source selection](#weighted-source-selection) to give the planner a preferred order among sources that serve the same purpose.
+- Use [weighted source selection](#weighted-source-selection) to give workers a preferred order among sources that serve the same purpose.
 - Use the [outbound region lock](#outbound-country-blocking) to block brokered HTTPS requests by destination country. The bundled policy blocks China, North Korea, and Russia using a local GeoIP database.
 
 ## Table of contents
 
 - [Workflow and architecture](#workflow-and-architecture)
+  - [How the planner checks lookup access](#how-the-planner-checks-lookup-access)
   - [How a worker gets its identity](#how-a-worker-gets-its-identity)
   - [How OPA authorizes a lookup](#how-opa-authorizes-a-lookup)
   - [Request flows](#request-flows)
 - [Getting started](#getting-started)
+  - [Try a public lookup](#try-a-public-lookup)
   - [Dependencies](#dependencies)
 - [Full config.toml example](#full-configtoml-example)
   - [Model IDs and defaults](#model-ids-and-defaults)
@@ -37,6 +39,7 @@ agentMakita uses Codex to break a request into subtasks and delegate them to par
   - [OPA authorization](#opa-authorization)
     - [Short-lived worker identities](#short-lived-worker-identities)
     - [Weighted source selection](#weighted-source-selection)
+    - [NYC safety example](#nyc-safety-example)
     - [Change and test a source permission](#change-and-test-a-source-permission)
     - [Outbound country blocking](#outbound-country-blocking)
       - [Set up GeoIP destination lookups](#set-up-geoip-destination-lookups)
@@ -47,56 +50,98 @@ agentMakita uses Codex to break a request into subtasks and delegate them to par
 
 ## Workflow and architecture
 
+The client, orchestrator, workers, broker and OPA run locally. Each worker gets only the capabilities needed for its assignment. A request can include both research workers and text-only workers. See the [NYC safety example](#nyc-safety-example) for a plan that splits independent lookups across workers.
+
+### How the planner checks lookup access
+
+The orchestrator reads the **worker** catalog from local OPA before planning. Hosted Codex receives the public request and available capability names. With `--local-planning`, LM Studio receives the request, the same names and relevant source guidance. Both planners describe each task with `task`, `requires_lookup` and `capabilities`. The planner can also report unsupported parts of the request in `answer`.
+
+```mermaid
+flowchart TD
+    request{"A2A planning mode?"} -->|Hosted and unavailable| reject["Reject request"]
+    request -->|Local or hosted and enabled| catalog["Read the worker catalog from local OPA"]
+    catalog -->|Hosted| hosted["Hosted Codex<br/>Public request and capability names"]
+    catalog -->|Local| local["LM Studio<br/>Request, names and selected guidance"]
+    hosted --> plan{"Plan contains tasks?"}
+    local --> plan
+    plan -->|No| direct["Return the planner's answer"]
+    plan -->|Yes| check{"All tasks fit the catalog,<br/>lookup budget and worker limit?"}
+    check -->|No| retry{"First plan and a<br/>nonempty catalog?"}
+    retry -->|Yes| revise["Ask the same planner to revise once<br/>Include the plan and validation errors"]
+    revise -->|New plan| plan
+    revise -->|Revision failed| skip
+    retry -->|No| skip["Skip invalid tasks and report gaps"]
+    skip --> valid{"Any supported tasks?"}
+    valid -->|No| gap["Return limitations and diagnostics"]
+    valid -->|Yes| delegate["Prepare supported tasks in parallel"]
+    check -->|Yes| delegate
+```
+
+The text client checks the Agent Card before sending the prompt. It marks hosted requests by default and refuses hosted planning on a local-only listener. Unmarked A2A requests use local planning. An empty or unavailable catalog still permits text tasks. The orchestrator reports which condition it encountered and skips research that needs missing capabilities.
+
+Research tasks must name one or two distinct capabilities from the catalog. Text tasks must have an empty list. Both planning attempts share a 180-second deadline. If the revision times out or returns a malformed plan, the orchestrator keeps the supported assignments from the first plan. The broker enforces the two-request limit even when a single capability has multiple sources.
+
 ### How a worker gets its identity
 
-The client, orchestrator, workers, broker, and OPA run on your computer. A2A messages travel over loopback. The default route uses hosted Codex for planning, capability selection, and worker inference. With `--local-planning`, those calls go to LM Studio. Final synthesis always runs locally.
+All A2A traffic travels over loopback. The sequence shows one supported assignment. Other assignments run in parallel. The task model is the hosted planner model for public work or the configured local worker model for that slot. The orchestrator runs capability selection before starting the worker process.
 
 ```mermaid
 ---
 config:
   sequence:
     mirrorActors: false
-    actorMargin: 28
-    messageMargin: 22
+    actorMargin: 24
+    messageMargin: 18
 ---
 sequenceDiagram
     participant C as A2A client
     participant O as Orchestrator
-    participant M as Codex model
+    participant P as Local OPA
+    participant M as Task model
     participant W as Worker
-    participant P as Broker + OPA
+    participant B as Local broker
 
-    C->>O: Check Agent Card
-    C->>O: Prompt and mode
-    O->>M: Plan the request
-    M-->>O: Independent subtasks
-    O-->>C: Stream progress
-    Note over O,P: Each subtask runs in parallel with its own 180-second budget
-    O->>P: Request worker source catalog
-    P-->>O: Sources grouped by capability
-    O->>M: Task and available<br/>capabilities
-    M-->>O: Selected capabilities
-    O->>O: Sign a short-lived JWT
-    Note over O,W: Worker role, run and invocation IDs,<br/>task hash, capabilities and deadline
-    O->>W: Start worker with JWT and public key via pipe
-    O->>W: A2A task with bearer JWT
-    W->>W: Verify signature, deadline<br/>and task hash. Admit once.
-    W->>M: Task and selected<br/>source guidance
-    opt Public lookup requested
-        M-->>W: Proposed URL
-        W->>P: URL, JWT and action ID
-        P-->>W: Public data or denial
-        W->>M: Lookup result or failure
+    alt Research task
+        O->>P: Refresh worker catalog
+        P-->>O: Available sources
+        O->>M: Task and capability names
+        M-->>O: Independently selected names
+        O->>O: Require the same set as the plan
+        O-->>C: Stream selected names or failure
+    else Text task
+        O-->>C: Stream reason for text-only assignment
     end
-    M-->>W: Findings
-    W-->>O: Return findings over A2A
-    O->>O: Stop this worker
-    O->>M: Combine findings<br/>locally in LM Studio
-    M-->>O: Final answer
-    O-->>C: Deliver final answer
+    opt Assignment passed checks
+        O->>O: Sign a short-lived JWT
+        Note over O,W: Worker role, run and invocation IDs,<br/>task hash, capabilities and deadline
+        O->>W: Start with JWT and public key via pipe
+        O->>W: A2A task with bearer JWT
+        W->>W: Verify signature, deadline and task hash<br/>Admit the task once
+        alt Signed lookup capabilities
+            W->>P: Read worker catalog
+            P-->>W: Sources grouped by capability
+            W->>M: Task and selected source guidance
+            loop Up to two lookup attempts
+                M-->>W: Proposed public URL
+                W->>B: URL, JWT and action ID
+                B->>P: Check URL, then destinations
+                P-->>B: Authorization decisions
+                B-->>W: Public data or failure
+                W->>M: Brokered result or failure
+            end
+        else Empty capabilities
+            W->>M: Task with answer-only format
+        end
+        M-->>W: Findings
+        W-->>O: Findings and diagnostics over A2A
+        O->>O: Stop worker
+    end
+    Note over O,W: After all workers stop
+    O->>O: Combine results and gaps in local LM Studio<br/>Answer only, no lookups
+    O-->>C: Final answer and diagnostics
 ```
 
-The signing key stays with the orchestrator. Model calls receive neither the key nor the JWT. A direct answer skips worker creation and synthesis.
+Each worker's 180-second budget includes capability selection. The orchestrator skips a research assignment if the signing key is missing, the catalog loses a required capability, or the task model fails to confirm the planned set. Progress explains the reason. A text task gets an empty capability list. The signing key stays with the orchestrator and the JWT stays out of model prompts. Final synthesis uses the original request, worker results and reported gaps. Direct answers skip worker creation and synthesis.
 
 ### How OPA authorizes a lookup
 
@@ -110,10 +155,14 @@ config:
     rankSpacing: 32
 ---
 flowchart TD
-    worker["Worker receives a proposed URL"] --> action["Check deadline and record a fresh action ID<br/>At most two attempts per invocation"]
+    role{"Which role handles the task?"} -->|Text-only worker or synthesizer| answer["Answer from supplied evidence<br/>No URL field or broker call"]
+    role -->|Worker with signed capabilities| worker["Model may propose a public URL"]
+    worker -->|URL proposed| action["Check deadline and record a fresh action ID<br/>At most two attempts per invocation"]
+    action -->|Expired or over limit| blocked
     action -->|"JWT, IDs, URL and deadline"| first["1. OPA before DNS<br/>worker_allow<br/>Verify JWT with the configured public key<br/>Check role, IDs, expiry and signed capability<br/>Match HTTPS GET, host, path and query"]
     first -->|Allow| dns["Broker resolves public IP addresses<br/>and maps each to a country using local GeoIP"]
-    dns --> second["2. OPA before connection<br/>worker_allow_destinations<br/>Repeat the identity and URL checks<br/>Require every country to be known and allowed"]
+    dns -->|Resolution or GeoIP failure| blocked
+    dns -->|Resolved addresses| second["2. OPA before connection<br/>worker_allow_destinations<br/>Repeat the identity and URL checks<br/>Require every country to be known and allowed"]
     second -->|Allow| fetch["Broker sends HTTPS GET to an approved IP<br/>The JWT stays local"]
     first -->|Deny| blocked["Stop and report failure<br/>No HTTPS request"]
     second -->|Deny| blocked
@@ -124,7 +173,7 @@ flowchart TD
     classDef success fill:#e4f6ed,stroke:#257a51,color:#16472f
     class first,second policy
     class blocked deny
-    class fetch,result success
+    class fetch,result,answer success
 ```
 
 The worker rejects repeated task submissions and duplicate action IDs in memory. OPA checks each request independently. The standalone listener and one-off command use the same two policy stages under the `standalone` role without a worker JWT.
@@ -135,12 +184,12 @@ The worker rejects repeated task submissions and duplicate action IDs in memory.
 | --- | --- | --- |
 | 1 | Terminal → Text client | You enter or pipe in a prompt. |
 | 2 | Text client ↔ Orchestrator | The client checks the Agent Card and sends the A2A request. |
-| 3 | Orchestrator ↔ Codex | Codex plans two or more independent worker tasks by default, up to `max_workers`. If the limit is one, it plans one task. If you ask to skip delegation, it answers directly and skips to step 8. |
-| 4 | Orchestrator → Workers | The orchestrator selects capabilities, signs a one-task identity, and starts a fresh worker for each A2A subtask. |
-| 5 | Workers ↔ Codex | Each worker verifies its task, uses the selected model, and sends any proposed lookup through the local broker and OPA. |
-| 6 | Workers → Orchestrator | Workers return findings over A2A. The orchestrator stops each worker as it finishes. |
-| 7 | Orchestrator ↔ Codex | Codex combines the worker findings into a final answer. |
-| 8 | Orchestrator → Text client → Terminal | The client shows progress as work happens, including the workers called, subtasks sent, and findings returned. It prints the final answer when the run finishes. |
+| 3 | Orchestrator ↔ OPA and planner | Read the worker catalog, plan up to `max_workers` assignments and validate each one. The planner can revise once. A direct answer goes to step 8. |
+| 4 | Orchestrator → Workers | Confirm research capabilities with the task model. Sign a one-task identity for each accepted assignment and launch its worker. Report skipped work. |
+| 5 | Workers ↔ Codex | Workers with signed capabilities can propose URLs for the local broker. Text-only workers answer from supplied information. |
+| 6 | Workers → Orchestrator | Workers return findings and diagnostics over A2A. The orchestrator stops each worker as it finishes. |
+| 7 | Orchestrator ↔ LM Studio | Combine results and evidence gaps locally with lookups disabled. |
+| 8 | Orchestrator → Text client → Terminal | The default client streams progress, including replanning, capability selections, skipped tasks and findings. The final response carries the answer and diagnostics. |
 
 | Other path | From → To | What happens |
 | --- | --- | --- |
@@ -180,18 +229,18 @@ agentMakita was built and tested on Windows with Windows Subsystem for Linux (WS
 
 5. Set up **GeoIP destination-country lookups**. Install the `maxminddb` reader and Country MMDB when prompted in step 1, or follow the [manual GeoIP setup](#set-up-geoip-destination-lookups). The broker uses these local dependencies to identify the country of each destination IP address before OPA evaluates a brokered HTTPS request. The text-only test in step 4 works without a GeoIP database.
 
-### Try a public search
+### Try a public lookup
 
 After setting up GeoIP, send a public request from a second terminal. The default client and launcher use port `8766`.
 
 ```bash
-python3 -B send_a2a.py 'What is the weather forecast for Seattle, Washington?'
+python3 -B send_a2a.py 'What is the current weather in Seattle, Washington?'
 ```
 
-To run the planning step locally on the same orchestrator, add the flag to the request.
+To plan and run workers locally on the same orchestrator, add the flag to the request.
 
 ```bash
-python3 -B send_a2a.py --local-planning 'What is the weather forecast for Seattle, Washington?'
+python3 -B send_a2a.py --local-planning 'What is the current weather in Seattle, Washington?'
 ```
 
 If you set `MAKITA_PORT` for the restart script, use that value with `--port`. Public HTTPS lookups in both modes require OPA approval.
@@ -306,7 +355,7 @@ python3 -B send_a2a.py 'Summarize the benefits of keeping a checklist.'
 
 If the foreground launch reports `Address already in use`, another process owns the orchestrator port. If an agentMakita listener is already serving cloud planning, try the client command above. If you need a separate instance, add `--port 8767` to both the `orchestrator.py` launch and the `send_a2a.py` command.
 
-The client selects hosted planning by default. Use `--local-planning` for sensitive or unreviewed text. For public planning, hosted Codex receives each delegated task, available source capability names, selected public source descriptions, and any brokered lookup results for that task. Keep source catalog entries suitable for public use. The orchestrator combines worker replies locally. The cloud planner can answer directly when the request skips delegation. Public HTTPS lookups still require OPA authorization. On the A2A wire the client requests hosted planning with `"metadata": {"urn:agentmakita:public-planning": true}` and omits that field for local planning. Existing custom clients that omit the field continue to plan locally.
+The client selects hosted planning by default. Use `--local-planning` for sensitive or unreviewed text. The hosted planner receives the public prompt and worker capability names. A revision also includes the previous plan and validation errors. Hosted workers receive their task, selected public source descriptions and brokered results for that task. Keep source catalog entries suitable for public use. The orchestrator combines worker replies locally. The cloud planner can answer directly when the request skips delegation. Public HTTPS lookups still require OPA authorization. On the A2A wire the client requests hosted planning with `"metadata": {"urn:agentmakita:public-planning": true}` and omits that field for local planning. Existing custom clients that omit the field continue to plan locally.
 
 ## Run the agentMakita orchestrator
 
@@ -450,16 +499,22 @@ OPA denies brokered requests by default. The current source catalog grants the f
 
 | Capability | Permitted HTTPS GET |
 | --- | --- |
-| AMZN stock quote | Yahoo Finance, weight 100, at `query1.finance.yahoo.com/v8/finance/chart/AMZN?range=1d&interval=1d`. CNBC, weight 90, at `quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols=AMZN&requestMethod=itv&exthrs=1&output=json`. |
-| Place geocoding | Open-Meteo at `geocoding-api.open-meteo.com/v1/search` with a URL-encoded public place name, `count=10`, and `language=en`. |
-| Current weather | Open-Meteo at `api.open-meteo.com/v1/forecast` with latitude, longitude, the configured temperature, humidity, weather code and wind speed fields, and `timezone=auto`. |
-| US weather point metadata, daily and hourly forecasts | National Weather Service at `api.weather.gov/points/{latitude},{longitude}`, then `/gridpoints/{office}/{x},{y}/forecast` or `/gridpoints/{office}/{x},{y}/forecast/hourly`. |
+| `stock_quote` | Yahoo Finance, weight 100, at `query1.finance.yahoo.com/v8/finance/chart/AMZN?range=1d&interval=1d`. CNBC, weight 90, at `quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols=AMZN&requestMethod=itv&exthrs=1&output=json`. Both entries cover AMZN only. |
+| `place_geocoding` | Open-Meteo at `geocoding-api.open-meteo.com/v1/search` with a URL-encoded public place name, `count=10`, and `language=en`. |
+| `weather_current_conditions` | Open-Meteo at `api.open-meteo.com/v1/forecast` with latitude, longitude, the configured temperature, humidity, weather code and wind speed fields, and `timezone=auto`. |
+| `weather_point_metadata` | National Weather Service at `api.weather.gov/points/{latitude},{longitude}`. The response supplies the daily and hourly forecast URLs. |
+| `weather_daily_forecast` | National Weather Service at `api.weather.gov/gridpoints/{office}/{x},{y}/forecast`. |
+| `weather_hourly_forecast` | National Weather Service at `api.weather.gov/gridpoints/{office}/{x},{y}/forecast/hourly`. |
+| `nyc_emergency_alerts_and_public_safety` | [Notify NYC](https://a858-nycnotify.nyc.gov/) recent public notices from the English-language feed listed in the [source catalog](policies/sources.json) under `notify_nyc_recent`. This short feed can include updates and cancellations. |
+| `nyc_subway_service_status` | [Subway Now](https://www.subwaynow.app/) route status at `api.subwaynow.app/api/routes`. This third-party feed covers the NYC subway only. |
+| `us_active_weather_alerts` | [National Weather Service](https://www.weather.gov/documentation/services-web-api) active alerts for a US point at `api.weather.gov/alerts/active?point={latitude},{longitude}`. |
+| `air_quality_current_estimates` | [Open-Meteo and CAMS](https://open-meteo.com/en/docs/air-quality-api) at `air-quality-api.open-meteo.com/v1/air-quality` with latitude, longitude, `current=us_aqi,pm2_5,pm10` and `timezone=auto`. These are modeled estimates. |
 
 For example, when you run `python3 -B send_a2a.py 'What is the price of Amazon stock?'`, a worker can request either listed AMZN API URL. The public webpages `www.cnbc.com/quotes/AMZN` and `finance.yahoo.com/quote/AMZN/` fail the source check because their hosts and paths have no matching entry. Even an approved API URL must pass the destination-country check before the broker fetches the quote.
 
-All public HTTPS lookups go through agentMakita’s OPA broker. The A2A client sends the prompt and the planner assigns lookups to workers. A worker, synthesizer, standalone listener, or one-off invocation can propose up to two distinct URLs. For workers the broker requires an explicit Boolean `true` from `POST /v1/data/makita/worker_allow` before resolving the hostname and from `POST /v1/data/makita/worker_allow_destinations` before connecting. Other roles use `allow` and `allow_destinations` on the same loopback listener. A denial, malformed response, timeout, or unavailable OPA blocks the fetch. Text-only answers can still run because they make no brokered requests. Use `--opa-port PORT` or `[a2a].opa_port` if OPA uses a different loopback port.
+All public HTTPS lookups go through agentMakita’s OPA broker. The A2A client sends the prompt and the planner assigns lookups to workers. A worker with signed lookup capabilities, standalone listener or one-off invocation can propose up to two distinct URLs. Text-only workers and the local synthesizer receive an answer-only schema. An unexpected URL field from either role is ignored. For workers the broker requires an explicit Boolean `true` from `POST /v1/data/makita/worker_allow` before resolving the hostname and from `POST /v1/data/makita/worker_allow_destinations` before connecting. Other roles use `allow` and `allow_destinations` on the same loopback listener. A denial, malformed response, timeout, or unavailable OPA blocks the fetch. Text-only answers can still run because they make no brokered requests. Use `--opa-port PORT` or `[a2a].opa_port` if OPA uses a different loopback port.
 
-OPA receives `run_id`, `invocation_id`, `action_id`, `role` (`worker`, `synthesizer`, or `standalone`), `tool`, `method` (`GET`), `resource` (`scheme`, `host`, `path`, and `query` when present), and `expires_at_ns`. Plain URLs use `fetch_public_url`. URLs with query strings use `fetch_public_url_with_query`. agentMakita shares a run ID across stages of a request, generates a fresh action ID for each attempted lookup, and reports the ID and outcome in diagnostics. The listener and OPA endpoint assume trusted local operators.
+OPA receives `run_id`, `invocation_id`, `action_id`, `role` (`worker` or `standalone`), `tool`, `method` (`GET`), `resource` (`scheme`, `host`, `path`, and `query` when present), and `expires_at_ns`. Plain URLs use `fetch_public_url`. URLs with query strings use `fetch_public_url_with_query`. agentMakita shares a run ID across stages of a request, generates a fresh action ID for each attempted lookup, and reports the ID and outcome in diagnostics. The listener and OPA endpoint assume trusted local operators.
 
 The broker supports public HTTPS GET on port 443 and returns up to 64 KiB of text or JSON. It verifies TLS and rejects nonpublic addresses, redirects, URL credentials, and fragments. OPA denies query strings unless the matching source explicitly permits them. The decision and fetch share a 12-second deadline.
 
@@ -477,7 +532,7 @@ Under `makita_sources`, give each source a unique ID and set its lowercase `host
 
 For a source that requires a query string, set an anchored `query_pattern` that matches the entire URL-encoded query and include the query in `path_template`. OPA matches `path_pattern` against the path and `query_pattern` against the string after `?` in its original parameter order. A source without `query_pattern` permits plain paths only.
 
-The local planner asks OPA for the worker catalog. OPA returns only entries for the requested role, grouped by capability and sorted by weight. The model handling the task selects the capabilities needed for the task before agentMakita adds provider instructions to the prompt. A computer-health question needs no public sources. A weather request with coordinates needs a weather source, while a named place may also require geocoding. Before starting each worker, the orchestrator asks the configured worker model to select capabilities for that subtask. This uses the hosted model for public planning. Invalid selections grant no capabilities. Workers, the synthesizer, the standalone listener, and the one-off command use the catalog for their own roles. OPA still authorizes each exact URL independently. A source's weight and URL template do not grant access.
+OPA groups sources by capability and sorts them by weight for the requested role. [Both planners](#how-the-planner-checks-lookup-access) see the full list of worker capability names. Only the local planner receives selected source descriptions. For each research assignment, the task model independently chooses the minimum set of capabilities, including any prerequisites. The orchestrator signs only a matching set. The worker receives guidance for its signed capabilities. Standalone and one-off requests select guidance from the `standalone` catalog. OPA authorizes every URL independently of source ranking.
 
 For a lookup that uses two capabilities, try a weather request with a public place name.
 
@@ -486,6 +541,27 @@ python3 -B send_a2a.py 'Get the current weather for São Paulo, Brazil.'
 ```
 
 The worker resolves the public place name to coordinates, then fetches modeled current conditions in the same task. Coordinates supplied in the prompt skip geocoding. Include a state, province, or country to distinguish places with the same name. Both lookups require OPA authorization and pass through the destination-country checks. Measured station observations require a source that provides them. For a text-only deployment, set `makita_sources` to an empty object. [Open-Meteo geocoding](https://open-meteo.com/en/docs/geocoding-api) · [Open-Meteo current conditions](https://open-meteo.com/en/docs)
+
+#### NYC safety example
+
+After updating the code and policies, [restart agentMakita and OPA](#restart-agentmakita) to load both. Then try a public request.
+
+```bash
+python3 -B send_a2a.py 'Is it safe in New York City today?'
+```
+
+One possible plan uses four workers. The exact assignments depend on the model, the live catalog and the worker limit.
+
+| Task | Capabilities in the plan | What the result can establish |
+| --- | --- | --- |
+| Check recent city notices | `nyc_emergency_alerts_and_public_safety` | Recent official notices, their dates and affected areas. The feed only covers a short window. |
+| Check subway service | `nyc_subway_service_status` | Third-party route status and timestamp. Service changes alone do not establish a safety hazard. |
+| Check weather warnings | `place_geocoding`, `us_active_weather_alerts` | Active warnings for the selected point at lookup time. |
+| Estimate air quality | `place_geocoding`, `air_quality_current_estimates` | Modeled AQI and particulate levels at the selected point. Official air advisories require separate evidence. |
+
+Resolving the city name uses one of each coordinate-based worker's two lookups. Providing coordinates frees that lookup. Recent notices and subway status need no geocoding. The bundled sources cannot establish citywide safety or comprehensively verify incidents, events, other transit modes or local reporting. Missing results leave those questions open.
+
+Watch the progress messages for the selected capability names, an intentional text-only assignment, or a reason for skipping a task. A selection describes permission to request a lookup. Check the final diagnostics for the actual outcome of each broker action. If the new names are missing, [inspect the live OPA catalog](#change-and-test-a-source-permission).
 
 #### Change and test a source permission
 

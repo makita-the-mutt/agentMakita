@@ -18,7 +18,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 import jwt
 
 from a2a_client import A2AClientError, reply_text, send_message
-from a2a_server import InferenceReply, select_capabilities
+from a2a_server import InferenceReply, RpcError, select_capabilities
 from opa_broker import ActionError, PolicySession, authorize, perform_action, resource
 from orchestrator import worker_task
 from worker_identity import SECOND, WorkerIdentity, check_opa, issue_token, prepare_keys, public_pem, signing_key
@@ -129,6 +129,28 @@ class IdentityTests(unittest.TestCase):
         for reply in ('{"needed":["unknown"]}', '{"needed":[1]}', '{}', 'invalid'):
             self.assertEqual(select_capabilities(TASK, {CAP: []}, Mock(return_value=InferenceReply(reply)),
                                                  time.monotonic() + 10), [])
+
+    @patch("orchestrator.subprocess.Popen")
+    @patch("orchestrator._ask_codex")
+    @patch("orchestrator.source_catalog", return_value={CAP: [{}], "other": [{}]})
+    def test_unconfirmed_research_never_launches_text_worker(self, catalog, infer, launch):
+        policy = PolicySession(1, self.run_id, "worker")
+        with patch("orchestrator.signing_key", return_value=self.key):
+            for response, reason in (
+                (InferenceReply('{"needed":[]}'), "selected no capabilities"),
+                (InferenceReply('{"needed":["other"]}'), "Worker model selected other"),
+                (InferenceReply('{"needed":["unknown"]}'), "invalid capability selection"),
+                (RpcError(-32603, "private details"), "failed during inference"),
+            ):
+                with self.subTest(reason=reason):
+                    infer.side_effect = [response]
+                    result = worker_task("test", TASK, Mock(), model="fixture", policy=policy, capabilities=[CAP])
+                    self.assertIn(reason, result["error"])
+                    self.assertNotIn("private details", result["error"])
+            catalog.return_value = {}
+            result = worker_task("test", TASK, Mock(), model="fixture", policy=policy, capabilities=[CAP])
+            self.assertIn("no longer available", result["error"])
+        launch.assert_not_called()
 
     @patch("opa_broker.subprocess.run")
     def test_expired_and_unscoped_workers_cannot_launch_broker(self, runner):
@@ -244,7 +266,10 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(
                 patch("orchestrator.send_message", side_effect=exercise_worker), \
                 patch("orchestrator.source_catalog", return_value={CAP: []}), \
                 patch("orchestrator._ask_codex", return_value=InferenceReply(json.dumps({"needed": [CAP]}))) as select:
-            result = worker_task("test", TASK, Mock(), model="fixture", policy=PolicySession(port, self.run_id, "worker"))
+            progress = Mock()
+            result = worker_task("test", TASK, progress, model="fixture", capabilities=[CAP],
+                                 policy=PolicySession(port, self.run_id, "worker"))
+        progress.assert_any_call(f"test selected lookup capabilities: {CAP}.")
         self.assertEqual(result.get("reply"), "fixture reply", result.get("error"))
         select.assert_called_once()
 
