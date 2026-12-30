@@ -4,9 +4,10 @@
 
 > **Disclaimer** — This is my personal exploratory work and is not associated with my employer.
 
-agentMakita is a Codex-based orchestrator that delegates work to multiple agents in parallel over Agent2Agent (A2A), ranks lookup sources by configurable weights, and uses Open Policy Agent (OPA) to authorize each brokered HTTPS request under its own short-lived, role-bound action identity and enforce GeoIP-based destination country blocks.
+agentMakita is built for a problem that gets harder as you add agents: how do you let several agents tackle a task at once while keeping tight control over what each can do? The Codex-based orchestrator delegates independent subtasks to workers over Agent2Agent (A2A) so they can run in parallel. Open Policy Agent (OPA) authorizes each brokered public HTTPS request under its own short-lived, role-bound action identity. That check applies across the orchestrator, workers, standalone listener, and one-off command.
 
-agentMakita always uses OPA to authorize public HTTPS lookups across the orchestrator, workers, standalone listener, and one-off command. By default, the A2A text client sends the entire prompt to hosted Codex for planning. Delegated workers use the same hosted model. Final synthesis uses [LM Studio](https://lmstudio.ai/). Use `--local-planning` for private prompts to run both planning and workers locally.
+- **Public mode (default).** The A2A text client sends the full prompt to hosted Codex for planning. Delegated workers use the same cloud model, and when they return findings, the orchestrator combines them locally in [LM Studio](https://lmstudio.ai/).
+- **Local planning mode (`--local-planning`).** All model inference is strictly local, including planning, worker execution, and final synthesis. Use this mode for private prompts. Public HTTPS lookups still require OPA authorization.
 
 - Use [weighted source selection](#weighted-source-selection) to give the planner a preferred order among sources that serve the same purpose.
 - Use the [outbound region lock](#outbound-country-blocking) to block brokered HTTPS requests by destination country. The bundled policy blocks China, North Korea, and Russia using a local GeoIP database.
