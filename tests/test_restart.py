@@ -71,12 +71,18 @@ esac
         self.stub("curl", """
 case "$*" in
     */health) if [ -f absent ]; then exit 1; fi ;;
+    */.well-known/agent-card.json) if [ -f missing_listener ]; then exit 1; fi ;;
 esac
 exit 0
 """)
         for cmd in ("journalctl", "lms", "opa"):
             self.stub(cmd, "exit 0")
-        self.stub("systemd-run", 'if [ -f absent ]; then unlink absent; fi')
+        self.stub("systemd-run", """
+case "$*" in
+    *--unit=agentmakita-opa.service*) if [ -f absent ]; then unlink absent; fi ;;
+    *--unit=agentmakita-orchestrator.service*) unlink missing_listener ;;
+esac
+""")
 
     def stub(self, command, body):
         path = self.bin / command
@@ -93,25 +99,63 @@ exit 0
         self.addCleanup(cleanup)
         return proc, proc.stdout.readline().strip()
 
-    def restart(self, port, *, answer="y", managed_pid=0):
+    def restart(self, port, *options, answer="y", managed_pid=0, sourced=False):
         actions = self.repo / "actions"
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             standalone_port = probe.getsockname()[1]
         env = {"PATH": f"{self.bin}:{os.defpath}", "HOME": str(self.repo), "LM_STUDIO_CLI": "lms",
-               "CODEX_API_KEY": secrets.token_hex(16), "ACTIONS": str(actions), "MANAGED_PID": str(managed_pid),
+               "CODEX_API_KEY": secrets.token_hex(16), "BRAVE_API_KEY": secrets.token_hex(16),
+               "ACTIONS": str(actions), "MANAGED_PID": str(managed_pid),
                "MAKITA_PORT": port, "MAKITA_STANDALONE_PORT": str(standalone_port)}
+        command = ["bash", "restart_makita.sh"]
+        if sourced:
+            command = ["bash", "-c", 'source ./restart_makita.sh "$@"', "bash"]
         primary, secondary = pty.openpty()
         try:
             os.write(primary, (answer + "\n").encode())
-            result = subprocess.run(["bash", "restart_makita.sh"], cwd=self.repo, env=env, stdin=secondary,
+            result = subprocess.run([*command, *options], cwd=self.repo, env=env, stdin=secondary,
                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=15)
         finally:
             os.close(secondary)
             os.close(primary)
+        for name in ("CODEX_API_KEY", "BRAVE_API_KEY"):
+            self.assertFalse(env[name] in result.stdout, "Restart exposed a key")
         return result, actions.read_text() if actions.exists() else ""
 
-    def test_service_logs_reach_terminal_before_foreground_exit(self):
+    def test_default_skips_debug_commands_logs_and_catalog(self):
+        _, port = self.listener("orchestrator.py")
+        result, actions = self.restart(port)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("OPA health endpoint is responding", result.stdout)
+        self.assertNotIn("systemctl --user", result.stdout)
+        self.assertNotIn("lms server start", result.stdout)
+        self.assertNotIn("journalctl", actions)
+        self.assertNotIn("lms log stream", actions)
+        self.assertNotIn("--show-catalog", actions)
+
+    def test_sourced_debug_with_either_mode_and_flag_order(self):
+        for options in (("-debug", "--local"), ("--cloud", "-debug")):
+            with self.subTest(options=options):
+                _, port = self.listener("orchestrator.py")
+                if "--local" in options:
+                    (self.repo / "missing_listener").touch()
+                result, actions = self.restart(port, *options, sourced=True)
+                self.assertEqual(result.returncode, 0, result.stdout)
+                self.assertIn("identity --check-opa 8181 --show-catalog", actions)
+                self.assertIn("systemctl --user restart -- agentmakita-opa.service", result.stdout)
+                self.assertIn("lms server start --port 1234", result.stdout)
+                self.assertNotIn(str(self.bin) + ":", result.stdout)
+                self.assertEqual("exec python3" in result.stdout, "--cloud" in options)
+                (self.repo / "actions").unlink()
+
+    def test_debug_rejects_conflicting_modes_before_startup(self):
+        result, actions = self.restart("", "--cloud", "-debug", "--local")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("Usage:", result.stdout)
+        self.assertEqual(actions, "")
+
+    def test_debug_service_logs_reach_terminal_before_foreground_exit(self):
         for cmd, stream in (("lms", "log stream"), ("journalctl", "--follow")):
             self.stub(cmd, f"""
 case "$*" in
@@ -134,7 +178,7 @@ print("foreground exit")
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             port = str(probe.getsockname()[1])
-        result, _ = self.restart(port)
+        result, _ = self.restart(port, "-debug")
         self.assertEqual(result.returncode, 0, result.stdout)
         before_exit, marker, _ = result.stdout.partition("foreground exit")
         self.assertTrue(marker)
@@ -200,6 +244,7 @@ print("foreground exit")
         result, actions = self.restart(port)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("verification.json", result.stdout)
+        self.assertNotIn("journalctl", actions)
         restart = actions.index("restart -- agentmakita-opa.service")
         self.assertLess(actions.index("identity\n"), restart)
         self.assertLess(restart, actions.index("identity --check-opa 8181"))

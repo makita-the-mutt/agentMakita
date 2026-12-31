@@ -1,6 +1,23 @@
 #!/usr/bin/env bash
 # Contains service startup, readiness, and log helpers for restarting LM Studio, OPA, and agentMakita.
 
+if [[ $# == 1 && $1 == --help ]]; then
+    cat <<'EOF'
+Usage: ./restart_makita.sh [--local | --cloud] [-debug]
+       source ./restart_makita.sh [--local | --cloud] [-debug]
+Start stopped components and restart running ones: LM Studio API, OPA, and both agentMakita user services.
+List running components and ask for confirmation before restarting them.
+Prepare worker keys, upgrade the legacy transient OPA service, and verify worker identities with OPA.
+-debug prints service commands, streams LM Studio and service logs, and lists OPA capabilities and sources by agent role.
+--cloud (default) runs the cloud orchestrator in the foreground on the configured port.
+It uses an exported CODEX_API_KEY or OPENAI_API_KEY, in that order, or prompts with input hidden.
+--local uses the background orchestrator service and skips the API key prompt.
+Source the script in Bash to export a newly entered key as both variables for the current session.
+Overrides: LM_STUDIO_CLI, OPA_UNIT, OPA_PORT, MAKITA_PORT, MAKITA_STANDALONE_PORT.
+EOF
+    return 0 2>/dev/null || exit 0
+fi
+
 # Resolve the key for a launch. With a script path, save a newly entered key in the calling Bash session.
 restart_makita_cloud_key() {
     local -
@@ -40,56 +57,63 @@ restart_makita_cloud_key() {
     fi
 }
 
-if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
-    if [[ $# == 1 && ( $1 == --local || $1 == --local-planning ) ]]; then
-        unset -f restart_makita_cloud_key
-        "$BASH" -- "${BASH_SOURCE[0]}" --local
-        return $?
-    fi
-    if (( $# > 0 )) && [[ $# != 1 || ( $1 != --cloud && $1 != --public-planning ) ]]; then
-        unset -f restart_makita_cloud_key
-        printf 'Usage: source ./restart_makita.sh [--local | --cloud]\n' >&2
+# Validate options before prompting for keys, including when sourced in Bash.
+restart_makita_options() {
+    local arg
+    mode=
+    debug=false
+    for arg in "$@"; do
+        case $arg in
+            -debug) debug=true; continue ;;
+            --local|--local-planning|--cloud|--public-planning)
+                if [[ -z $mode ]]; then
+                    mode=$arg
+                    continue
+                fi
+                ;;
+        esac
+        printf 'Usage: ./restart_makita.sh [--local | --cloud] [-debug]\n' >&2
         return 2
-    fi
-    restart_makita_cloud_key "${BASH_SOURCE[0]}" "$@"
+    done
+}
+
+if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
+    # Keep option variables and shell settings out of the calling session.
+    restart_makita_source() {
+        local mode debug
+        unset -f restart_makita_source
+        if ! restart_makita_options "$@"; then
+            unset -f restart_makita_options restart_makita_cloud_key
+            return 2
+        fi
+        unset -f restart_makita_options
+        if [[ $mode == --local || $mode == --local-planning ]]; then
+            unset -f restart_makita_cloud_key
+            "$BASH" -- "${BASH_SOURCE[0]}" "$@"
+        else
+            restart_makita_cloud_key "${BASH_SOURCE[0]}" "$@"
+        fi
+    }
+    restart_makita_source "$@"
     return $?
 fi
 
 set -euo pipefail
-
-if [[ $# == 1 && $1 == --help ]]; then
-    cat <<'EOF'
-Usage: ./restart_makita.sh [--local | --cloud]
-       source ./restart_makita.sh [--local | --cloud]
-Start stopped components and restart running ones: LM Studio API, OPA, and both agentMakita user services.
-List running components and ask for confirmation before restarting them.
-Prepare worker keys, upgrade the legacy transient OPA service, and verify worker identities with OPA.
-Stream command output, the LM Studio server log, and the OPA and agentMakita service journals while the script runs.
---cloud (default) runs the cloud orchestrator in the foreground on the configured port.
-It uses an exported CODEX_API_KEY or OPENAI_API_KEY, in that order, or prompts with input hidden.
---local uses the background orchestrator service and skips the API key prompt.
-Source the script in Bash to export a newly entered key as both variables for the current session.
-Overrides: LM_STUDIO_CLI, OPA_UNIT, OPA_PORT, MAKITA_PORT, MAKITA_STANDALONE_PORT.
-EOF
-    exit 0
-fi
+restart_makita_options "$@"
 
 public_planning=true
 orchestrator_port=
 # Keep API keys out of the environment used to restart local components.
 export -n CODEX_API_KEY OPENAI_API_KEY BRAVE_API_KEY BRAVE_SEARCH_API_KEY
-if (( $# == 0 )) || [[ $# == 1 && ( $1 == --cloud || $1 == --public-planning ) ]]; then
+if [[ $mode == --local || $mode == --local-planning ]]; then
+    public_planning=false
+else
     set +ax
     # Preserve the original port for older launch scripts.
-    if [[ ${1:-} == --public-planning ]]; then
+    if [[ $mode == --public-planning ]]; then
         orchestrator_port=8767
     fi
     restart_makita_cloud_key
-elif [[ $# == 1 && ( $1 == --local || $1 == --local-planning ) ]]; then
-    public_planning=false
-else
-    printf 'Usage: ./restart_makita.sh [--local | --cloud]\n' >&2
-    exit 2
 fi
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
@@ -110,7 +134,11 @@ else
 fi
 
 export XDG_RUNTIME_DIR=${XDG_RUNTIME_DIR:-/run/user/$(id -u)}
-for command in "$lms" systemctl systemd-run journalctl curl timeout python3 ss; do
+commands=("$lms" systemctl systemd-run curl timeout python3 ss)
+if "$debug"; then
+    commands+=(journalctl)
+fi
+for command in "${commands[@]}"; do
     command -v "$command" >/dev/null || { printf 'Missing command: %s\n' "$command" >&2; exit 1; }
 done
 for port in "$opa_port" "${ports[@]}"; do
@@ -119,6 +147,21 @@ for port in "$opa_port" "${ports[@]}"; do
         exit 1
     fi
 done
+
+# Trace service invocations only. Shell tracing would also print key assignments.
+run_service() {
+    if "$debug"; then
+        local arg line=+
+        for arg in "$@"; do
+            if [[ $arg == --setenv=* ]]; then
+                arg='--setenv=<hidden>'
+            fi
+            printf -v line '%s %q' "$line" "$arg"
+        done
+        printf '%s\n' "$line" >&2
+    fi
+    "$@"
+}
 
 # Test whether an HTTP endpoint responds successfully within two seconds.
 probe() {
@@ -148,10 +191,10 @@ start_or_restart_unit() {
     local unit=$1
     if [[ ${unit_action[$unit]:-start} == restart ]]; then
         printf '\n--- Restarting %s (running) ---\n' "$unit"
-        systemctl --user restart -- "$unit"
+        run_service systemctl --user restart -- "$unit"
     else
         printf '\n--- Starting %s (not running) ---\n' "$unit"
-        systemctl --user start -- "$unit"
+        run_service systemctl --user start -- "$unit"
     fi
 }
 
@@ -174,7 +217,7 @@ start_makita_unit() {
                 options+=(--local)
             fi
             printf '\n--- Starting %s (creating transient user unit) ---\n' "$unit"
-            systemd-run --user --unit="$unit" --collect --working-directory="$repo" \
+            run_service systemd-run --user --unit="$unit" --collect --working-directory="$repo" \
                 --property=Restart=on-failure --property=RestartSec=3s --setenv="PATH=$PATH" \
                 "$python" -B -u "$repo/$entrypoint" --port "$port" --opa-port "$opa_port" "${options[@]}"
             ;;
@@ -211,7 +254,7 @@ else
     legacy_pid=$(legacy_opa_pid) || legacy_pid=
 fi
 if [[ $opa_state == not-found || -n $legacy_pid ]]; then
-    "$opa" check --strict "$repo/policies"
+    run_service "$opa" check --strict "$repo/policies"
 fi
 
 # Check all restart targets before making any changes.
@@ -280,10 +323,6 @@ fi
 
 verification=$(python3 -B "$repo/worker_identity.py")
 
-log_pids=()
-journal_args=(--since "$(date '+%Y-%m-%d %H:%M:%S')" --no-pager --output=short-iso
-              --user-unit="$opa_unit" --user-unit="${units[0]}" --user-unit="${units[1]}")
-
 # Stop only the followers we started. On startup failure, include journal lines still pending delivery.
 stop_log_streams() {
     local result=$? pid
@@ -298,16 +337,22 @@ stop_log_streams() {
     fi
     exit "$result"
 }
-trap stop_log_streams EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
+check_args=(--check-opa "$opa_port")
+if "$debug"; then
+    check_args+=(--show-catalog)
+    log_pids=()
+    journal_args=(--since "$(date '+%Y-%m-%d %H:%M:%S')" --no-pager --output=short-iso
+                  --user-unit="$opa_unit" --user-unit="${units[0]}" --user-unit="${units[1]}")
+    trap stop_log_streams EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
-printf '\n--- Following LM Studio, OPA, and agentMakita service logs ---\n'
-# The default journal view includes accessible user and shared journals.
-journalctl --follow --no-tail "${journal_args[@]}" </dev/null &
-log_pids+=("$!")
-"$lms" log stream --source server </dev/null &
-log_pids+=("$!")
+    printf '\n--- Following LM Studio, OPA, and agentMakita service logs ---\n'
+    journalctl --follow --no-tail "${journal_args[@]}" </dev/null &
+    log_pids+=("$!")
+    "$lms" log stream --source server </dev/null &
+    log_pids+=("$!")
+fi
 
 # Verify worker trust before interrupting listeners or the model server.
 if [[ -n $legacy_pid ]]; then
@@ -315,17 +360,17 @@ if [[ -n $legacy_pid ]]; then
         printf 'The OPA service changed since confirmation. Run the restart again.\n' >&2
         exit 1
     fi
-    systemctl --user stop -- "$opa_unit"
+    run_service systemctl --user stop -- "$opa_unit"
 fi
 if [[ $opa_state == loaded && -z $legacy_pid ]]; then
     start_or_restart_unit "$opa_unit"
 else
     printf '\n--- Starting %s (creating transient user unit) ---\n' "$opa_unit"
-    systemd-run --user --unit="$opa_unit" --collect --working-directory="$repo" \
+    run_service systemd-run --user --unit="$opa_unit" --collect --working-directory="$repo" \
         "$opa" "${opa_args[@]}" "$verification"
 fi
 wait_for 'OPA health endpoint' "$opa_url"
-if ! python3 -B "$repo/worker_identity.py" --check-opa "$opa_port"; then
+if ! run_service python3 -B "$repo/worker_identity.py" "${check_args[@]}"; then
     printf 'Restart aborted. Check that %s loads the current policies from %s and the public file %s.\n' \
         "$opa_unit" "$repo/policies" "$verification" >&2
     exit 1
@@ -347,9 +392,9 @@ for i in "${!units[@]}"; do
             printf 'The listener on port %s changed since confirmation. Run the restart again.\n' "$port" >&2
             exit 1
         fi
-        systemctl --user stop -- "$unit"
+        run_service systemctl --user stop -- "$unit"
     else
-        python3 -B "$repo/restart_listener.py" "$port" "$script" --stop "${existing_listener[i]}"
+        run_service python3 -B "$repo/restart_listener.py" "$port" "$script" --stop "${existing_listener[i]}"
     fi
 done
 
@@ -359,9 +404,9 @@ else
     printf '\n--- Starting LM Studio API (not responding) ---\n'
 fi
 if "$lm_running"; then
-    timeout --kill-after=2s 30s "$lms" server stop
+    run_service timeout --kill-after=2s 30s "$lms" server stop
 fi
-timeout --kill-after=2s 30s "$lms" server start --port 1234
+run_service timeout --kill-after=2s 30s "$lms" server start --port 1234
 wait_for 'LM Studio API' "$lm_url"
 
 failed=0
@@ -381,7 +426,7 @@ if "$public_planning" && (( failed == 0 )); then
     printf '\n--- Starting the cloud orchestrator on port %s ---\n' "${ports[0]}"
     (
         export CODEX_API_KEY BRAVE_API_KEY BRAVE_SEARCH_API_KEY
-        exec python3 -B -u "$repo/orchestrator.py" --port "${ports[0]}" --opa-port "$opa_port"
+        run_service exec python3 -B -u "$repo/orchestrator.py" --port "${ports[0]}" --opa-port "$opa_port"
     )
 fi
 exit "$failed"

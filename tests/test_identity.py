@@ -107,6 +107,40 @@ class IdentityTests(unittest.TestCase):
         query.side_effect = [True, False, False, False, {}]
         self.assertEqual(check_opa(8181, self.key), 0)
 
+    @patch("opa_broker.policy_query")
+    def test_startup_catalog_uses_live_role_sources_and_omits_free_text(self, query):
+        worker = {"quote": [{"id": "primary", "notes": "private note"}, {"id": "backup"}]}
+        standalone = {"weather": [{"id": "forecast", "url_template": "private URL"}]}
+        query.side_effect = [True, False, False, False, worker, standalone]
+        with patch("sys.stdout", new_callable=StringIO) as output:
+            self.assertEqual(check_opa(9101, self.key, show_catalog=True), 1)
+        self.assertEqual(output.getvalue(), (
+            "OPA catalog by agent role (shared OPA service on port 9101)\n"
+            "Delegated worker capabilities (tasks assigned by the orchestrator)\n"
+            "  Each worker can use only the capabilities granted for its task.\n"
+            "  quote: primary, backup\n"
+            "Standalone agent capabilities (direct requests and one-off runs)\n"
+            "  weather: forecast\n"
+        ))
+        query.assert_called_with(9101, "sources", {"role": "standalone"})
+
+    @patch("opa_broker.policy_query")
+    def test_identical_role_catalogs_list_sources_once(self, query):
+        catalog = {"quote": [{"id": "primary"}]}
+        query.side_effect = [True, False, False, False, catalog, catalog.copy()]
+        with patch("sys.stdout", new_callable=StringIO) as output:
+            check_opa(8181, self.key, show_catalog=True)
+        self.assertEqual(output.getvalue().count("quote: primary"), 1)
+        self.assertIn("Same capabilities and sources as delegated workers", output.getvalue())
+
+    @patch("opa_broker.policy_query")
+    def test_optional_catalog_distinguishes_empty_and_unavailable(self, query):
+        query.side_effect = [True, False, False, False, {}, ActionError()]
+        with patch("sys.stdout", new_callable=StringIO) as output:
+            self.assertEqual(check_opa(8181, self.key, show_catalog=True), 0)
+        self.assertIn("No lookup capabilities available", output.getvalue())
+        self.assertIn("Could not load the standalone agent's capabilities", output.getvalue())
+
     @unittest.skipUnless(shutil.which("opa"), "OPA CLI is unavailable")
     def test_startup_against_local_opa_with_disposable_keys(self):
         try:
@@ -130,6 +164,13 @@ class IdentityTests(unittest.TestCase):
                     time.sleep(0.02)
                 output = subprocess.check_output([*helper, "--check-opa", str(port)], cwd=ROOT, env=env, text=True)
                 self.assertIn("OPA verified the worker signer", output)
+                self.assertNotIn("OPA catalog", output)
+                output = subprocess.check_output([*helper, "--check-opa", str(port), "--show-catalog"],
+                                                 cwd=ROOT, env=env, text=True)
+                self.assertIn(f"shared OPA service on port {port}", output)
+                self.assertIn("Delegated worker capabilities", output)
+                self.assertIn("Standalone agent capabilities", output)
+                self.assertEqual(output.count("stock_quote: yahoo_stock_quote, cnbc_stock_quote"), 1)
                 with self.assertRaisesRegex(ValueError, "did not accept"):
                     check_opa(port, self.key)
 

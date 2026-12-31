@@ -411,7 +411,7 @@ python3 -B send_a2a.py --local 'Search the web for Python documentation. List th
 | DNS and trusted CA certificates | Resolve provider hostnames and verify TLS for brokered HTTPS connections. |
 | Bash, curl, GNU coreutils, tar, and gzip | Setup and downloads. Bash is needed to launch the installer. The OPA download also uses `sha256sum`. |
 | Git | Clone the repository and use the privacy and Codex development hooks. [Git downloads](https://git-scm.com/downloads) |
-| systemd user manager, `lms` or `lms.exe`, curl, and GNU coreutils | Optional background service and restart workflow. The restart script uses `systemctl`, `systemd-run`, `journalctl`, and `timeout`. Use the foreground commands if the systemd user manager is unavailable. |
+| systemd user manager, `lms` or `lms.exe`, curl, and GNU coreutils | Optional background service and restart workflow. The restart script uses `systemctl`, `systemd-run`, and `timeout`. The `-debug` flag also requires `journalctl`. Use the foreground commands if the systemd user manager is unavailable. |
 | Windows PowerShell (`powershell.exe`) via WSL interop, Windows .NET Framework `System.Device`, and Windows Location services | Optional one-off device location. These come from the Windows host. The installer checks for PowerShell on `PATH`. [Device location](#device-location) |
 
 ## Shared defaults and personal overrides
@@ -721,7 +721,18 @@ The script starts the LM Studio API on port `1234` using `lms.exe` or `lms`, res
 
 When a required agentMakita user unit is missing, the script creates a transient unit. On Linux and WSL it uses `ss` and `/proc` to identify existing listeners on the selected ports. If the port belongs to another application or checkout, the script exits before restarting any components.
 
-The restart terminal streams command stdout and stderr, LM Studio server logs, and journal entries for the OPA and agentMakita user services. In cloud mode, it also shows the foreground orchestrator’s stdout and stderr as requests run. With `--local`, the script returns once startup finishes. To keep watching the background services, run `journalctl --follow --user-unit=agentmakita-opa.service --user-unit=agentmakita-orchestrator.service --user-unit=agentmakita.service`. Substitute your OPA unit name if you set `OPA_UNIT`. For LM Studio, use `lms log stream --source server`.
+By default, the terminal shows startup progress, command output, and errors. In cloud mode, it also shows the foreground orchestrator’s output as requests run.
+
+Add `-debug` to print service commands and follow LM Studio server logs and the OPA and agentMakita service journals while the script runs. After OPA verifies worker trust, the script shows the live [OPA catalog](#opa-source-catalog) by agent role.
+
+Both roles use the same OPA service. **Delegated workers** handle tasks assigned by the orchestrator and can use only the capabilities granted for each task. **Standalone agents** handle direct requests and one-off runs. When both roles have the same capabilities and sources, the script prints the list once. Source IDs appear in policy preference order. The listing does not test provider credentials.
+
+```bash
+./restart_makita.sh -debug
+./restart_makita.sh --local -debug
+```
+
+With `--local`, the script stops following logs and returns once startup finishes. To keep watching the background services, run `journalctl --follow --user-unit=agentmakita-opa.service --user-unit=agentmakita-orchestrator.service --user-unit=agentmakita.service`. Substitute your OPA unit name if you set `OPA_UNIT`. For LM Studio, use `lms log stream --source server`.
 
 The restart script reads the same shared defaults and optional personal overrides as the listeners. `OPA_PORT`, `MAKITA_PORT` and `MAKITA_STANDALONE_PORT` override the configured ports for that launch. If you manage OPA or a listener separately, make sure its startup command uses the matching port. By default, the script manages OPA as `agentmakita-opa.service` and starts it with the repository policies if the unit is absent. Set `OPA_UNIT` if you already run OPA under a different systemd user unit. If OPA is running in a terminal, stop that instance before running the script. Set `LM_STUDIO_CLI` to select a specific CLI executable, or run `./restart_makita.sh --help` for the list of overrides.
 

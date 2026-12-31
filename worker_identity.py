@@ -127,9 +127,22 @@ class WorkerIdentity:
             return True
 
 
-def check_opa(port: int, key: ec.EllipticCurvePrivateKey) -> int:
+def print_catalog(catalog: dict) -> None:
+    """List identifiers in policy preference order, omitting URLs and free-form notes."""
+    from opa_broker import capability_names
+
+    if not catalog:
+        print("  No lookup capabilities available.")
+    for name, entries in sorted(catalog.items()):
+        sources = []
+        if isinstance(entries, list):
+            sources = [capability_names([entry.get("id")]) for entry in entries if isinstance(entry, dict)]
+        print(f"  {capability_names([name])}: {', '.join(sources) or 'unknown'}")
+
+
+def check_opa(port: int, key: ec.EllipticCurvePrivateKey, *, show_catalog: bool = False) -> int:
     """Exercise the worker verifier on loopback without requesting a lookup."""
-    from opa_broker import ActionError, policy_query
+    from opa_broker import ActionError, PolicySession, policy_query, source_catalog
 
     def probe(signer):
         run_id = str(uuid4())
@@ -151,20 +164,40 @@ def check_opa(port: int, key: ec.EllipticCurvePrivateKey) -> int:
         catalog = policy_query(port, "sources", {"role": "worker"})
         if not isinstance(catalog, dict):
             raise ValueError("OPA returned an invalid worker catalog.")
-        return len(catalog)
     except ActionError as error:
         raise ValueError(str(error)) from None
+
+    if show_catalog:
+        print(f"OPA catalog by agent role (shared OPA service on port {port})")
+        print("Delegated worker capabilities (tasks assigned by the orchestrator)")
+        print("  Each worker can use only the capabilities granted for its task.")
+        print_catalog(catalog)
+        print("Standalone agent capabilities (direct requests and one-off runs)")
+        try:
+            standalone = source_catalog(PolicySession(port, "startup", "standalone"))
+        except ActionError:
+            # The optional listing must not change the outcome of the trust check.
+            print("  Could not load the standalone agent's capabilities from OPA.")
+        else:
+            if standalone == catalog:
+                print("  Same capabilities and sources as delegated workers.")
+            else:
+                print_catalog(standalone)
+    return len(catalog)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-opa", type=int, metavar="PORT")
+    parser.add_argument("--show-catalog", action="store_true", help="List OPA sources by agent role after verification")
     args = parser.parse_args()
+    if args.show_catalog and args.check_opa is None:
+        parser.error("--show-catalog requires --check-opa")
     try:
         if args.check_opa is None:
             print(prepare_keys(KEY_DIR))
         else:
-            count = check_opa(args.check_opa, signing_key())
+            count = check_opa(args.check_opa, signing_key(), show_catalog=args.show_catalog)
             print(f"OPA verified the worker signer. Available worker capabilities: {count}.")
             if not count:
                 print("Workers are text-only because OPA lists no worker capabilities.")
