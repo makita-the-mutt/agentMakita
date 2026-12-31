@@ -22,6 +22,7 @@ In both modes, the local broker checks public HTTPS lookups against OPA. You con
 
 - [Workflow and architecture](#workflow-and-architecture)
   - [How the planner checks lookup access](#how-the-planner-checks-lookup-access)
+  - [Signing key lifecycle](#signing-key-lifecycle)
   - [How a worker gets its identity](#how-a-worker-gets-its-identity)
   - [Worker identity lifecycle and trust boundaries](#worker-identity-lifecycle-and-trust-boundaries)
   - [How OPA authorizes a lookup](#how-opa-authorizes-a-lookup)
@@ -98,6 +99,40 @@ client["Text client reads the orchestrator Agent Card"] --> mode{"Request mode?"
 The mode stays the same through delegation and synthesis. The client refuses cloud requests on a local-only orchestrator before sending the prompt. An unmarked A2A request uses local inference throughout. An empty or unavailable catalog still permits text tasks. The orchestrator reports which condition it encountered and skips research that needs missing capabilities.
 
 Research tasks must name one or two distinct capabilities from the catalog. Text tasks must have an empty list. Both planning attempts share a 180-second deadline, separate from the [worker lifetime](#set-the-worker-lifetime). If the revision times out or returns a malformed plan, the orchestrator keeps the supported assignments from the first plan. The broker enforces the two-request limit even when a single capability has multiple sources.
+
+### Signing key lifecycle
+
+The orchestrator reuses the same **P-256 signing key** across restarts in both local and cloud modes. The key has no automatic expiry or rotation. Each worker gets a fresh JWT that expires at its [worker deadline](#set-the-worker-lifetime).
+
+The restart script runs [worker_identity.py](worker_identity.py) as the orchestrator user. For manual setup, run `python3 -B worker_identity.py` as that user. The helper keeps both files outside the repository in `~/.local/share/agentmakita/identity/`. It creates the directory with mode `0700`.
+
+```mermaid
+flowchart TD
+    setup{"Which files are present?"}
+    setup -->|"Neither"| generate["Generate a P-256 key<br/>Save signing.pem with mode 0600"]
+    setup -->|"signing.pem exists"| validate["Check directory and key ownership,<br/>owner-only access and P-256 key"]
+    setup -->|"Only verification.json"| fail["Stop setup<br/>Preserve existing files"]
+    validate -->|"Invalid"| fail
+    validate -->|"Valid"| publicFile{"Does verification.json<br/>match the signing key?"}
+    publicFile -->|"Malformed or mismatched"| fail
+    publicFile -->|"Missing"| write["Derive the public key<br/>Write verification.json"]
+    generate --> write
+    publicFile -->|"Yes, reuse both files"| path["Print the verification.json path"]
+    write --> path
+    path --> check{"Does OPA pass the trust check<br/>with the public key?"}
+    check -->|"No"| blocked["Stop restart before<br/>starting agent listeners"]
+    check -->|"Yes"| ready["Orchestrator signs worker JWTs<br/>OPA verifies them for lookups"]
+    ready -.->|"Manual rotation"| rotate["Stop the orchestrator and OPA<br/>Set both files aside securely<br/>Repeat setup with neither file present"]
+
+    classDef deny fill:#ffefed,stroke:#b74236,color:#76231a
+    classDef success fill:#e4f6ed,stroke:#257a51,color:#16472f
+    class fail,blocked deny
+    class ready success
+```
+
+**Recovery.** If only `verification.json` is missing, rerun the helper to rebuild it from `signing.pem`. If the private key is missing and the public file remains, restore the matching private key or rotate the pair. The public file cannot reconstruct the private key.
+
+**Manual rotation.** After stopping both services and moving the old pair out of the identity directory, [start OPA](#start-opa) with the newly generated `verification.json`. Verify that OPA trusts the new signer before restarting the orchestrator. Keep `signing.pem` private throughout.
 
 ### How a worker gets its identity
 
@@ -566,7 +601,7 @@ verification=$(python3 -B worker_identity.py) &&
   opa run --server --addr=127.0.0.1:8181 --authorization=basic policies "$verification"
 ```
 
-Run the key helper as the orchestrator user. It creates or reuses a P-256 signing key in `~/.local/share/agentmakita/identity/signing.pem` (mode `0600`) and prints the path to `verification.json`. Pass only that public JSON file alongside the policies to OPA. Never load the identity directory or private key into OPA.
+Run the key helper as the orchestrator user. It creates or reuses a P-256 signing key in `~/.local/share/agentmakita/identity/signing.pem` (mode `0600`) and prints the path to `verification.json`. Pass only that public JSON file alongside the policies to OPA. Never load the identity directory or private key into OPA. See the [signing key lifecycle](#signing-key-lifecycle) for recovery and manual rotation.
 
 **Upgrading an existing OPA service.** Run `./restart_makita.sh` from the original checkout. If the running `agentmakita-opa.service` matches the old transient launch command, the confirmation prompt lists it for recreation with the public verification file. The script preserves permanent and custom service definitions. For those services, run `python3 -B worker_identity.py`, add the printed path alongside the updated policies in the OPA command, and restart that service.
 
