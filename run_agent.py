@@ -132,7 +132,8 @@ def main() -> int:
                 f"\n\nTask: {prompt}"
             )
         else:
-            policy = PolicySession(opa_port(parser, args, config), str(uuid4()), "standalone")
+            policy = PolicySession(opa_port(parser, args, config), str(uuid4()), "standalone",
+                                   max_https_response_kib=config.get("a2a", {}).get("max_https_response_kib"))
         reply = ask_codex(prompt, model=model, policy=policy, model_role="one_off")
     except (LocationError, RpcError) as error:
         print(error, file=sys.stderr)

@@ -801,6 +801,7 @@ def main() -> None:
     saved_model = configured_model(parser, settings, f"standalone.{args.agent}")
     model = args.model if args.cloud_worker else local_model(args.model or saved_model)
     policy_port = opa_port(parser, args, config)
+    max_https_response_kib = config.get("a2a", {}).get("max_https_response_kib")
     identity = None
     if args.worker_run_id:
         if not args.no_config:
@@ -809,6 +810,7 @@ def main() -> None:
             with sys.stdin as pipe:
                 context = json.load(pipe)
             identity = WorkerIdentity.verify(context["token"], context["public_key"], str(args.worker_run_id))
+            max_https_response_kib = context.get("max_https_response_kib")
         except (OSError, KeyError, TypeError, ValueError, RecursionError):
             parser.error("Missing, invalid or expired worker identity.")
 
@@ -821,9 +823,11 @@ def main() -> None:
         if identity:
             if not identity.claim_task(prompt):
                 raise RpcError(-32602, "Worker task is invalid, expired or already used.")
-            policy = PolicySession(policy_port, identity.run_id, "worker", identity)
+            policy = PolicySession(policy_port, identity.run_id, "worker", identity,
+                                   max_https_response_kib=max_https_response_kib)
         else:
-            policy = PolicySession(policy_port, str(uuid4()), "standalone")
+            policy = PolicySession(policy_port, str(uuid4()), "standalone",
+                                   max_https_response_kib=max_https_response_kib)
         return ask_codex(prompt, model=model, policy=policy, hosted_api_key=api_key)
 
     serve(port, answer, print_port=args.print_port, worker_token=identity.token if identity else None)

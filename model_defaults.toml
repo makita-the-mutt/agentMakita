@@ -12,6 +12,7 @@ worker = "gpt-6-luna"
 
 [a2a]
 opa_port = 8181
+max_https_response_kib = 1024
 
 [orchestrator]
 port = 8766

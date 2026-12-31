@@ -6,6 +6,7 @@ from copy import deepcopy
 from functools import cache
 from pathlib import Path
 import os
+import sys
 import tomllib
 
 
@@ -85,7 +86,7 @@ def shared_defaults() -> dict:
                     raise ValueError(f"{mode}.{name} must be a non-empty string")
                 models[name] = value.strip()
         validate({key: value for key, value in defaults.items() if key not in modes})
-        for field in ("a2a.opa_port", "orchestrator.port", "orchestrator.max_workers",
+        for field in ("a2a.opa_port", "a2a.max_https_response_kib", "orchestrator.port", "orchestrator.max_workers",
                       "orchestrator.worker_timeout_seconds", "orchestrator.planner.mode", "standalone.default.port"):
             value = defaults
             for key in field.split("."):
@@ -115,14 +116,24 @@ def backend(value: object, name: str, *extra: str, with_mode: bool = True) -> No
             raise ValueError(f"{name}.{field} must be a positive integer")
 
 
+# The broker reads one extra byte to detect an oversized response.
+def https_response_bytes(limit_kib: int) -> int:
+    if type(limit_kib) is not int or not 1 <= limit_kib <= (sys.maxsize - 1) // 1024:
+        raise ValueError("a2a.max_https_response_kib must be a positive integer within the platform read limit")
+    return limit_kib * 1024
+
+
 # Check the structure and values of every supported agentMakita configuration section.
 def validate(config: dict) -> None:
     table(config, "config", {"a2a", "orchestrator", "workers", "standalone", "one_off"})
     # Accept retired access settings in existing files. Rego now governs every lookup.
-    a2a = table(config.get("a2a", {}), "a2a", {"opa_port", "access_mode", "web_search", "shell_network_domains"})
+    a2a = table(config.get("a2a", {}), "a2a", {"opa_port", "max_https_response_kib", "access_mode",
+                                              "web_search", "shell_network_domains"})
     port = a2a.get("opa_port")
     if "opa_port" in a2a and (type(port) is not int or not 1 <= port <= 65535):
         raise ValueError("a2a.opa_port must be an integer from 1 through 65535")
+    if "max_https_response_kib" in a2a:
+        https_response_bytes(a2a["max_https_response_kib"])
     orchestrator = config.get("orchestrator", {})
     backend(orchestrator, "orchestrator", "port", "max_workers", "worker_timeout_seconds", "planner",
             "synthesizer", "cloud_synthesizer", "cloud_model")

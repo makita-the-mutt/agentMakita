@@ -185,7 +185,10 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, model:
             )
             try:
                 with process.stdin as pipe:
-                    pipe.write(json.dumps({"token": worker_token, "public_key": public_pem(key)}).encode())
+                    pipe.write(json.dumps({
+                        "token": worker_token, "public_key": public_pem(key),
+                        "max_https_response_kib": policy.max_https_response_kib,
+                    }).encode())
                 with selectors.DefaultSelector() as ready:
                     ready.register(process.stdout, selectors.EVENT_READ)
                     if not ready.select(min(STARTUP_TIMEOUT, deadline - time.monotonic())):
@@ -288,7 +291,8 @@ def task_problem(item: dict, catalog: dict) -> str:
 
 # Plan the request, run delegated tasks in parallel when needed, and synthesize their results.
 def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callable[[str], None],
-                policy_port: int | None = None, planner_model: str | None = None,
+                policy_port: int | None = None, max_https_response_kib: int | None = None,
+                planner_model: str | None = None,
                 cloud_model: str | None = None, cloud_workers: list[str] | None = None,
                 cloud_synthesis_model: str | None = None, worker_timeout_seconds: int | None = None,
                 public_planning: bool = False, cloud_api_key: str | None = None) -> InferenceReply:
@@ -461,7 +465,8 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
                             capabilities=item["capabilities"],
                             model=worker_model,
                             api_key=cloud_api_key if public_planning else None,
-                            policy=PolicySession(policy_port, run_id, "worker"))
+                            policy=PolicySession(policy_port, run_id, "worker",
+                                                 max_https_response_kib=max_https_response_kib))
                 for name, item, worker_model in assignments]
         completed = [future.result() for future in work]
 
@@ -571,6 +576,7 @@ def main() -> None:
         if cloud_planning:
             cloud_workers.append(slot_settings.get("cloud_model", cloud_default).strip())
     run = partial(orchestrate, model=synthesizer, workers=workers, policy_port=opa_port(parser, args, config),
+                  max_https_response_kib=config.get("a2a", {}).get("max_https_response_kib"),
                   worker_timeout_seconds=settings["worker_timeout_seconds"],
                   planner_model=planner_model,
                   cloud_model=cloud_model, cloud_workers=cloud_workers if cloud_planning else None,

@@ -19,13 +19,13 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
 from git_privacy import RULES
-from makita_config import BRAVE_KEY_ALIASES, BRAVE_KEY_ENV, local_environment
+from makita_config import BRAVE_KEY_ALIASES, BRAVE_KEY_ENV, https_response_bytes, local_environment, shared_defaults
 from worker_identity import SECOND, WorkerIdentity
 
 TOOL = "fetch_public_url"
 QUERY_TOOL = "fetch_public_url_with_query"
 ACTION_SECONDS = 12
-MAX_BODY = 64 * 1024
+MAX_OPA_BODY = 64 * 1024
 BRAVE_HOST = "api.search.brave.com"
 BRAVE_KEY_PATH = Path.home() / ".config" / "agentmakita" / "brave_search_api_key"
 DOMAIN = re.compile(
@@ -43,6 +43,7 @@ class PolicySession:
     run_id: str
     role: str
     identity: WorkerIdentity | None = None
+    max_https_response_kib: int | None = None
 
 
 class ActionError(Exception):
@@ -139,8 +140,8 @@ def policy_query(port: int, rule: str, inputs: dict, *, timeout: float = 3) -> o
         response = connection.getresponse()
         if response.status != 200:
             raise ActionError(f"OPA decision endpoint returned HTTP {response.status}.")
-        body = response.read(MAX_BODY + 1)
-        if len(body) > MAX_BODY:
+        body = response.read(MAX_OPA_BODY + 1)
+        if len(body) > MAX_OPA_BODY:
             raise ActionError("OPA decision exceeded 64 KiB.")
         decision = json.loads(body)
     except (OSError, HTTPException, ValueError, RecursionError):
@@ -468,8 +469,11 @@ class ListingCheck:
 
 
 # Fetch a bounded text or JSON response from a vetted address and verify TLS for the original host.
-def fetch(target: dict, addresses: list, *, opa_port: int) -> str:
+def fetch(target: dict, addresses: list, *, opa_port: int, max_https_response_kib: int | None = None) -> str:
     host = target["host"]
+    if max_https_response_kib is None:
+        max_https_response_kib = shared_defaults()["a2a"]["max_https_response_kib"]
+    max_bytes = https_response_bytes(max_https_response_kib)
 
     # Try the vetted addresses in order and return the first connected socket.
     def connect(_address, timeout, _source_address):
@@ -510,9 +514,9 @@ def fetch(target: dict, addresses: list, *, opa_port: int) -> str:
         if not (content_type.startswith("text/") or content_type == "application/json"
                 or content_type.endswith("+json")):
             raise ActionError("The public endpoint did not return text or JSON.")
-        data = response.read(MAX_BODY + 1)
-        if len(data) > MAX_BODY:
-            raise ActionError("Public HTTPS response exceeded 64 KiB.")
+        data = response.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise ActionError(f"Public HTTPS response exceeded {max_https_response_kib} KiB.")
         if search:
             try:
                 return search_results(data.decode("utf-8"), opa_port, api_key=headers["X-Subscription-Token"])
@@ -529,7 +533,7 @@ def fetch(target: dict, addresses: list, *, opa_port: int) -> str:
 
 
 # Check URL and destination policy within the action's deadline and return the fetch outcome.
-def execute(port: int, action: dict) -> dict:
+def execute(port: int, action: dict, *, max_https_response_kib: int | None = None) -> dict:
     try:
         authorize(port, action)
         if search_endpoint(action["resource"]):
@@ -542,7 +546,7 @@ def execute(port: int, action: dict) -> dict:
         authorize(port, resolved, rule="allow_destinations")
         if time.time_ns() >= action["expires_at_ns"]:
             raise ActionError("The authorization deadline expired.")
-        text = fetch(action["resource"], addresses, opa_port=port)
+        text = fetch(action["resource"], addresses, opa_port=port, max_https_response_kib=max_https_response_kib)
         return {"status": "succeeded", "text": text, "capabilities": approved_capabilities(port, resolved)}
     except PolicyDenied as error:
         return {"status": "denied", "text": str(error)}
@@ -578,8 +582,11 @@ def perform_action(url: str, session: PolicySession, invocation_id: str,
             action["expires_at_ns"] = min(action["expires_at_ns"], session.identity.expires_at_ns)
             timeout = min(timeout, session.identity.remaining())
         # Supervise the entire action, including OPA, DNS and reads, against one hard deadline.
+        command = [sys.executable, "-B", str(Path(__file__).resolve()), "--execute", str(session.port)]
+        if session.max_https_response_kib is not None:
+            command.extend(["--max-https-response-kib", str(session.max_https_response_kib)])
         result = subprocess.run(
-            [sys.executable, "-B", str(Path(__file__).resolve()), "--execute", str(session.port)],
+            command,
             input=json.dumps(action), text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
             timeout=timeout, env=local_environment(brave_search=search_endpoint(target)),
         )
@@ -623,8 +630,9 @@ def perform_action(url: str, session: PolicySession, invocation_id: str,
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute", type=int, required=True)
+    parser.add_argument("--max-https-response-kib", type=int)
     args = parser.parse_args()
-    print(json.dumps(execute(args.execute, json.load(sys.stdin))))
+    print(json.dumps(execute(args.execute, json.load(sys.stdin), max_https_response_kib=args.max_https_response_kib)))
 
 
 if __name__ == "__main__":

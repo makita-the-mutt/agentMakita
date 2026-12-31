@@ -60,6 +60,7 @@ The [Git privacy checks](#git-privacy-checks) run offline. They limit publicatio
   - [Dependencies](#dependencies)
 - [Shared defaults and personal overrides](#shared-defaults-and-personal-overrides)
   - [Set up your personal config.toml](#set-up-your-personal-configtoml)
+  - [Set the HTTPS response limit](#set-the-https-response-limit)
   - [Set the worker lifetime](#set-the-worker-lifetime)
   - [Model IDs and defaults](#model-ids-and-defaults)
   - [If a model is unavailable](#if-a-model-is-unavailable)
@@ -203,7 +204,7 @@ sequenceDiagram
     opt Assignment passed checks
         O->>O: Sign a short-lived JWT
         Note over O,W: Worker role, run and invocation IDs,<br/>task hash, capabilities and deadline
-        O->>W: Start with JWT and public key via pipe
+        O->>W: Send JWT, public key and HTTPS response limit via startup pipe
         W->>W: Verify signature, issuer, audience,<br/>role, IDs and deadline
         W-->>O: Report loopback port after verification
         O->>W: Send A2A task with bearer JWT
@@ -214,7 +215,7 @@ sequenceDiagram
             W->>M: Task and selected source guidance
             loop Up to two lookup attempts
                 M-->>W: Proposed public URL
-                W->>B: URL, JWT and action ID
+                W->>B: URL, JWT, action ID and response limit
                 B->>P: Check URL, then destinations
                 P-->>B: Authorization decisions
                 B-->>W: Public data or failure
@@ -244,10 +245,10 @@ flowchart TD
     subgraph host["Local machine · trusted processes"]
         keys["Key setup · worker_identity.py<br/>Create or reuse a P-256 key pair"]
         keys -->|"Private signing.pem"| issuer["Orchestrator<br/>Set deadline, confirm capabilities<br/>and sign a one-task JWT"]
-        issuer -->|"Startup pipe · JWT and public key"| boot["Worker verifies signature and claims<br/>before opening its loopback listener"]
+        issuer -->|"Startup pipe · JWT, public key and HTTPS response limit"| boot["Worker verifies signature and claims<br/>before opening its loopback listener"]
         boot -->|"Port ready"| admit["Worker checks the A2A bearer token,<br/>deadline and task hash. Admit once."]
         issuer -->|"Loopback A2A · task and bearer JWT"| admit
-        admit -->|"Signed lookup scope only"| broker["Broker receives URL, JWT and IDs<br/>Up to two actions per worker"]
+        admit -->|"Signed lookup scope only"| broker["Broker receives URL, JWT, IDs and response limit<br/>Up to two actions per worker"]
         keys -->|"Public verification.json"| opa["OPA rechecks the JWT and scope<br/>before DNS and before connection"]
         broker <-->|"Local policy input and decisions"| opa
         admit -->|"Completion, failure or timeout"| stop["Orchestrator stops the worker<br/>Replay state ends on exit<br/>JWT expires at the signed deadline"]
@@ -302,9 +303,11 @@ flowchart TD
     second -->|Allow other HTTPS URL| fetch["Broker sends HTTPS GET to an approved IP<br/>The JWT stays local"]
     first -->|Deny| blocked["Stop and report failure<br/>No HTTPS request"]
     second -->|Deny| blocked
-    fetch -->|Specific provider| result["Return public data to the worker"]
-    fetch -->|Brave Search| response{"HTTP 200 and valid web search JSON?"}
-    response -->|No| error["Report provider error without response body"]
+    fetch --> checks{"Expected status and content type?<br/>Body within the configured limit?<br/>Default 1024 KiB"}
+    checks -->|No| error["Report failure without response body"]
+    checks -->|Yes, other provider| result["Return public data to the worker"]
+    checks -->|Yes, Brave Search| response{"HTTP 200 and valid web search JSON?"}
+    response -->|No| error
     response -->|Yes| snippets["Filter results using the OPA country blocklist<br/>Return remaining titles, links and snippets<br/>Do not follow result links"]
 
     classDef policy fill:#e8f0ff,stroke:#37599b,color:#142c55,stroke-width:2px
@@ -413,7 +416,7 @@ python3 -B send_a2a.py --local 'Search the web for Python documentation. List th
 
 ## Shared defaults and personal overrides
 
-[model_defaults.toml](model_defaults.toml) ships with the repository. It sets the cloud and local models, the planner mode, the worker count and lifetime, and the ports for the orchestrator, standalone listener and OPA. Leave this file in place. Without a personal file, agentMakita reads these settings directly and creates no personal file. You still need the dependencies and access to the selected models.
+[model_defaults.toml](model_defaults.toml) ships with the repository. It sets the cloud and local models, the planner mode, the worker count and lifetime, the HTTPS response limit, and the ports for the orchestrator, standalone listener and OPA. Leave this file in place. Without a personal file, agentMakita reads these settings directly and creates no personal file. You still need the dependencies and access to the selected models.
 
 **Which file does the restart script use?** `./restart_makita.sh` and the Python entry points look for `~/.config/agentmakita/config.toml` first. If that file is absent, they use the Git-ignored `config.toml` beside `makita_config.py` in this checkout. Only one file supplies overrides. Passing `--config PATH` to a Python entry point selects that file explicitly.
 
@@ -485,7 +488,7 @@ Use the tables below in your personal file. The `[cloud]` and `[local]` model ta
 
 | Table | Settings |
 | --- | --- |
-| `[a2a]` | `opa_port` sets the loopback OPA port for all agentMakita entry points. The default is `8181`. |
+| `[a2a]` | `opa_port` sets the loopback OPA port for all agentMakita entry points. The default is `8181`. [`max_https_response_kib`](#set-the-https-response-limit) defaults to `1024`. |
 | `[orchestrator]` | `port` defaults to `8766`, `max_workers` to `5` and [`worker_timeout_seconds`](#set-the-worker-lifetime) to `180`. Use `synthesizer` for local synthesis and `cloud_synthesizer` for hosted synthesis. |
 | `[orchestrator.planner]` | Set `mode = "cloud"` with `model` to choose a hosted planner. A local-mode or legacy model-only table configures a local-only listener. |
 | `[workers.defaults]` | `model` selects the default local worker model. `cloud_model` selects the default hosted worker model. |
@@ -496,6 +499,19 @@ Use the tables below in your personal file. The `[cloud]` and `[local]` model ta
 The shared `mode = "local"` entries under `[orchestrator]`, `[workers.defaults]` and `[standalone.default]` describe the local backends. Leave them set to `local`. The `[orchestrator.planner]` mode controls whether the listener accepts cloud requests. Its default is `cloud`, which also permits `--local` requests.
 
 Older files may contain `[a2a]` settings named `access_mode`, `web_search` or `shell_network_domains`. agentMakita ignores these fields. [OPA policy](policies/makita.rego) controls lookup permissions.
+
+### Set the HTTPS response limit
+
+The broker accepts up to **1024 KiB (1 MiB)** per public HTTPS response by default, including Brave Search responses. To allow up to 2 MiB per response, set a positive whole number of KiB in the `[a2a]` table of `~/.config/agentmakita/config.toml`. If the table already exists, add or update just the setting.
+
+```toml
+[a2a]
+max_https_response_kib = 2048
+```
+
+[Restart the affected orchestrator or standalone listener](#restart-individual-listeners) after changing this setting. Local and cloud workers inherit the orchestrator’s limit. One-off commands read the setting on each run. OPA needs no restart.
+
+The broker checks the body size in bytes before decoding text or parsing JSON. A body exactly at the limit passes the size check. If it exceeds the limit, the broker discards the body and reports the configured limit. Larger limits can increase model input. The separate 64 KiB limits for OPA decisions and A2A requests stay unchanged.
 
 ### Set the worker lifetime
 
@@ -805,7 +821,7 @@ All public HTTPS lookups go through agentMakita’s OPA broker. The A2A client s
 
 OPA receives `run_id`, `invocation_id`, `action_id`, `role` (`worker` or `standalone`), `tool`, `method` (`GET`), `resource` (`scheme`, `host`, `path`, and `query` when present), and `expires_at_ns`. Plain URLs use `fetch_public_url`. URLs with query strings use `fetch_public_url_with_query`. agentMakita shares a run ID across stages of a request, generates a fresh action ID for each attempted lookup, and reports the ID and outcome in diagnostics. The listener and OPA endpoint assume trusted local operators.
 
-The broker supports public HTTPS GET on port 443 and returns up to 64 KiB of text or JSON. It verifies TLS and rejects nonpublic addresses, redirects, URL credentials, and fragments. OPA denies query strings unless the matching source explicitly permits them. The decision and fetch share a 12-second deadline.
+The broker supports public HTTPS GET on port 443 and accepts text or JSON up to the [configured response limit](#set-the-https-response-limit) of 1024 KiB by default. It verifies TLS and rejects nonpublic addresses, redirects, URL credentials, and fragments. OPA denies query strings unless the matching source explicitly permits them. The decision and fetch share a 12-second deadline.
 
 #### Reading OPA lookup diagnostics
 
@@ -865,6 +881,7 @@ With one fully blocked search, the answer includes this notice even if other sea
 | `Brave Search returned no web results. Country filtering had no results to evaluate.` | Brave returned a valid search response without web matches. Try shorter public terms. |
 | `Brave Search requires BRAVE_SEARCH_API_KEY or a private brave_search_api_key file.` | The broker lacks credentials. [Configure the key](#general-web-search) for the process running the lookup. |
 | HTTP 401 or 403 from Brave | Check the API key and access to Web Search on the subscription. |
+| `Public HTTPS response exceeded 1024 KiB.` | The response body exceeded the [HTTPS response limit](#set-the-https-response-limit). The message shows the active limit. |
 | HTTP 429 from Brave | Check the plan’s rate and quota limits. Parallel workers can issue searches at the same time. |
 | Unexpected HTTP status, non-JSON response, invalid JSON or missing usable citations | The broker could not extract reliable web results. Provider error bodies stay out of model inputs and diagnostics. |
 | `OPA country policy unavailable or invalid. Search results withheld.` | The broker could not verify the blocklist and withheld the results. Check that OPA has loaded the current policies. |
@@ -934,7 +951,7 @@ With the other bundled entries unchanged, verify that `general_web_search` is ab
 
 Before launching each worker, the orchestrator signs an ES256 JWT with subject `agentmakita:worker:<run_id>:<invocation_id>`, role `worker`, both IDs, a SHA-256 digest of the task text and the selected capabilities (`caps`). Workers on the same request share a run ID and each receives a fresh invocation ID. The [configured worker lifetime](#set-the-worker-lifetime) determines the exact deadline in `expires_at_ns` even though JWT `exp` rounds up to seconds. OPA verifies the signature, issuer, audience, scope and deadline at both authorization stages.
 
-The worker receives its JWT and public key through a startup pipe. The JWT also travels in the loopback A2A authorization header, broker stdin and local OPA input (`worker_token`). Keep OPA input logging and tracing disabled or redact this field. The JWT stays out of model prompts, command arguments, environment variables and progress messages.
+The worker receives its JWT, public key and HTTPS response limit through a startup pipe. The JWT also travels in the loopback A2A authorization header, broker stdin and local OPA input (`worker_token`). Keep OPA input logging and tracing disabled or redact this field. The JWT stays out of model prompts, command arguments, environment variables and progress messages.
 
 Each worker admits its assigned task once and tracks up to two distinct action IDs in memory for that invocation. The orchestrator terminates the worker on completion. Replay tracking covers the worker process. OPA decisions are stateless, and local processes running as the same user remain trusted. Run `python3 -B -m unittest discover -s tests -p test_identity.py` to exercise the flow with disposable keys.
 

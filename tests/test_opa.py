@@ -3,7 +3,7 @@
 
 import argparse
 from contextlib import redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 import os
 from pathlib import Path
@@ -26,7 +26,7 @@ from a2a_server import (
 from makita_config import add_opa_argument, load_config, local_model, opa_port, shared_defaults, validate
 from opa_broker import (
     QUERY_DENIED, SEARCH_DENIED, SEARCH_LIMITED, ActionError, PolicyDenied, PolicySession, authorize, destination_countries,
-    execute, fetch, perform_action, public_address, resolve_public, resource, search_results, stock_symbols,
+    execute, fetch, perform_action, policy_query, public_address, resolve_public, resource, search_results, stock_symbols,
     with_policy_notice,
 )
 from orchestrator import PLAN_SCHEMA, main as orchestrator_main, orchestrate, orchestrator_card, worker_task
@@ -117,18 +117,21 @@ class PolicyTests(unittest.TestCase):
     # Verify that the standalone listener still creates an OPA session with legacy access settings.
     @patch("a2a_server.ask_codex", return_value=InferenceReply("reply"))
     @patch("a2a_server.serve")
-    @patch("a2a_server.load_config", return_value={"a2a": {"access_mode": "standard", "opa_port": 9000}})
+    @patch("a2a_server.load_config", return_value={
+        "a2a": {"access_mode": "standard", "opa_port": 9000, "max_https_response_kib": 256},
+    })
     def test_standalone_loads_policy_even_with_old_access_setting(self, load, serve, infer):
         with patch("sys.argv", ["a2a_server.py"]):
             listener_main()
         serve.call_args.args[1]("test")
         policy = infer.call_args.kwargs["policy"]
         self.assertEqual((policy.port, policy.role), (9000, "standalone"))
+        self.assertEqual(policy.max_https_response_kib, 256)
 
     # Verify that the one-off CLI passes the requested OPA port to its standalone session.
     @patch("run_agent.read_windows_location")
     @patch("run_agent.ask_codex", return_value=InferenceReply("reply"))
-    @patch("run_agent.load_config", return_value={})
+    @patch("run_agent.load_config", return_value={"a2a": {"max_https_response_kib": 512}})
     def test_one_off_skips_location_for_other_prompts_or_when_disabled(self, load, infer, location):
         for flags, prompt in (
             ([], "Summarize this task"),
@@ -141,6 +144,7 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(one_off_main(), 0)
                 policy = infer.call_args.kwargs["policy"]
                 self.assertEqual((policy.port, policy.role), (9001, "standalone"))
+                self.assertEqual(policy.max_https_response_kib, 512)
                 self.assertEqual(infer.call_args.args[0], prompt)
         location.assert_not_called()
 
@@ -176,6 +180,40 @@ class PolicyTests(unittest.TestCase):
                 resource(url)
         self.assertEqual(resource("https://EXAMPLE.com/points/1.0,-2"),
                          {"scheme": "https", "host": "example.com", "path": "/points/1.0,-2"})
+
+    @patch("opa_broker.HTTPConnection")
+    def test_opa_decision_limit_remains_64_kib(self, connect):
+        response = connect.return_value.getresponse.return_value
+        response.status = 200
+        response.read.side_effect = BytesIO(b'{"result":true}'.ljust(65537)).read
+        with self.assertRaisesRegex(ActionError, "OPA decision exceeded 64 KiB"):
+            policy_query(8181, "allow", {})
+        response.read.assert_called_once_with(65537)
+
+    @patch.dict(os.environ, {"BRAVE_SEARCH_API_KEY": FAKE_BRAVE_KEY})
+    @patch("opa_broker.policy_query", return_value=[])
+    @patch("opa_broker.HTTPSConnection")
+    def test_https_response_limit_before_parsing(self, connect, query):
+        response = connect.return_value.getresponse.return_value
+        response.status = 200
+        for url, content_type, payload in (
+            ("https://example.com/", "text/plain", b"text"),
+            (SEARCH_URL, "application/json", search_body(citation("https://example.com/")).encode()),
+        ):
+            response.headers.get_content_type.return_value = content_type
+            for limit, options in ((1024, {}), (2, {"max_https_response_kib": 2})):
+                with self.subTest(url=url, limit=limit):
+                    body = payload.ljust(limit * 1024)
+                    response.read.side_effect = BytesIO(body).read
+                    result = fetch(resource(url), [], opa_port=8181, **options)
+                    if url == SEARCH_URL:
+                        self.assertEqual(json.loads(result)["search_results"][0]["url"], "https://example.com/")
+                    else:
+                        self.assertEqual(result, body.decode())
+                    response.read.side_effect = BytesIO(body + b" ").read
+                    with self.assertRaisesRegex(ActionError, f"Public HTTPS response exceeded {limit} KiB"):
+                        fetch(resource(url), [], opa_port=8181, **options)
+                    response.read.assert_called_with(len(body) + 1)
 
     # Check that the HTTPS request preserves the query string reviewed by OPA.
     @patch("opa_broker.HTTPSConnection")
@@ -263,7 +301,7 @@ class PolicyTests(unittest.TestCase):
         for body, reason in (
             ("<html>", "invalid JSON"), ("{}", "invalid JSON"), ('{"web": {"results": null}}', "invalid JSON"),
             ('{"type": "search", "query": {}}', "no web results"), (search_body(), "no web results"),
-            (search_body({}), "without usable citations"), ("x" * 65537, "exceeded"),
+            (search_body({}), "without usable citations"), ("x" * (1024 * 1024 + 1), "exceeded"),
             (search_body(citation("https://example.org", FAKE_BRAVE_KEY)), "sensitive content"),
         ):
             response.read.return_value = body.encode()
@@ -310,7 +348,7 @@ class PolicyTests(unittest.TestCase):
                 target = resource(SEARCH_URL.replace("python+documentation", quote_plus(terms)))
                 result = execute(8181, {"role": "standalone", "resource": target, "expires_at_ns": 10**24})
                 self.assertEqual(result["status"], "succeeded")
-                fetch_mock.assert_called_with(target, [], opa_port=8181)
+                fetch_mock.assert_called_with(target, [], opa_port=8181, max_https_response_kib=None)
 
     @patch("opa_broker.policy_query")
     @patch("opa_broker.socket.getaddrinfo")
@@ -686,12 +724,12 @@ class PolicyTests(unittest.TestCase):
         authorize_mock.side_effect = None
         fetch.return_value = "response"
         with patch("opa_broker.policy_query", side_effect=ActionError("explanation unavailable")):
-            result = execute(8181, action)
+            result = execute(8181, action, max_https_response_kib=128)
         self.assertEqual(result, {"status": "succeeded", "text": "response", "capabilities": None})
         authorize_mock.assert_called_with(
             8181, {**action, "destination_countries": ["US"]}, rule="allow_destinations",
         )
-        fetch.assert_called_once_with(action["resource"], resolve.return_value, opa_port=8181)
+        fetch.assert_called_once_with(action["resource"], resolve.return_value, opa_port=8181, max_https_response_kib=128)
 
     # Check that the GeoIP lookup normalizes mapped IPv4 addresses and uses geolocated countries.
     def test_country_lookup_uses_geolocation_and_normalizes_mapped_addresses(self):
@@ -807,7 +845,7 @@ class PolicyTests(unittest.TestCase):
                                                  "capabilities": ["stock_quote"]})
         identity, _ = self.worker_fixture(caps=["stock_quote", "stock_symbol_lookup"])
         self.assertTrue(identity.claim_task("test"))
-        session = PolicySession(8181, "run", "worker", identity)
+        session = PolicySession(8181, "run", "worker", identity, max_https_response_kib=256)
         for _ in range(2):
             output, note = perform_action("https://example.com/path?q=private", session, identity.invocation_id)
             self.assertIn("fixture response", output)
@@ -818,6 +856,8 @@ class PolicyTests(unittest.TestCase):
             for sensitive in ("fixture response", "/path", "private", identity.token):
                 self.assertNotIn(sensitive, note)
         actions = [json.loads(call.kwargs["input"]) for call in runner.call_args_list]
+        self.assertEqual(runner.call_args.args[0][-2:], ["--max-https-response-kib", "256"])
+        self.assertNotIn("max_https_response_kib", actions[0])
         self.assertNotEqual(actions[0]["action_id"], actions[1]["action_id"])
         self.assertTrue(all(action["run_id"] == "run" and action["role"] == "worker" for action in actions))
         self.assertTrue(all(UUID(action["action_id"]).version == 4 for action in actions))
@@ -1127,6 +1167,7 @@ planner = "cloud-plan"
 worker = "cloud-work"
 [a2a]
 opa_port = 9101
+max_https_response_kib = 77
 [orchestrator]
 port = 9102
 max_workers = 3
@@ -1147,6 +1188,7 @@ port = 9103
                 options = run.call_args.kwargs
                 self.assertEqual(serve.call_args.args[0], 9102)
                 self.assertEqual(options["policy_port"], 9101)
+                self.assertEqual(options["max_https_response_kib"], 77)
                 self.assertEqual(options["worker_timeout_seconds"], 240)
                 self.assertEqual(options["model"], "base")
                 self.assertEqual(options["planner_model"], "local-plan")
@@ -1192,7 +1234,10 @@ port = 9103
                 self.assertEqual(defaults["orchestrator"]["worker_timeout_seconds"], 180)
                 self.assertEqual(defaults["orchestrator"]["planner"]["mode"], "cloud")
                 self.assertEqual(defaults["standalone"]["default"]["port"], 8765)
+                self.assertEqual(defaults["a2a"]["max_https_response_kib"], 1024)
                 path.write_text("""
+[a2a]
+max_https_response_kib = 2048
 [orchestrator]
 max_workers = 2
 worker_timeout_seconds = 60
@@ -1202,6 +1247,7 @@ model = "private-local-planner"
 model = "local-agent"
 """)
                 custom = load_config(parser, args)
+                self.assertEqual(custom["a2a"]["max_https_response_kib"], 2048)
                 self.assertEqual(custom["orchestrator"]["max_workers"], 2)
                 self.assertEqual(custom["orchestrator"]["worker_timeout_seconds"], 60)
                 self.assertEqual(custom["orchestrator"]["port"], 8766)
@@ -1233,6 +1279,11 @@ model = "local-agent"
             path.parent.mkdir(parents=True)
             path.write_text("[orchestrator]\nport = 9102\n[a2a]\nopa_port = 9101\n")
             self.assertEqual(subprocess.run(command, check=True, **options).stdout.strip(), "9102 8765 9101")
+
+    def test_invalid_https_response_limits(self):
+        for value in (0, -1, True, "64", 1.5, 2**63):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "a2a.max_https_response_kib"):
+                validate({"a2a": {"max_https_response_kib": value}})
 
     def test_invalid_model_defaults_fail_with_file_and_field(self):
         shared_defaults.cache_clear()
@@ -1362,7 +1413,7 @@ model = "local-agent"
         argv = ["a2a_server.py", "--no-config", "--cloud-worker", "--model=hosted",
                 "--worker-run-id", "00000000-0000-4000-8000-000000000001"]
         identity, public_key = self.worker_fixture("Get the public quote", argv[-1])
-        context = StringIO(json.dumps({"token": identity.token, "public_key": public_key}))
+        context = StringIO(json.dumps({"token": identity.token, "public_key": public_key, "max_https_response_kib": 99}))
         with patch("sys.argv", argv), patch("sys.stdin", context), patch.dict(os.environ, {"CODEX_API_KEY": FAKE_CODEX_KEY}):
             listener_main()
             self.assertTrue(serve.call_args.kwargs["worker_token"] == identity.token)
@@ -1374,6 +1425,7 @@ model = "local-agent"
             with self.assertRaises(RpcError):
                 answer("Get the public quote")
         self.assertEqual(perform.call_args.args[2], identity.invocation_id)
+        self.assertEqual(perform.call_args.args[1].max_https_response_kib, 99)
         self.assertTrue(all(identity.token not in str(call) for call in runner.call_args_list))
         self.assertEqual(reply.text, "public quote result")
         self.assertEqual(perform.call_args.args[:2], (url, catalog.call_args.args[0]))
@@ -1565,6 +1617,8 @@ model = "local-agent"
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "config.toml"
             config.write_text("""
+[a2a]
+max_https_response_kib = 144
 [orchestrator]
 synthesizer = "local"
 cloud_synthesizer = "hosted-summary"
@@ -1597,6 +1651,7 @@ cloud_model = "hosted-second"
         options["stream"]("public request", Mock(), public_planning=True)
         self.assertEqual([call.kwargs["model"] for call in hosted.call_args_list], ["hosted"] * 2)
         self.assertEqual([call.kwargs["worker_timeout_seconds"] for call in worker.call_args_list], [300] * 4)
+        self.assertEqual([call.kwargs["policy"].max_https_response_kib for call in worker.call_args_list], [144] * 4)
         self.assertEqual([call.kwargs["api_key"] for call in hosted.call_args_list], [FAKE_CODEX_KEY] * 2)
         self.assertCountEqual([(call.args[1], call.kwargs["model"], call.kwargs["api_key"])
                                for call in worker.call_args_list],
