@@ -6,8 +6,6 @@
 
 **agentMakita runs independent agents in parallel and limits what each one can do.** A local [orchestrator](#workflow-and-architecture) uses Codex to plan the work, dispatches assignments over Agent2Agent (A2A), and combines the results into one answer.
 
-In the [Amazon vs Google stock analysis](#amazon-vs-google-stock-analysis), one worker looks up Amazon (AMZN) while another looks up Google’s parent company, Alphabet (GOOGL). The synthesizer compares their percentage changes from the previous close and cites both sources. Supply tickers for direct quotes with `stock_quote`, or give company names for workers to resolve with `stock_symbol_lookup` first. **Both capabilities work with general web search disabled.**
-
 ## Runtime security
 
 | Control | What agentMakita enforces |
@@ -82,7 +80,7 @@ The [Git privacy checks](#git-privacy-checks) run offline. They limit publicatio
     - [Disable general web search](#disable-general-web-search)
     - [Short-lived worker identities](#short-lived-worker-identities)
     - [Weighted source selection](#weighted-source-selection)
-    - [Amazon vs Google stock analysis](#amazon-vs-google-stock-analysis)
+    - [Worked example — Amazon vs Google stock analysis](#amazon-vs-google-stock-analysis)
     - [Change and test a source permission](#change-and-test-a-source-permission)
     - [Outbound country blocking](#outbound-country-blocking)
       - [Set up GeoIP destination lookups](#set-up-geoip-destination-lookups)
@@ -93,7 +91,7 @@ The [Git privacy checks](#git-privacy-checks) run offline. They limit publicatio
 
 ## Workflow and architecture
 
-The client, orchestrator, workers, broker and OPA run locally. Each worker gets only the capabilities needed for its assignment. A request can include both research workers and text-only workers. See the [Amazon vs Google stock analysis](#amazon-vs-google-stock-analysis) for a plan that splits independent lookups across workers.
+The client, orchestrator, workers, broker and OPA run locally. Each worker gets only the capabilities needed for its assignment. A request can include both research workers and text-only workers. The [Amazon vs Google example](#amazon-vs-google-stock-analysis) shows how the orchestrator splits independent lookups across workers.
 
 ### How the planner checks lookup access
 
@@ -865,6 +863,8 @@ python3 -B send_a2a.py 'Get the current weather for São Paulo, Brazil.'
 The worker resolves the public place name to coordinates, then fetches modeled current conditions in the same task. Coordinates supplied in the prompt skip geocoding. Include a state, province, or country to distinguish places with the same name. Both lookups require OPA authorization and pass through the destination-country checks. Measured station observations require a source that provides them. For a text-only deployment, set `makita_sources` to an empty object. [Open-Meteo geocoding](https://open-meteo.com/en/docs/geocoding-api) · [Open-Meteo current conditions](https://open-meteo.com/en/docs)
 
 #### Amazon vs Google stock analysis
+
+This worked example shows how agentMakita handles a single request from planning to synthesis. Two workers fetch quotes in parallel, one for each company. The synthesizer compares the percentage changes and cites both sources.
 
 **Symbol lookup and quotes both work with [general web search disabled](#disable-general-web-search).** To scope agents to these tasks, enable only `yahoo_stock_symbol_lookup`, `yahoo_stock_quote` and `cnbc_stock_quote` in [the catalog](policies/sources.json). If you disable symbol lookup too, supply tickers for price comparisons. After changing code and policies, [restart agentMakita and OPA](#restart-agentmakita) to load both.
 
