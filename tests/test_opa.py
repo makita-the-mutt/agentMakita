@@ -14,7 +14,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import MagicMock, Mock, patch
-from urllib.parse import urljoin
+from urllib.parse import quote_plus, urljoin
 from uuid import UUID
 
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -25,8 +25,9 @@ from a2a_server import (
 )
 from makita_config import add_opa_argument, load_config, local_model, opa_port, shared_defaults, validate
 from opa_broker import (
-    ActionError, PolicySession, authorize, destination_countries, execute, fetch, perform_action,
-    public_address, resolve_public, resource, stock_symbols,
+    QUERY_DENIED, SEARCH_DENIED, SEARCH_LIMITED, ActionError, PolicyDenied, PolicySession, authorize, destination_countries,
+    execute, fetch, perform_action, public_address, resolve_public, resource, search_results, stock_symbols,
+    with_policy_notice,
 )
 from orchestrator import PLAN_SCHEMA, main as orchestrator_main, orchestrate, orchestrator_card, worker_task
 from run_agent import main as one_off_main
@@ -36,6 +37,10 @@ FAKE_CODEX_KEY = "-".join(("test", "codex"))
 FAKE_OPENAI_KEY = "-".join(("test", "openai"))
 
 SEARCH_URL = "https://lite.duckduckgo.com/lite/?q=python+documentation"
+EMPTY_SEARCH_MESSAGE = (
+    "OPA authorized the search request and destination. DuckDuckGo Lite returned no usable search results. "
+    "Country filtering had no results to evaluate. No content was returned."
+)
 SYMBOL_URL = "https://query1.finance.yahoo.com/v1/finance/search?q=Anthropic&quotesCount=10&newsCount=0&listsCount=0"
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search?name=S%C3%A3o%20Paulo%2C%20Brazil&count=10&language=en"
 CURRENT_URL = (
@@ -174,12 +179,13 @@ class PolicyTests(unittest.TestCase):
         response.read.return_value = b"{}"
         target = resource(GEOCODE_URL)
         self.assertEqual(target["query"], GEOCODE_URL.split("?", 1)[1])
-        self.assertEqual(fetch(target, []), "{}")
+        self.assertEqual(fetch(target, [], opa_port=8181), "{}")
         self.assertEqual(connect.return_value.request.call_args.args,
                          ("GET", f"/v1/search?{target['query']}"))
 
+    @patch("opa_broker.policy_query", return_value=["IR"])
     @patch("opa_broker.HTTPSConnection")
-    def test_search_returns_citations_without_following_links(self, connect):
+    def test_search_returns_citations_without_following_links(self, connect, query):
         response = connect.return_value.getresponse.return_value
         response.status = 200
         response.headers.get_content_type.return_value = "text/html"
@@ -187,11 +193,15 @@ class PolicyTests(unittest.TestCase):
             <a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.python.org%2F&amp;rut=x"
                class="result-link">Python &amp; <b>docs</b></a>
             <td class="result-snippet">Read the <b>manual</b>.</td>
+            <a class="result-link" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fnews.example.IR%2F">Hidden</a>
+            <td class="result-snippet">Discard the wrapped result</td>
             <a class="result-link" href="javascript:ignore()">Ignore</a>
             <td class="result-snippet">Discard this</td>
             <a class="result-link" href="https://www.python.org/">Python</a>
             <td class="result-snippet">Home page</td>"""
-        results = json.loads(fetch(resource(SEARCH_URL), []))
+        results = json.loads(fetch(resource(SEARCH_URL), [], opa_port=9000))
+        self.assertEqual(results["opa_excluded"], 1)
+        query.assert_called_once_with(9000, "search_blocked_countries", {})
         self.assertEqual(results["search_results"], [
             {"title": "Python & docs", "url": "https://docs.python.org/", "snippet": "Read the manual."},
             {"title": "Python", "url": "https://www.python.org/", "snippet": "Home page"},
@@ -200,7 +210,162 @@ class PolicyTests(unittest.TestCase):
         connect.return_value.request.assert_called_once()
         response.read.return_value = b"<html>Challenge or no matches</html>"
         with self.assertRaisesRegex(ActionError, "no usable search results"):
-            fetch(resource(SEARCH_URL), [])
+            fetch(resource(SEARCH_URL), [], opa_port=9000)
+
+    @patch("opa_broker.policy_query")
+    @patch("opa_broker.resolve_public")
+    @patch("opa_broker.fetch")
+    def test_search_query_country_check_precedes_dns_and_fetch(self, fetch_mock, resolve, query):
+        for terms, code in (
+            ("temu.cn", "CN"), ('site:"shop.TEMU.CN" details', "CN"), ("site:cn", "CN"),
+            ("site:.cn", "CN"), ("example。中国", "CN"), ("example.xn--fiqs8s", "CN"),
+            ("news.example.ir", "IR"), ("example.kp", "KP"), ("site:example.ru", "RU"),
+            ("example.tr.", "TR"), ("sources example.ua", "UA"), ("example.ca", "CA"),
+        ):
+            with self.subTest(terms=terms):
+                query.side_effect = [True, [code]]
+                target = resource(SEARCH_URL.split("=")[0] + "=" + quote_plus(terms))
+                result = execute(9000, {"role": "worker", "resource": target, "expires_at_ns": 10**24})
+                self.assertEqual(result["status"], "denied")
+                self.assertIn(QUERY_DENIED, result["text"])
+                self.assertIn("country=" + code, result["text"])
+                query.assert_called_with(9000, "search_blocked_countries", {})
+        for invalid in (None, ["cn"], ActionError("offline")):
+            query.side_effect = [True, invalid]
+            result = execute(9000, {"resource": resource(SEARCH_URL), "expires_at_ns": 10**24})
+            self.assertEqual(result["status"], "blocked or failed")
+            self.assertIn("Search request withheld", result["text"])
+            self.assertIn("Search request withheld", with_policy_notice("Answer", ["OPA action id: " + result["text"]]))
+        resolve.assert_not_called()
+        fetch_mock.assert_not_called()
+
+    @patch("opa_broker.policy_query")
+    @patch("opa_broker.resolve_public", return_value=[])
+    @patch("opa_broker.destination_countries", return_value=["US"])
+    @patch("opa_broker.fetch", return_value="fixture")
+    def test_search_query_uses_only_live_country_domains(self, fetch_mock, countries, resolve, query):
+        for terms, blocked in (("temu.com China cn", ["CN"]), ("example.cn.org example.cnn", ["CN"]),
+                               ("temu.cn", ["IR"]), ("temu.cn", [])):
+            with self.subTest(terms=terms, blocked=blocked):
+                query.side_effect = [True, blocked, True, ["general_web_search"]]
+                target = resource(SEARCH_URL.split("=")[0] + "=" + quote_plus(terms))
+                result = execute(8181, {"role": "standalone", "resource": target, "expires_at_ns": 10**24})
+                self.assertEqual(result["status"], "succeeded")
+                fetch_mock.assert_called_with(target, [], opa_port=8181)
+
+    @patch("opa_broker.policy_query")
+    @patch("opa_broker.socket.getaddrinfo")
+    def test_search_filters_whole_results_before_limit_without_dns(self, resolve, query):
+        query.return_value = ["CN", "IR", "KP", "RU", "TR", "UA"]
+        html = "".join(
+            f'<a class="result-link" href="https://news.example.{suffix}/">Hidden title</a>'
+            '<td class="result-snippet">Hidden snippet</td>'
+            for suffix in ("cn", "IR", "kp", "ru", "tr", "ua", "xn--mgba3a4f16a", "xn--p1ai",
+                           "xn--fiqs8s", "xn--j1amh")
+        )
+        html += """
+            <a class="result-link" href="https://example.org/a">See example.ir</a>
+            <a class="result-link" href="https://example.org/b">Other source</a>
+            <td class="result-snippet">Link to https://example.gov.ir/ here</td>
+            <a class="result-link" href="https://example.org/?next=https%3A%2F%2Fexample.ir">Redirect</a>
+            <a class="result-link" href="https://news.ir.example.org/">Iran coverage</a>
+            <td class="result-snippet">Allowed article</td>"""
+        results = json.loads(search_results(html, 8181))
+        self.assertEqual(results["opa_excluded"], 13)
+        self.assertEqual(results["search_results"], [
+            {"title": "Iran coverage", "url": "https://news.ir.example.org/", "snippet": "Allowed article"}
+        ])
+        resolve.assert_not_called()
+
+    @patch("opa_broker.policy_query")
+    def test_search_uses_live_country_policy_and_fails_closed(self, query):
+        html = ('<a class="result-link" href="https://example.ca/">Title</a>'
+                '<td class="result-snippet">Snippet</td>')
+        for countries in (None, True, "CA", [None], ["ca"], ["CAN"]):
+            query.return_value = countries
+            with self.subTest(countries=countries), self.assertRaisesRegex(ActionError, "country policy unavailable"):
+                search_results(html, 8181)
+        query.return_value = ["CA"]
+        with self.assertRaisesRegex(PolicyDenied, "OPA country policy blocked all usable results.*blocked=1, returned=0"):
+            search_results(html, 8181)
+        query.return_value = []
+        self.assertEqual(len(json.loads(search_results(html * 11, 8181))["search_results"]), 10)
+        query.side_effect = ActionError("OPA decision endpoint returned HTTP 401.")
+        with self.assertRaisesRegex(ActionError, "Reload OPA"):
+            search_results(html, 8181)
+
+    @patch("opa_broker.policy_query")
+    @patch("opa_broker.HTTPSConnection")
+    @patch("opa_broker.resolve_public", return_value=[])
+    @patch("opa_broker.destination_countries", return_value=["US"])
+    @patch("a2a_server._ask_codex")
+    def test_search_outcomes_reach_worker_and_redacted_diagnostics(self, infer, countries, resolve, connect, query):
+        response = connect.return_value.getresponse.return_value
+        response.status = 200
+        response.headers.get_content_type.return_value = "text/html"
+        blocked = (b'<a class="result-link" href="https://example.ir/">Hidden title</a>'
+                   b'<td class="result-snippet">Hidden snippet</td>')
+        allowed = b'<a class="result-link" href="https://example.org/">Allowed title</a>'
+        action = {"role": "standalone", "resource": resource(SEARCH_URL), "expires_at_ns": 10**24}
+        for html, decisions, status, detail, notice in (
+            (blocked, [["IR"]], "denied", "blocked=1, returned=0", "no usable content because OPA"),
+            (blocked + allowed, [["IR"], ["general_web_search"]], "succeeded", "blocked=1, returned=1",
+             "OPA country policy blocked some results in one search"),
+            (b"", [], "blocked or failed", EMPTY_SEARCH_MESSAGE, ""),
+            (allowed, [None], "blocked or failed", "Search results withheld", "OPA country policy unavailable"),
+        ):
+            with self.subTest(detail=detail):
+                response.read.return_value = html
+                query.reset_mock()
+                query.side_effect = [True, ["IR"], True, *decisions]
+                result = execute(8181, action)
+                self.assertEqual(result["status"], status)
+                infer.side_effect = [
+                    InferenceReply(json.dumps({"answer": "", "fetch_url": SEARCH_URL})),
+                    InferenceReply('{"answer":"Evidence limited.","fetch_url":""}'),
+                ]
+                with patch("opa_broker.subprocess.run", return_value=Mock(stdout=json.dumps(result))):
+                    reply = ask_codex("Search.", policy=PolicySession(8181, "run", "standalone"), catalog={})
+                prompt = infer.call_args.args[0]
+                note, = reply.diagnostics
+                self.assertIn(detail, note)
+                self.assertNotIn("python+documentation", note)
+                self.assertNotIn("Hidden", prompt + note)
+                self.assertNotIn("example.ir", prompt + note)
+                self.assertEqual("Allowed title" in prompt, status == "succeeded")
+                if "blocked=" in detail:
+                    self.assertIn("OPA country policy blocked", prompt)
+                    self.assertIn("host=lite.duckduckgo.com, capability=general_web_search", note)
+                if notice:
+                    self.assertIn(notice, reply.text)
+                else:
+                    self.assertIn(EMPTY_SEARCH_MESSAGE, prompt)
+                    self.assertEqual([call.args[1] for call in query.call_args_list],
+                                     ["allow", "search_blocked_countries", "allow_destinations"])
+                    self.assertEqual(reply.text, "Evidence limited.")
+
+    def test_policy_summary_distinguishes_full_partial_and_empty_searches(self):
+        notes = [
+            f"OPA action abc: {SEARCH_DENIED}",
+            f"OPA action def: {EMPTY_SEARCH_MESSAGE}",
+            f"OPA action ghi: {SEARCH_LIMITED}",
+            f"OPA action jkl: {SEARCH_LIMITED}",
+        ]
+        answer = with_policy_notice("Evidence limited.", notes)
+        self.assertIn("One search returned no usable content because OPA", answer)
+        self.assertIn("blocked some results in 2 other searches", answer)
+        self.assertEqual(with_policy_notice(answer, notes), answer)
+
+    @unittest.skipUnless(shutil.which("opa"), "OPA CLI is unavailable")
+    def test_search_country_endpoint_exposes_only_the_configured_list(self):
+        command = ["opa", "eval", "--data", "policies", "--stdin-input", "--format", "raw"]
+        for method, expected in (("POST", True), ("GET", False)):
+            request = {"method": method, "path": ["v1", "data", "makita", "search_blocked_countries"]}
+            query = ('[data.system.authz.allow, data.makita.search_blocked_countries] '
+                     'with data.makita_blocked_destination_countries as ["CA"]')
+            result = subprocess.run([*command, query], input=json.dumps(request), text=True,
+                                    capture_output=True, check=True, cwd=Path(__file__).resolve().parents[1])
+            self.assertEqual(json.loads(result.stdout), [expected, ["CA"]])
 
     @unittest.skipUnless(shutil.which("opa"), "OPA CLI is unavailable")
     def test_search_switch_controls_discovery_and_both_authorization_stages(self):
@@ -432,11 +597,13 @@ class PolicyTests(unittest.TestCase):
         fetch.assert_not_called()
         authorize_mock.side_effect = None
         fetch.return_value = "response"
-        self.assertEqual(execute(8181, action)["status"], "succeeded")
+        with patch("opa_broker.policy_query", side_effect=ActionError("explanation unavailable")):
+            result = execute(8181, action)
+        self.assertEqual(result, {"status": "succeeded", "text": "response", "capabilities": None})
         authorize_mock.assert_called_with(
             8181, {**action, "destination_countries": ["US"]}, rule="allow_destinations",
         )
-        fetch.assert_called_once_with(action["resource"], resolve.return_value)
+        fetch.assert_called_once_with(action["resource"], resolve.return_value, opa_port=8181)
 
     # Check that the GeoIP lookup normalizes mapped IPv4 addresses and uses geolocated countries.
     def test_country_lookup_uses_geolocation_and_normalizes_mapped_addresses(self):
@@ -531,23 +698,36 @@ class PolicyTests(unittest.TestCase):
                                         text=True, capture_output=True)
                 self.assertIs(json.loads(result.stdout), expected)
 
-    # Check that repeated lookups get distinct action IDs and omit the URL and response body from diagnostics.
+    # Check that diagnostics identify the matching grant without exposing the path, query or response.
     @patch("opa_broker.subprocess.run")
     def test_each_call_has_a_fresh_action_id_and_sanitized_diagnostic(self, runner):
-        runner.return_value.stdout = '{"status":"succeeded", "text":"fixture response"}'
-        identity, _ = self.worker_fixture()
+        runner.return_value.stdout = json.dumps({"status": "succeeded", "text": "fixture response",
+                                                 "capabilities": ["stock_quote"]})
+        identity, _ = self.worker_fixture(caps=["stock_quote", "stock_symbol_lookup"])
         self.assertTrue(identity.claim_task("test"))
         session = PolicySession(8181, "run", "worker", identity)
         for _ in range(2):
-            output, note = perform_action("https://example.com/path", session, identity.invocation_id)
+            output, note = perform_action("https://example.com/path?q=private", session, identity.invocation_id)
             self.assertIn("fixture response", output)
-            self.assertIn("https://example.com/path", output)
-            self.assertNotIn("fixture response", note)
-            self.assertNotIn("example.com", note)
+            self.assertIn("https://example.com/path?q=private", output)
+            self.assertNotIn("Worker grants", output)
+            self.assertIn("public HTTPS GET succeeded. host=example.com, capability=stock_quote, reason=OPA allowed", note)
+            self.assertIn("Worker grants=stock_quote+stock_symbol_lookup.", note)
+            for sensitive in ("fixture response", "/path", "private", identity.token):
+                self.assertNotIn(sensitive, note)
         actions = [json.loads(call.kwargs["input"]) for call in runner.call_args_list]
         self.assertNotEqual(actions[0]["action_id"], actions[1]["action_id"])
         self.assertTrue(all(action["run_id"] == "run" and action["role"] == "worker" for action in actions))
         self.assertTrue(all(UUID(action["action_id"]).version == 4 for action in actions))
+
+    @patch("opa_broker.subprocess.run")
+    def test_success_with_missing_or_malformed_approval_detail(self, runner):
+        for names in (None, ["invalid\nprivate"], {"capabilities": "private"}):
+            runner.return_value.stdout = json.dumps({"status": "succeeded", "text": "fixture", "capabilities": names})
+            _, note = perform_action("https://example.com/", PolicySession(8181, "run", "standalone"), "invocation")
+            self.assertIn("succeeded. host=example.com, capability=unknown", note)
+            self.assertNotIn("private", note)
+            self.assertNotIn("Worker grants", note)
 
     @patch("a2a_server.source_catalog")
     @patch("a2a_server.perform_action")
@@ -580,7 +760,8 @@ class PolicyTests(unittest.TestCase):
         perform.return_value = ("OPA denied this action.", "OPA action abc: OPA denied this action.")
         policy = PolicySession(8181, "run", "standalone")
         reply = ask_codex("Look up example.com.", policy=policy)
-        self.assertEqual(reply.text, "That lookup was denied.")
+        self.assertIn("OPA denied at least one lookup", reply.text)
+        self.assertTrue(reply.text.endswith("That lookup was denied."))
         self.assertEqual(reply.diagnostics, ["OPA action abc: OPA denied this action."])
         self.assertEqual(perform.call_args.args[:2], (url, policy))
         self.assertIn("OPA denied this action.", infer.call_args.args[0])
@@ -1037,13 +1218,16 @@ model = "local-agent"
 
         runner.side_effect = codex
         worker.side_effect = [
-            {"worker": "first", "reply": "Worker evidence", "diagnostics": ["fixture-private note"],
+            {"worker": "first", "reply": "Worker evidence",
+             "diagnostics": ["fixture-private note", f"OPA action abc: {SEARCH_DENIED} host=example.invalid"],
              "extra": "fixture-private metadata"},
             {"worker": "second", "error": "fixture-private error"},
         ]
         reply = orchestrate("Public request", model="local", cloud_model="hosted", public_planning=True,
                             workers=["local-one", "local-two"], progress=lambda _: None, cloud_api_key=FAKE_CODEX_KEY)
-        self.assertEqual(reply.text, "summary")
+        self.assertIn("no usable content because OPA country policy blocked every result", reply.text)
+        self.assertTrue(reply.text.endswith("summary"))
+        self.assertNotIn("example.invalid", reply.text)
         self.assertEqual(runner.call_count, 2)
         self.assertIn("first: fixture-private note", reply.diagnostics)
         self.assertIn("second: fixture-private error", reply.diagnostics)

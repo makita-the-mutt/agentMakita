@@ -104,6 +104,9 @@ known_country(country) if {
     regex.match("^[A-Z]{2}$", country)
 }
 
+# The broker filters citations locally without sending result text to OPA.
+search_blocked_countries := data.makita_blocked_destination_countries
+
 # Each DNS answer needs a known country outside the blocked set before HTTPS.
 allow_destinations if {
     allow
@@ -117,8 +120,13 @@ allow_destinations if {
     }
 }
 
-# A separate read-only explanation can never authorize a lookup. Return only
-# a fixed reason code and catalog names, never URL components or JWT claims.
+# Return only the matching capabilities permitted for this identity.
+approval := names if {
+    allow_destinations
+    names := {s.capability | some s in available_matches; identity_allowed(s)}
+}
+
+# Return only a fixed reason code and catalog names, never URL components or JWT claims.
 denial := {"reason": denial_reason, "capabilities": names} if {
     names := {s.capability | some s in closest_matches}
 }

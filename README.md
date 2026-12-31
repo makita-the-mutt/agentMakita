@@ -12,7 +12,7 @@
 | --- | --- |
 | [Short-lived worker identities](#short-lived-worker-identities) | The orchestrator signs a token for one assignment, binding it to the task text, run, worker invocation, permitted capabilities, and deadline. The worker accepts the task once and tracks a distinct action ID for each lookup, up to two per assignment. |
 | [Open Policy Agent (OPA) policies](#opa-authorization) | The broker requires approval before DNS resolution and again before connecting. OPA verifies the worker token and checks that the role and capability permit an HTTPS GET for that host, path, and query in the [source catalog](#opa-source-catalog). A denial or unavailable OPA stops the lookup. |
-| [GeoIP destination blocking](#outbound-country-blocking) | The broker checks every resolved IP address against a local country database. One unknown or blocked destination stops the entire lookup. The default blocklist covers China, Iran, North Korea, Russia, Turkey, and Ukraine. |
+| [GeoIP and search filtering](#outbound-country-blocking) | The broker stops a lookup if any destination IP has an unknown or blocked country. It blocks searches that name blocked country domains before contacting DuckDuckGo and filters returned links and snippets. The default blocklist covers China, Iran, North Korea, Russia, Turkey, and Ukraine. |
 | [Cloud and local inference](#request-flows) | One mode covers planning, worker inference, and synthesis. The text client defaults to `--cloud` for the orchestrator. Send only public prompts to hosted Codex. Use `--local` for private prompts to keep inference in LM Studio. The broker and OPA run locally in both modes. |
 
 **Local inference still allows public lookups.** [General web search](#general-web-search) is enabled by default and sends search terms to DuckDuckGo. Keep sensitive data out of URLs and search terms in both modes. [Disable general web search](#disable-general-web-search) to limit lookups to specific providers.
@@ -271,7 +271,7 @@ The [worker lifetime](#set-the-worker-lifetime) starts **before capability selec
 
 ### How OPA authorizes a lookup
 
-The local broker checks each proposed URL against [the Rego policy](policies/makita.rego) and [source catalog](policies/sources.json). Each attempt has up to 12 seconds and must finish before the worker identity expires. A denial, timeout, or missing decision stops the lookup.
+The local broker checks each proposed URL against [the Rego policy](policies/makita.rego) and [source catalog](policies/sources.json). Each attempt has up to 12 seconds and must finish before the worker identity expires. A denial, timeout, or missing decision stops the lookup. See [Reading an OPA denial](#reading-an-opa-denial) for the two points where OPA can stop a request and [When OPA filters search results](#when-opa-filters-search-results) for what happens after a search succeeds.
 
 ```mermaid
 ---
@@ -287,19 +287,22 @@ flowchart TD
     worker -->|URL proposed| action["Check deadline and record a fresh action ID<br/>At most two attempts per invocation"]
     action -->|Expired or over limit| blocked
     action -->|"JWT, IDs, URL and deadline"| first["1. OPA before DNS<br/>worker_allow<br/>Verify JWT with the configured public key<br/>Check role, IDs, expiry and signed capability<br/>Match enabled source, HTTPS GET, host, path and query"]
-    first -->|Allow| dns["Broker resolves public IP addresses<br/>and maps each to a country using local GeoIP"]
+    first -->|Allow general web search| terms["Broker checks decoded search terms<br/>against the live OPA country list"]
+    terms -->|Blocked domain or unavailable list| blocked
+    terms -->|Permitted| dns
+    first -->|Allow specific provider| dns["Broker resolves public IP addresses<br/>and maps each to a country using local GeoIP"]
     dns -->|Resolution or GeoIP failure| blocked
     dns -->|Resolved addresses| second["2. OPA before connection<br/>worker_allow_destinations<br/>Repeat the identity and URL checks<br/>Require every country to be known and allowed"]
     second -->|Allow| fetch["Broker sends HTTPS GET to an approved IP<br/>The JWT stays local"]
     first -->|Deny| blocked["Stop and report failure<br/>No HTTPS request"]
     second -->|Deny| blocked
     fetch -->|Specific provider| result["Return public data to the worker"]
-    fetch -->|General web search| snippets["Return titles, links and snippets to the worker<br/>Do not follow result links"]
+    fetch -->|General web search| snippets["Filter results using the OPA country blocklist<br/>Return remaining titles, links and snippets<br/>Do not follow result links"]
 
     classDef policy fill:#e8f0ff,stroke:#37599b,color:#142c55,stroke-width:2px
     classDef deny fill:#ffefed,stroke:#b74236,color:#76231a
     classDef success fill:#e4f6ed,stroke:#257a51,color:#16472f
-    class first,second policy
+    class first,terms,second policy
     class blocked deny
     class fetch,result,snippets,answer success
 ```
@@ -789,17 +792,65 @@ OPA receives `run_id`, `invocation_id`, `action_id`, `role` (`worker` or `standa
 
 The broker supports public HTTPS GET on port 443 and returns up to 64 KiB of text or JSON. It verifies TLS and rejects nonpublic addresses, redirects, URL credentials, and fragments. OPA denies query strings unless the matching source explicitly permits them. The decision and fetch share a 12-second deadline.
 
+#### Reading OPA lookup diagnostics
+
+Each `OPA action` ID identifies one lookup attempt. Read the outcome after the ID. The same worker can have a [denied request](#reading-an-opa-denial), a [filtered search](#when-opa-filters-search-results) or a successful lookup. A country-domain denial identifies the matched domain or suffix and country code. Diagnostics omit the remaining search terms, URL paths, credentials, identity tokens and response bodies.
+
+For example, a worker assigned both stock capabilities might successfully fetch a Yahoo Finance quote. The terminal shows which capability matched that request and lists the worker’s full set of grants separately.
+
+```text
+agentMakita worker 1: OPA action <id>: public HTTPS GET succeeded. host=query1.finance.yahoo.com, capability=stock_quote, reason=OPA allowed the URL and all resolved destinations. Worker grants=stock_quote+stock_symbol_lookup.
+```
+
+After a successful fetch, the broker asks local OPA for the matching capabilities using the `approval` endpoint. If the explanation is unavailable or time is running short, the broker reports `capability=unknown` and keeps the result. Both authorization checks must still pass before the fetch.
+
 #### Reading an OPA denial
 
-For example, a worker with the `stock_quote` grant might add an unsupported query parameter to a Yahoo Finance request. The terminal would show a message like this one.
+If OPA policy stops a lookup, the worker reply and final answer flag the denial. The diagnostic tells you where it happened. In each case the broker sends no HTTPS request to the proposed destination.
+
+| Diagnostic | Where the lookup stopped |
+| --- | --- |
+| `OPA denied this action.` | Before DNS resolution. Check the URL template, enabled source, role, identity and capability grant. |
+| `OPA country policy denied this search because it targets a blocked country domain.` | Before DNS resolution. The broker found a blocked domain in the search terms and withheld the entire query. |
+| `OPA country policy unavailable or invalid. Search request withheld.` | The broker could not verify the list before sending the search. Check that OPA has loaded the current policies. |
+| `OPA denied the resolved destinations.` | After DNS resolution and before connecting. Check `reason` for a blocked or unknown destination country or a failed authorization check. |
+
+For example, a worker with the right stock capability can still be denied if it adds an unsupported query parameter.
 
 ```text
 agentMakita worker 1: OPA action <id>: OPA denied this action. host=query1.finance.yahoo.com, capability=stock_quote, reason=query does not match the endpoint template. Worker grants=stock_quote.
 ```
 
-Here the worker already has the required grant. Check the source’s query template in [policies/sources.json](policies/sources.json). Other reasons include a disabled source, a missing grant, an invalid worker identity or a blocked destination country. `capability` identifies the closest catalog match. It reads `none` for an unrecognized host or `ambiguous` when several capabilities fit. `Worker grants` lists the capabilities assigned to that worker separately.
+Here the worker already has the required grant. Check the source’s query template in [policies/sources.json](policies/sources.json). Other reasons include a disabled source, a missing grant, an invalid worker identity or a blocked destination country. On denial, `capability` identifies the closest catalog match. It reads `none` for an unrecognized host or `ambiguous` when several capabilities fit.
 
-After an explicit refusal, the broker asks local OPA for a reason using the `denial` endpoint. If that explanation is unavailable, the lookup stays blocked and the broker reports `policy explanation unavailable`. The diagnostic omits URL paths, query values, credentials and identity tokens. The model’s follow-up receives only the action ID and a generic denial for that lookup.
+When OPA denies the request or its resolved destinations, the broker asks local OPA for a reason using the `denial` endpoint. If that explanation is unavailable, the lookup stays blocked and the broker reports `policy explanation unavailable`. The model’s follow-up receives only the action ID and a generic denial for that lookup.
+
+For a search such as `site:temu.cn products`, the broker checks the decoded terms against OPA’s country list. The worker learns why the search stopped. Only the local diagnostic includes the matched domain and country.
+
+```text
+agentMakita worker 1: OPA action <id>: OPA country policy denied this search because it targets a blocked country domain. No request was sent to DuckDuckGo. host=lite.duckduckgo.com, capability=general_web_search, domain=temu.cn, country=CN (China). Worker grants=general_web_search.
+```
+
+#### When OPA filters search results
+
+OPA can allow a request to DuckDuckGo while its country policy blocks the results. For example, if all three usable results match blocked country domains, the worker receives no links or snippets from that search. The worker reply and final answer explain why, and the terminal shows the counts.
+
+```text
+agentMakita worker 1: OPA action <id>: OPA country policy blocked all usable results for this search. No content was returned. host=lite.duckduckgo.com, capability=general_web_search, reason=blocked country domain, blocked=3, returned=0. Worker grants=general_web_search.
+```
+
+With one fully blocked search, the answer includes this notice even if other searches returned evidence.
+
+> One search returned no usable content because OPA country policy blocked every result.
+
+| Example diagnostic | What happened |
+| --- | --- |
+| `blocked=3, returned=0` | OPA country policy excluded all three usable results. The worker received no content from this search. |
+| `blocked=2, returned=1` | The worker received one permitted result. The answer flags partial filtering. |
+| `OPA authorized the search request and destination. DuckDuckGo Lite returned no usable search results. Country filtering had no results to evaluate. No content was returned.` | The query and destination passed policy checks. The broker found no usable results to filter. This can happen when there are no matches, the provider presents a challenge or the broker cannot parse the page. |
+| `OPA country policy unavailable or invalid. Search results withheld.` | The broker could not verify the blocklist and withheld the results. Check that OPA has loaded the current policies. |
+
+The counts describe one search. They reveal no blocked URLs, titles or snippets and cannot establish which specific pages were excluded.
 
 #### General web search
 
@@ -811,7 +862,7 @@ With `general_web_search` enabled, the planner and worker instructions favor spe
 
 The `duckduckgo_lite` entry permits one `q` parameter with up to 200 bytes of search terms. Use `+` or `%20` between words. Each search uses one of the two lookup attempts and passes the same OPA and GeoIP checks as other requests. Codex’s built-in web search stays disabled.
 
-The broker extracts up to ten titles, links and snippets from the Lite page. A snippet may be incomplete or stale. If the provider returns a challenge or no usable matches, the broker reports the failure. **Result links grant no access.** The broker never follows them automatically. Reading a result page requires a separate catalog entry matching its URL, a fresh OPA decision and, for a worker, the corresponding signed capability.
+The broker [filters blocked country domains](#outbound-country-blocking) before returning up to ten titles, links and snippets from the Lite page. A snippet may be incomplete or stale. [Search diagnostics](#when-opa-filters-search-results) distinguish OPA filtering from an empty provider response. **Result links grant no access.** The broker never follows them automatically. Reading a result page requires a separate catalog entry matching its URL, a fresh OPA decision and, for a worker, the corresponding signed capability.
 
 #### Check whether search is active
 
@@ -926,13 +977,21 @@ The synthesizer gives retrieved listings and quotes priority over planner assump
      http://127.0.0.1:8181/v1/data/makita/sources
    ```
 
-To change the authorization logic itself, edit [policies/makita.rego](policies/makita.rego). Keep the decision names used by agentMakita. With `--authorization=basic`, OPA’s [API access policy](policies/server.rego) allows `GET /health` and `POST` under `/v1/data/makita/` for `sources`, `allow`, `allow_destinations`, `worker_allow`, `worker_allow_destinations`, `worker_ready` and `denial`. The startup check uses `worker_ready` to verify the signer. That decision grants no lookup permissions. Other API requests are denied.
+To change the authorization logic itself, edit [policies/makita.rego](policies/makita.rego). Keep the decision names used by agentMakita. With `--authorization=basic`, OPA’s [API access policy](policies/server.rego) allows `GET /health` and `POST` under `/v1/data/makita/` for `sources`, `allow`, `allow_destinations`, `search_blocked_countries`, `worker_allow`, `worker_allow_destinations`, `worker_ready`, `approval` and `denial`. The startup check uses `worker_ready` to verify the signer. That decision grants no lookup permissions. Other API requests are denied.
 
 #### Outbound country blocking
 
 The bundled OPA policy denies brokered HTTPS lookups if any resolved destination is in China (`CN`), Iran (`IR`), North Korea (`KP`), Russia (`RU`), Turkey (`TR`), or Ukraine (`UA`). Edit `makita_blocked_destination_countries` in [policies/sources.json](policies/sources.json) to change the list. The broker resolves the hostname once, looks up each public IPv4 and IPv6 address locally, and sends the resulting country codes to OPA as `destination_countries`. If OPA approves them all, the broker uses those same addresses for the connection and verifies TLS against the original hostname.
 
 The country lookup uses the IP address of the provider’s server. For weather, the city in the prompt is a separate input to the weather provider.
+
+**General web search checks country policy at three points.** Both workers and standalone lookups use the same list in local and cloud mode.
+
+1. **Before DNS** the broker reads `search_blocked_countries` from local OPA and checks the decoded search terms. A blocked domain anywhere in the query stops the entire search. With the defaults, `temu.cn`, `site:temu.cn` and `shop.temu.cn` all trigger a [search denial](#reading-an-opa-denial). If the list is unavailable or malformed, the broker withholds the request.
+2. **Before connecting** OPA checks the GeoIP countries of all DuckDuckGo addresses. The broker does not resolve domains mentioned in search terms.
+3. **Before returning results** the broker unwraps links locally and reads the live list again. It drops the entire result if its link, title or snippet contains a blocked country domain. For example, a result linking to `news.example.ir` never reaches the worker, even if the query itself contained no domain.
+
+The broker neither resolves nor visits result links. A site on a generic domain such as `.com` can still appear regardless of where it is hosted, and articles about a blocked country can still appear. The filter applies in both local and cloud mode. Worker replies and the final answer flag full and partial blocks. [Search diagnostics](#when-opa-filters-search-results) show how many results were blocked and returned. If the list is unavailable or malformed, the broker withholds search results. [Restart agentMakita and OPA](#restart-agentmakita) after upgrading to load the new policy endpoint.
 
 ##### Set up GeoIP destination lookups
 

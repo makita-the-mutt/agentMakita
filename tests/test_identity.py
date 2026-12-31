@@ -20,7 +20,7 @@ import jwt
 
 from a2a_client import A2AClientError, reply_text, send_message
 from a2a_server import InferenceReply, RpcError, ask_codex, main as server_main, select_capabilities
-from opa_broker import ActionError, PolicySession, authorize, perform_action, resource
+from opa_broker import ActionError, PolicySession, authorize, execute, perform_action, resource
 from orchestrator import worker_task
 from worker_identity import SECOND, WorkerIdentity, check_opa, issue_token, prepare_keys, public_pem, signing_key
 
@@ -136,13 +136,15 @@ class IdentityTests(unittest.TestCase):
                 # Exercise the two actual decisions for a catalog URL without resolving or fetching it.
                 key = signing_key(Path(public).parent)
                 url = "https://query1.finance.yahoo.com/v8/finance/chart/AMZN?range=1d&interval=1d"
-                token = issue_token(key, self.run_id, "Check AMZN", ["stock_quote"], self.deadline)
+                token = issue_token(key, self.run_id, "Check AMZN", ["stock_quote", "stock_symbol_lookup"], self.deadline)
                 identity = WorkerIdentity.verify(token, public_pem(key), self.run_id)
                 action = {"role": "worker", "run_id": self.run_id, "invocation_id": identity.invocation_id,
                           "action_id": str(uuid4()), "worker_token": token, "expires_at_ns": self.deadline,
                           "resource": resource(url), "method": "GET", "tool": "fetch_public_url_with_query"}
-                authorize(port, action)
-                authorize(port, {**action, "destination_countries": ["US"]}, rule="allow_destinations")
+                with patch("opa_broker.resolve_public"), patch("opa_broker.destination_countries", return_value=["US"]), \
+                        patch("opa_broker.fetch", return_value="fixture"):
+                    result = execute(port, action)
+                self.assertEqual(result, {"status": "succeeded", "text": "fixture", "capabilities": ["stock_quote"]})
                 for target, detail in (
                     ("https://example.com/private", "capability=none, reason=hostname"),
                     ("https://api.weather.gov/private", "capability=ambiguous, reason=path"),
@@ -171,6 +173,21 @@ class IdentityTests(unittest.TestCase):
                 self.assertIn("OPA denied this action.", feedback)
                 self.assertNotIn("host=", feedback)
                 for value in ("AMZN", "range=", "private", token):
+                    self.assertNotIn(value, note + feedback)
+
+                # Only the matched public domain and country belong in the local search diagnostic.
+                token = issue_token(key, self.run_id, "Search", ["general_web_search"], self.deadline)
+                identity = WorkerIdentity.verify(token, public_pem(key), self.run_id)
+                self.assertTrue(identity.claim_task("Search"))
+                session = PolicySession(port, self.run_id, "worker", identity)
+                url = "https://lite.duckduckgo.com/lite/?q=site%3Atemu.cn+other+terms"
+                feedback, note = perform_action(url, session, identity.invocation_id)
+                self.assertIn("No request was sent to DuckDuckGo.", feedback)
+                self.assertIn("host=lite.duckduckgo.com, capability=general_web_search", note)
+                self.assertIn("domain=temu.cn, country=CN (China)", note)
+                self.assertIn("Worker grants=general_web_search", note)
+                self.assertNotIn("temu.cn", feedback)
+                for value in ("site%3A", "other", "terms", token):
                     self.assertNotIn(value, note + feedback)
             finally:
                 server.terminate()

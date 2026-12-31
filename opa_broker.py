@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import time
+import unicodedata
 from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
@@ -48,6 +49,41 @@ class ActionError(Exception):
 
 class PolicyDenied(ActionError):
     """A local diagnostic for a negative OPA decision."""
+
+
+QUERY_DENIED = ("OPA country policy denied this search because it targets a blocked country domain. "
+                "No request was sent to DuckDuckGo.")
+QUERY_UNAVAILABLE = "OPA country policy unavailable or invalid. Search request withheld."
+SEARCH_DENIED = "OPA country policy blocked all usable results for this search. No content was returned."
+SEARCH_LIMITED = "OPA country policy blocked some search results."
+SEARCH_UNAVAILABLE = "OPA country policy unavailable or invalid. Search results withheld."
+
+
+def with_policy_notice(answer: str, notes: list[str]) -> str:
+    """Keep confirmed policy outcomes visible even when a model omits them."""
+    outcomes = [note.partition(": ")[2] for note in notes if note.startswith("OPA action ")]
+    notices = []
+    rejected = sum(outcome.startswith(QUERY_DENIED) for outcome in outcomes)
+    denied = sum(outcome.startswith(SEARCH_DENIED) for outcome in outcomes)
+    limited = sum(outcome.startswith(SEARCH_LIMITED) for outcome in outcomes)
+    if rejected:
+        searches = "one search" if rejected == 1 else f"{rejected} searches"
+        notices.append(f"OPA country policy stopped {searches} before contacting DuckDuckGo "
+                       "because the search terms included a blocked country domain.")
+    if denied:
+        searches = "One search" if denied == 1 else f"{denied} searches"
+        notices.append(f"{searches} returned no usable content because OPA country policy blocked every result.")
+    if limited:
+        other = "other " if denied else ""
+        searches = f"one {other}search" if limited == 1 else f"{limited} {other}searches"
+        notices.append(f"OPA country policy blocked some results in {searches}. Only permitted results were returned.")
+    for unavailable in (QUERY_UNAVAILABLE, SEARCH_UNAVAILABLE):
+        if any(outcome.startswith(unavailable) for outcome in outcomes):
+            notices.append(unavailable)
+    if any(outcome.startswith("OPA denied ") for outcome in outcomes):
+        notices.append("OPA denied at least one lookup before it could return any content.")
+    missing = [notice for notice in notices if notice not in answer]
+    return " ".join(missing) + "\n\n" + answer if missing else answer
 
 
 DENIAL_REASONS = {
@@ -93,8 +129,8 @@ def resource(url: object) -> dict:
 
 
 # Query a local OPA rule and return the result from its size-limited JSON response.
-def policy_query(port: int, rule: str, inputs: dict) -> object:
-    connection = HTTPConnection("127.0.0.1", port, timeout=3)
+def policy_query(port: int, rule: str, inputs: dict, *, timeout: float = 3) -> object:
+    connection = HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         connection.request("POST", f"/v1/data/makita/{rule}", json.dumps({"input": inputs}),
                            {"Content-Type": "application/json"})
@@ -119,6 +155,17 @@ def capability_names(names: object) -> str:
     ):
         return "unknown"
     return "+".join(sorted(names)) or "none"
+
+
+def approved_capabilities(port: int, action: dict) -> object:
+    """Keep the optional local explanation within the remaining action budget."""
+    remaining = (action["expires_at_ns"] - time.time_ns()) / SECOND
+    if remaining < 0.5:
+        return None
+    try:
+        return policy_query(port, "approval", action, timeout=0.2)
+    except ActionError:
+        return None
 
 
 def denial_detail(port: int, action: dict) -> str:
@@ -265,13 +312,102 @@ class DuckDuckGoResults(HTMLParser):
             self.link = ""
 
 
-def search_results(html: str) -> str:
+# Additional country domains beyond the two-letter country code.
+COUNTRY_DOMAIN_ALIASES = {
+    "CN": ("中国", "中國"),
+    "GB": ("uk",),
+    "IR": ("ایران", "ايران"),
+    "RU": ("рф",),
+    "UA": ("укр",),
+}
+
+# Display names only. OPA supplies the complete set of codes to enforce.
+COUNTRY_NAMES = {"CN": "China", "IR": "Iran", "KP": "North Korea", "RU": "Russia", "TR": "Turkey", "UA": "Ukraine"}
+
+
+def search_domain_filter(port: int, unavailable: str = SEARCH_UNAVAILABLE) -> re.Pattern | None:
+    """Use the live destination blocklist without resolving any search result."""
+    error = f"{unavailable} Reload OPA with the updated policies."
+    try:
+        countries = policy_query(port, "search_blocked_countries", {})
+    except ActionError:
+        raise ActionError(error) from None
+    if not isinstance(countries, list) or not all(
+        isinstance(code, str) and re.fullmatch(r"[A-Z]{2}", code) for code in countries
+    ):
+        raise ActionError(error)
+    if not countries:
+        return None
+    groups = []
+    for code in sorted(set(countries)):
+        suffixes = {code.lower()}
+        for alias in COUNTRY_DOMAIN_ALIASES.get(code, ()):
+            suffixes.update((alias, alias.encode("idna").decode("ascii")))
+        groups.append(f"(?P<{code}>" + "|".join(sorted(suffixes)) + ")")
+    # The matched suffix group identifies the policy country even for an alias.
+    return re.compile(r"(?:[\w-]\.|\bsite:\.?)(?:" + "|".join(groups) + r")(?![\w-]|\.[\w-])", re.IGNORECASE)
+
+
+def check_search_query(target: dict, port: int) -> None:
+    """Stop explicit country domains before resolving or contacting the search provider."""
+    blocked = search_domain_filter(port, QUERY_UNAVAILABLE)
+    if not blocked:
+        return
+    terms = parse_qs(target.get("query", "")).get("q")
+    if not terms or len(terms) != 1:
+        raise ActionError("Expected a single search query. Search request withheld.")
+    terms = terms[0]
+    terms = unicodedata.normalize("NFKC", terms).replace("。", ".").lower()
+    match = blocked.search(terms)
+    if match:
+        # Only a validated hostname may leave the query in the local diagnostic.
+        domain = re.search(r"[\w.-]+$", terms[:match.end()]).group().strip(".")
+        if not DOMAIN.fullmatch(domain) or len(domain) > 253:
+            domain = "." + match.group(match.lastgroup)
+        code = match.lastgroup
+        country = f"{code} ({COUNTRY_NAMES[code]})" if code in COUNTRY_NAMES else code
+        raise PolicyDenied(f"{QUERY_DENIED} host={target['host']}, capability=general_web_search, "
+                           f"domain={domain}, country={country}.")
+
+
+def blocked_result(result: dict, blocked: re.Pattern) -> bool:
+    """Check the citation host and links embedded in the text or a redirect URL."""
+    url = result["url"]
+    if blocked.search(urlsplit(url).hostname):
+        return True
+    embedded = re.findall(r"//([^/?#\s]+)", unquote(url))
+    return any(blocked.search(unquote(value)) for value in (result["title"], result["snippet"], *embedded))
+
+
+def search_endpoint(target: dict) -> bool:
+    return target["host"] == "lite.duckduckgo.com" and target["path"] == "/lite/"
+
+
+def search_results(html: str, port: int) -> str:
     parser = DuckDuckGoResults()
     parser.feed(html)
     parser.close()
     if not parser.results:
-        raise ActionError("DuckDuckGo Lite returned no usable search results. Try different public terms or retry later.")
-    return json.dumps({"search_results": parser.results[:10]}, ensure_ascii=False)
+        raise ActionError(
+            "OPA authorized the search request and destination. DuckDuckGo Lite returned no usable search results. "
+            "Country filtering had no results to evaluate. No content was returned."
+        )
+    blocked = search_domain_filter(port)
+    results = []
+    excluded = 0
+    for result in parser.results:
+        if blocked and blocked_result(result, blocked):
+            excluded += 1
+            continue
+        if len(results) < 10:
+            results.append(result)
+    if not results:
+        raise PolicyDenied(f"{SEARCH_DENIED} host=lite.duckduckgo.com, capability=general_web_search, "
+                           f"reason=blocked country domain, blocked={excluded}, returned=0.")
+    payload = {"search_results": results}
+    if excluded:
+        payload["opa_excluded"] = excluded
+    return json.dumps(payload, ensure_ascii=False)
 
 
 def stock_symbols(text: str) -> list[dict]:
@@ -326,7 +462,7 @@ class ListingCheck:
 
 
 # Fetch a bounded text or JSON response from a vetted address and verify TLS for the original host.
-def fetch(target: dict, addresses: list) -> str:
+def fetch(target: dict, addresses: list, *, opa_port: int) -> str:
     host = target["host"]
 
     # Try the vetted addresses in order and return the first connected socket.
@@ -361,8 +497,8 @@ def fetch(target: dict, addresses: list) -> str:
         if len(data) > MAX_BODY:
             raise ActionError("Public HTTPS response exceeded 64 KiB.")
         text = data.decode("utf-8", errors="replace")
-        if host == "lite.duckduckgo.com" and target["path"] == "/lite/":
-            return search_results(text)
+        if search_endpoint(target):
+            return search_results(text, opa_port)
         if symbol_endpoint(target):
             return json.dumps({"equities": stock_symbols(text)}, ensure_ascii=False)
         return text
@@ -376,14 +512,18 @@ def fetch(target: dict, addresses: list) -> str:
 def execute(port: int, action: dict) -> dict:
     try:
         authorize(port, action)
+        if search_endpoint(action["resource"]):
+            check_search_query(action["resource"], port)
         if time.time_ns() >= action["expires_at_ns"]:
             raise ActionError("The authorization deadline expired.")
         addresses = resolve_public(action["resource"]["host"])
         countries = destination_countries(addresses)
-        authorize(port, {**action, "destination_countries": countries}, rule="allow_destinations")
+        resolved = {**action, "destination_countries": countries}
+        authorize(port, resolved, rule="allow_destinations")
         if time.time_ns() >= action["expires_at_ns"]:
             raise ActionError("The authorization deadline expired.")
-        return {"status": "succeeded", "text": fetch(action["resource"], addresses)}
+        text = fetch(action["resource"], addresses, opa_port=port)
+        return {"status": "succeeded", "text": text, "capabilities": approved_capabilities(port, resolved)}
     except PolicyDenied as error:
         return {"status": "denied", "text": str(error)}
     except ActionError as error:
@@ -431,6 +571,7 @@ def perform_action(url: str, session: PolicySession, invocation_id: str,
     except (OSError, subprocess.SubprocessError, ValueError):
         result = {"status": "blocked or failed", "text": "The OPA action could not run."}
     label = f"OPA action {action_id}"
+    grants = f" Worker grants={capability_names(session.identity.caps)}." if session.identity else ""
     if result["status"] == "succeeded":
         if listing is not None:
             if symbol_endpoint(target):
@@ -438,12 +579,23 @@ def perform_action(url: str, session: PolicySession, invocation_id: str,
                 listing.matches = json.loads(result["text"])["equities"]
             elif target["host"] in ("query1.finance.yahoo.com", "quote.cnbc.com"):
                 listing.quote_source = url
-        return f"{label} returned from {url}:\n{result['text']}", f"{label}: public HTTPS GET succeeded."
+        matched = capability_names(result.get("capabilities"))
+        feedback = f"{label} returned from {url}:\n{result['text']}"
+        if search_endpoint(target):
+            search = json.loads(result["text"])
+            if blocked := search.get("opa_excluded"):
+                note = (f"{label}: {SEARCH_LIMITED} Public HTTPS GET succeeded. host={target['host']}, "
+                        f"capability={matched}, reason=blocked country domain, blocked={blocked}, "
+                        f"returned={len(search['search_results'])}.{grants}")
+                return f"{SEARCH_LIMITED} Only permitted results follow.\n{feedback}", note
+        note = (f"{label}: public HTTPS GET succeeded. host={target['host']}, capability={matched}, "
+                f"reason=OPA allowed the URL and all resolved destinations.{grants}")
+        return feedback, note
     note = f"{label}: {result['text']}"
     if result["status"] == "denied":
-        if session.identity:
-            note += f" Worker grants={capability_names(session.identity.caps)}."
-        return f"{label}: OPA denied this action.", note
+        message = next((reason for reason in (QUERY_DENIED, SEARCH_DENIED) if result["text"].startswith(reason)),
+                       "OPA denied this action.")
+        return f"{label}: {message}", note + grants
     return note, note
 
 
