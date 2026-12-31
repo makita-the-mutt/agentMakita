@@ -1,17 +1,19 @@
 {
   "$comment": "Provides the OPA source catalog and country blocklist used to rank public HTTPS sources and authorize lookups.",
+  "makita_allow_any_domain": true,
+  "makita_blocked_domains": [],
   "makita_blocked_destination_countries": ["CN", "IR", "KP", "RU", "TR", "UA"],
   "makita_sources": {
-    "duckduckgo_lite": {
+    "brave_search": {
       "enabled": true,
-      "host": "lite.duckduckgo.com",
-      "path_pattern": "^/lite/$",
-      "query_pattern": "^q=([a-zA-Z0-9._~,-]|%(22|27|[89A-Fa-f][0-9A-Fa-f]))([a-zA-Z0-9._~,+-]|%(20|22|27|2[BbCc]|3[Aa]|[89A-Fa-f][0-9A-Fa-f])){0,199}$",
-      "path_template": "/lite/?q={url_encoded_public_search_terms}",
+      "host": "api.search.brave.com",
+      "path_pattern": "^/res/v1/web/search$",
+      "query_pattern": "^q=([a-zA-Z0-9._~,-]|%(22|27|[89A-Fa-f][0-9A-Fa-f]))([a-zA-Z0-9._~,+-]|%(20|22|27|2[BbCc]|3[Aa]|[89A-Fa-f][0-9A-Fa-f])){0,199}&result_filter=web&text_decorations=false&count=10$",
+      "path_template": "/res/v1/web/search?q={url_encoded_public_search_terms}&result_filter=web&text_decorations=false&count=10",
       "roles": ["worker", "standalone"],
       "capability": "general_web_search",
       "weight": 100,
-      "notes": "Search DuckDuckGo Lite with short public keywords only (up to 200 UTF-8 bytes). Use + or %20 for spaces, e.g. /lite/?q=python+documentation. Never include private context or credentials. Cite result URLs as search snippets. Links do not grant permission to fetch pages."
+      "notes": "Search Brave with short public keywords only (up to 200 UTF-8 bytes). Use + or %20 for spaces. Keep all fixed parameters in order. The broker supplies authentication. Never include private context or credentials. Cite result URLs as search snippets. Links do not grant permission to fetch pages."
     },
     "yahoo_stock_symbol_lookup": {
       "host": "query1.finance.yahoo.com",

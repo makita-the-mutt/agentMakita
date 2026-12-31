@@ -66,16 +66,74 @@ verified_worker_caps := claims.caps if {
 source_available(source) if {
     object.get(source, "enabled", true) == true
     input.role in source.roles
+    source.host != "*"
+}
+
+source_available(source) if {
+    object.get(source, "enabled", true) == true
+    input.role in source.roles
+    source.host == "*"
+    domain_blocklist_valid
+}
+
+domain_blocklist_valid if {
+    is_array(data.makita_blocked_domains)
+    every domain in data.makita_blocked_domains {
+        is_string(domain)
+        regex.match("^(?i)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$", domain)
+    }
+}
+
+# The generic source grants the existing general_web_search capability to an
+# authenticated worker. It permits public HTTPS pages on arbitrary hosts;
+# explicit domain blocks and destination-country checks still apply.
+any_domain_source := {
+    "enabled": data.makita_allow_any_domain == true,
+    "host": "*",
+    "path_pattern": "^/.*$",
+    "query_pattern": "^[a-zA-Z0-9._~,+&=%-]+$",
+    "path_template": "{https_url}",
+    "roles": ["worker", "standalone"],
+    "capability": "general_web_search",
+    "weight": 0,
+    "notes": "Fetch a public HTTPS URL from any host unless its domain is blocked or its resolved destination country is blocked.",
+}
+
+all_sources := object.union(data.makita_sources, {"any_https_domain": any_domain_source})
+
+blocked_domain(host) if {
+    some domain in data.makita_blocked_domains
+    is_string(domain)
+    host == lower(domain)
+}
+
+blocked_domain(host) if {
+    some domain in data.makita_blocked_domains
+    is_string(domain)
+    endswith(host, sprintf(".%s", [lower(domain)]))
 }
 
 # Narrow one set of sources for both enforcement and diagnostics. Several
 # capabilities can share a host, so a hostname alone may not identify one.
-host_matches := {s | some s in data.makita_sources; input.resource.host == s.host}
+host_matches contains s if {
+    some s in all_sources
+    domain_blocklist_valid
+    not blocked_domain(input.resource.host)
+    s.host == input.resource.host
+}
+
+host_matches contains s if {
+    some s in all_sources
+    domain_blocklist_valid
+    not blocked_domain(input.resource.host)
+    s.host == "*"
+}
 path_matches := {s | some s in host_matches; regex.match(s.path_pattern, input.resource.path)}
 url_matches := {s | some s in path_matches; query_allowed(s)}
 available_matches := {s | some s in url_matches; source_available(s)}
 
-# Allow an unexpired HTTPS GET only when a configured source matches the role, host, path, and query.
+# Allow an unexpired HTTPS GET only when an enabled catalog or generic source
+# matches the role, host, path, and query.
 allow if {
     input.method == "GET"
     input.resource.scheme == "https"
@@ -90,6 +148,12 @@ query_allowed(source) if {
     input.tool == "fetch_public_url"
     object.get(input.resource, "query", "") == ""
     not "query_pattern" in object.keys(source)
+}
+
+query_allowed(source) if {
+    input.tool == "fetch_public_url"
+    object.get(input.resource, "query", "") == ""
+    source.host == "*"
 }
 
 # Permit the query fetch tool when the supplied query matches the source's configured pattern.
@@ -137,6 +201,8 @@ else := path_matches if count(path_matches) > 0
 else := host_matches
 
 denial_reason := "expired" if input.expires_at_ns <= time.now_ns()
+else := "domain_blocklist" if not domain_blocklist_valid
+else := "blocked_domain" if blocked_domain(input.resource.host)
 else := "host" if count(host_matches) == 0
 else := "path" if count(path_matches) == 0
 else := "query" if count(url_matches) == 0
@@ -177,7 +243,7 @@ sources := {capability: ranked |
 
 # Build sortable catalog entries from valid source definitions available to the caller's role.
 candidates[capability] contains [-weight, id, hint] if {
-    some id, source in data.makita_sources
+    some id, source in all_sources
     source_available(source)
     regex.is_valid(source.path_pattern)
     regex.is_valid(object.get(source, "query_pattern", "^$"))
@@ -189,7 +255,10 @@ candidates[capability] contains [-weight, id, hint] if {
     is_number(weight)
     hint := {
         "id": id,
-        "url_template": sprintf("https://%s%s", [source.host, source.path_template]),
+        "url_template": source_url_template(source),
         "notes": object.get(source, "notes", ""),
     }
 }
+
+source_url_template(source) := sprintf("https://%s%s", [source.host, source.path_template]) if source.host != "*"
+source_url_template(source) := "{https_url}" if source.host == "*"

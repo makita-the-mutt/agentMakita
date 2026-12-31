@@ -3,7 +3,6 @@
 
 import argparse
 from dataclasses import dataclass
-from html.parser import HTMLParser
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
 import ipaddress
 import json
@@ -11,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -19,13 +19,15 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
 from git_privacy import RULES
-from makita_config import local_environment
+from makita_config import BRAVE_KEY_ALIASES, BRAVE_KEY_ENV, local_environment
 from worker_identity import SECOND, WorkerIdentity
 
 TOOL = "fetch_public_url"
 QUERY_TOOL = "fetch_public_url_with_query"
 ACTION_SECONDS = 12
 MAX_BODY = 64 * 1024
+BRAVE_HOST = "api.search.brave.com"
+BRAVE_KEY_PATH = Path.home() / ".config" / "agentmakita" / "brave_search_api_key"
 DOMAIN = re.compile(
     r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?",
     re.ASCII | re.IGNORECASE,
@@ -52,7 +54,7 @@ class PolicyDenied(ActionError):
 
 
 QUERY_DENIED = ("OPA country policy denied this search because it targets a blocked country domain. "
-                "No request was sent to DuckDuckGo.")
+                "No request was sent to Brave Search.")
 QUERY_UNAVAILABLE = "OPA country policy unavailable or invalid. Search request withheld."
 SEARCH_DENIED = "OPA country policy blocked all usable results for this search. No content was returned."
 SEARCH_LIMITED = "OPA country policy blocked some search results."
@@ -68,7 +70,7 @@ def with_policy_notice(answer: str, notes: list[str]) -> str:
     limited = sum(outcome.startswith(SEARCH_LIMITED) for outcome in outcomes)
     if rejected:
         searches = "one search" if rejected == 1 else f"{rejected} searches"
-        notices.append(f"OPA country policy stopped {searches} before contacting DuckDuckGo "
+        notices.append(f"OPA country policy stopped {searches} before contacting Brave Search "
                        "because the search terms included a blocked country domain.")
     if denied:
         searches = "One search" if denied == 1 else f"{denied} searches"
@@ -259,57 +261,18 @@ def destination_countries(addresses: list) -> list[str | None]:
     return countries
 
 
-def search_link(href: str) -> str:
-    """Unwrap DuckDuckGo citation links locally. A link never initiates a request."""
+def search_link(href: object) -> str:
+    """Validate a citation without visiting it."""
+    if not isinstance(href, str) or len(href) > 2048 or re.search(r"[\s\x00-\x1f\\]", href):
+        return ""
     try:
         parts = urlsplit(href)
-        if parts.hostname == "duckduckgo.com" and parts.path == "/l/":
-            href = parse_qs(parts.query).get("uddg", [""])[0]
-            parts = urlsplit(href)
         if (parts.scheme in {"http", "https"} and DOMAIN.fullmatch(parts.hostname or "")
-                and parts.username is None and len(href) <= 2048
-                and not re.search(RULES["provider credential"], unquote(href))):
+                and parts.username is None and not re.search(RULES["provider credential"], unquote(href))):
             return href
     except ValueError:
         pass
     return ""
-
-
-class DuckDuckGoResults(HTMLParser):
-    """Extract only result titles, citation URLs and snippets from the Lite response."""
-
-    def __init__(self):
-        super().__init__()
-        self.results = []
-        self.field = ""
-        self.parts = []
-        self.link = ""
-
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        classes = (attrs.get("class") or "").split()
-        if tag == "a" and "result-link" in classes:
-            self.link = search_link(attrs.get("href") or "")
-            self.field = "a"
-            self.parts = []
-        elif tag == "td" and "result-snippet" in classes and self.link:
-            self.field = "td"
-            self.parts = []
-
-    def handle_data(self, data):
-        if self.field:
-            self.parts.append(data)
-
-    def handle_endtag(self, tag):
-        if tag != self.field:
-            return
-        value = " ".join("".join(self.parts).split())
-        self.field = ""
-        if tag == "a" and self.link:
-            self.results.append({"title": value[:300], "url": self.link, "snippet": ""})
-        elif tag == "td" and self.results:
-            self.results[-1]["snippet"] = value[:600]
-            self.link = ""
 
 
 # Additional country domains beyond the two-letter country code.
@@ -380,29 +343,72 @@ def blocked_result(result: dict, blocked: re.Pattern) -> bool:
 
 
 def search_endpoint(target: dict) -> bool:
-    return target["host"] == "lite.duckduckgo.com" and target["path"] == "/lite/"
+    return target["host"] == BRAVE_HOST and target["path"] == "/res/v1/web/search"
 
 
-def search_results(html: str, port: int) -> str:
-    parser = DuckDuckGoResults()
-    parser.feed(html)
-    parser.close()
-    if not parser.results:
-        raise ActionError(
-            "OPA authorized the search request and destination. DuckDuckGo Lite returned no usable search results. "
-            "Country filtering had no results to evaluate. No content was returned."
-        )
+def brave_search_key() -> str:
+    """Load the credential locally, after the broker has approved the destination."""
+    key = next((os.environ[name] for name in BRAVE_KEY_ALIASES if os.environ.get(name)), None)
+    if key is None:
+        try:
+            descriptor = os.open(BRAVE_KEY_PATH, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(descriptor, "rb") as source:
+                info = os.fstat(source.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                    raise ActionError("Brave Search needs an owner-only key file (mode 0600).")
+                key = source.read(515).decode("ascii").removesuffix("\n").removesuffix("\r")
+        except FileNotFoundError:
+            raise ActionError(f"Brave Search requires {BRAVE_KEY_ENV} or a private brave_search_api_key file.") from None
+        except (OSError, UnicodeError):
+            raise ActionError("Brave Search could not read its private key file.") from None
+    if not re.fullmatch(r"[!-~]{1,512}", key):
+        raise ActionError("Brave Search requires a nonempty single-line API key without whitespace.")
+    return key
+
+
+def search_results(text: str, port: int, *, api_key: str | None = None) -> str:
+    """Keep only Brave web citations and distinguish empty searches from provider errors."""
+    invalid = "Brave Search returned an invalid JSON response."
+    try:
+        body = json.loads(text)
+    except (ValueError, RecursionError):
+        raise ActionError(invalid) from None
+    if not isinstance(body, dict) or "error" in body or body.get("type", "search") != "search":
+        raise ActionError(invalid)
+    web = body.get("web")
+    if web is None and body.get("type") == "search":
+        rows = []
+    elif isinstance(web, dict) and isinstance(web.get("results"), list):
+        rows = web["results"]
+    else:
+        raise ActionError(invalid)
+    if not rows:
+        raise ActionError("Brave Search returned no web results. Country filtering had no results to evaluate.")
     blocked = search_domain_filter(port)
     results = []
     excluded = 0
-    for result in parser.results:
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        url = search_link(row.get("url"))
+        title = row.get("title")
+        snippet = row.get("description") or ""
+        if not url or not isinstance(title, str) or not title.strip() or not isinstance(snippet, str):
+            continue
+        result = {"url": url, "title": " ".join(title.split()), "snippet": " ".join(snippet.split())}
+        if api_key and any(api_key in field or api_key in unquote(field) for field in result.values()):
+            raise ActionError("Brave Search returned sensitive content. Results withheld.")
         if blocked and blocked_result(result, blocked):
             excluded += 1
             continue
         if len(results) < 10:
+            result["title"] = result["title"][:300]
+            result["snippet"] = result["snippet"][:600]
             results.append(result)
+    if not results and not excluded:
+        raise ActionError("Brave Search returned web results without usable citations.")
     if not results:
-        raise PolicyDenied(f"{SEARCH_DENIED} host=lite.duckduckgo.com, capability=general_web_search, "
+        raise PolicyDenied(f"{SEARCH_DENIED} host={BRAVE_HOST}, capability=general_web_search, "
                            f"reason=blocked country domain, blocked={excluded}, returned=0.")
     payload = {"search_results": results}
     if excluded:
@@ -484,21 +490,35 @@ def fetch(target: dict, addresses: list, *, opa_port: int) -> str:
         request_target = target["path"]
         if "query" in target:
             request_target += f"?{target['query']}"
-        connection.request("GET", request_target, headers={"User-Agent": "agentMakita/OPA",
-                                                           "Accept": "application/json, text/*"})
+        headers = {"User-Agent": "agentMakita/OPA", "Accept": "application/json, text/*"}
+        search = search_endpoint(target)
+        if search:
+            headers.update({"Accept": "application/json", "X-Subscription-Token": brave_search_key()})
+        connection.request("GET", request_target, headers=headers)
         response = connection.getresponse()
+        if search and response.status != 200:
+            if response.status in (401, 403):
+                raise ActionError(f"Brave Search rejected API access (HTTP {response.status}). Check the key and plan.")
+            if response.status == 429:
+                raise ActionError("Brave Search rate or quota limit reached (HTTP 429).")
+            raise ActionError(f"Brave Search returned unexpected HTTP {response.status}.")
         if not 200 <= response.status < 300:
             raise ActionError(f"Public endpoint returned HTTP {response.status}.")
         content_type = response.headers.get_content_type()
+        if search and content_type != "application/json":
+            raise ActionError("Brave Search returned a non-JSON response.")
         if not (content_type.startswith("text/") or content_type == "application/json"
                 or content_type.endswith("+json")):
             raise ActionError("The public endpoint did not return text or JSON.")
         data = response.read(MAX_BODY + 1)
         if len(data) > MAX_BODY:
             raise ActionError("Public HTTPS response exceeded 64 KiB.")
+        if search:
+            try:
+                return search_results(data.decode("utf-8"), opa_port, api_key=headers["X-Subscription-Token"])
+            except UnicodeError:
+                raise ActionError("Brave Search returned invalid UTF-8.") from None
         text = data.decode("utf-8", errors="replace")
-        if search_endpoint(target):
-            return search_results(text, opa_port)
         if symbol_endpoint(target):
             return json.dumps({"equities": stock_symbols(text)}, ensure_ascii=False)
         return text
@@ -561,7 +581,7 @@ def perform_action(url: str, session: PolicySession, invocation_id: str,
         result = subprocess.run(
             [sys.executable, "-B", str(Path(__file__).resolve()), "--execute", str(session.port)],
             input=json.dumps(action), text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
-            timeout=timeout, env=local_environment(),
+            timeout=timeout, env=local_environment(brave_search=search_endpoint(target)),
         )
         result = json.loads(result.stdout)
     except ActionError as error:

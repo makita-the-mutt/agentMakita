@@ -15,12 +15,16 @@ LOCAL_MODEL_ENV = "MAKITA_LOCAL_MODEL"
 MODEL_DEFAULTS_PATH = Path(__file__).resolve().with_name("model_defaults.toml")
 MODEL_HELP = f"Local model defaults come from {LOCAL_MODEL_ENV}, then {MODEL_DEFAULTS_PATH.name}."
 CODEX_KEY_ENV = "CODEX_API_KEY"
+BRAVE_KEY_ENV = "BRAVE_API_KEY"
+BRAVE_KEY_ALIASES = (BRAVE_KEY_ENV, "BRAVE_SEARCH_API_KEY")
 
 
-def local_environment() -> dict[str, str]:
+def local_environment(*, brave_search: bool = False) -> dict[str, str]:
     """Keep hosted API credentials out of local child processes."""
-    return {name: value for name, value in os.environ.items()
-            if name not in {CODEX_KEY_ENV, "OPENAI_API_KEY"}}
+    excluded = {CODEX_KEY_ENV, "OPENAI_API_KEY"}
+    if not brave_search:
+        excluded.update(BRAVE_KEY_ALIASES)
+    return {name: value for name, value in os.environ.items() if name not in excluded}
 
 
 # Resolve the local model from an override, the environment, or the role's TOML default.

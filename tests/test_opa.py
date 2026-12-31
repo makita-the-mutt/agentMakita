@@ -36,11 +36,10 @@ from send_a2a import main as send_main
 FAKE_CODEX_KEY = "-".join(("test", "codex"))
 FAKE_OPENAI_KEY = "-".join(("test", "openai"))
 
-SEARCH_URL = "https://lite.duckduckgo.com/lite/?q=python+documentation"
-EMPTY_SEARCH_MESSAGE = (
-    "OPA authorized the search request and destination. DuckDuckGo Lite returned no usable search results. "
-    "Country filtering had no results to evaluate. No content was returned."
-)
+FAKE_BRAVE_KEY = "-".join(("test", "brave"))
+SEARCH_URL = ("https://api.search.brave.com/res/v1/web/search?q=python+documentation"
+              "&result_filter=web&text_decorations=false&count=10")
+EMPTY_SEARCH_MESSAGE = "Brave Search returned no web results. Country filtering had no results to evaluate."
 SYMBOL_URL = "https://query1.finance.yahoo.com/v1/finance/search?q=Anthropic&quotesCount=10&newsCount=0&listsCount=0"
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search?name=S%C3%A3o%20Paulo%2C%20Brazil&count=10&language=en"
 CURRENT_URL = (
@@ -66,6 +65,14 @@ def assignment(task, *caps):
 
 def plan(*tasks, answer=""):
     return InferenceReply(json.dumps({"answer": answer, "tasks": list(tasks)}))
+
+
+def search_body(*rows):
+    return json.dumps({"type": "search", "web": {"results": list(rows)}})
+
+
+def citation(url, title="Title", description="Snippet"):
+    return {"url": url, "title": title, "description": description}
 
 
 class PolicyTests(unittest.TestCase):
@@ -172,6 +179,7 @@ class PolicyTests(unittest.TestCase):
 
     # Check that the HTTPS request preserves the query string reviewed by OPA.
     @patch("opa_broker.HTTPSConnection")
+    @patch.dict(os.environ, {"BRAVE_SEARCH_API_KEY": FAKE_BRAVE_KEY})
     def test_fetch_preserves_the_authorized_query(self, connect):
         response = connect.return_value.getresponse.return_value
         response.status = 200
@@ -182,23 +190,21 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(fetch(target, [], opa_port=8181), "{}")
         self.assertEqual(connect.return_value.request.call_args.args,
                          ("GET", f"/v1/search?{target['query']}"))
+        self.assertNotIn("X-Subscription-Token", connect.return_value.request.call_args.kwargs["headers"])
 
+    @patch.dict(os.environ, {"BRAVE_SEARCH_API_KEY": FAKE_BRAVE_KEY})
     @patch("opa_broker.policy_query", return_value=["IR"])
     @patch("opa_broker.HTTPSConnection")
     def test_search_returns_citations_without_following_links(self, connect, query):
         response = connect.return_value.getresponse.return_value
         response.status = 200
-        response.headers.get_content_type.return_value = "text/html"
-        response.read.return_value = b"""
-            <a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.python.org%2F&amp;rut=x"
-               class="result-link">Python &amp; <b>docs</b></a>
-            <td class="result-snippet">Read the <b>manual</b>.</td>
-            <a class="result-link" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fnews.example.IR%2F">Hidden</a>
-            <td class="result-snippet">Discard the wrapped result</td>
-            <a class="result-link" href="javascript:ignore()">Ignore</a>
-            <td class="result-snippet">Discard this</td>
-            <a class="result-link" href="https://www.python.org/">Python</a>
-            <td class="result-snippet">Home page</td>"""
+        response.headers.get_content_type.return_value = "application/json"
+        response.read.return_value = search_body(
+            citation("https://docs.python.org/", "Python & docs", "Read the  manual."),
+            citation("https://news.example.IR/"), citation("javascript:ignore()"),
+            citation("https://@example.org/"), None, {"title": "Missing URL"},
+            citation("https://www.python.org/", "Python", "Home page"),
+        ).encode()
         results = json.loads(fetch(resource(SEARCH_URL), [], opa_port=9000))
         self.assertEqual(results["opa_excluded"], 1)
         query.assert_called_once_with(9000, "search_blocked_countries", {})
@@ -208,9 +214,62 @@ class PolicyTests(unittest.TestCase):
         ])
         connect.assert_called_once()
         connect.return_value.request.assert_called_once()
-        response.read.return_value = b"<html>Challenge or no matches</html>"
-        with self.assertRaisesRegex(ActionError, "no usable search results"):
+        request = connect.return_value.request.call_args
+        self.assertEqual(request.args, ("GET", SEARCH_URL.removeprefix("https://api.search.brave.com")))
+        self.assertEqual(request.kwargs["headers"]["X-Subscription-Token"], FAKE_BRAVE_KEY)
+        self.assertEqual(request.kwargs["headers"]["Accept"], "application/json")
+        self.assertNotIn(FAKE_BRAVE_KEY, str(results))
+
+    @patch("opa_broker.HTTPSConnection")
+    @patch.dict(os.environ, {}, clear=True)
+    def test_search_requires_private_key_before_sending_request(self, connect):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "key"
+            with patch("opa_broker.BRAVE_KEY_PATH", path):
+                with self.assertRaisesRegex(ActionError, "requires BRAVE_API_KEY"):
+                    fetch(resource(SEARCH_URL), [], opa_port=9000)
+                path.write_text(FAKE_BRAVE_KEY + "\n")
+                path.chmod(0o644)
+                with self.assertRaisesRegex(ActionError, "owner-only"):
+                    fetch(resource(SEARCH_URL), [], opa_port=9000)
+                path.chmod(0o600)
+                with patch.dict(os.environ, {"BRAVE_SEARCH_API_KEY": FAKE_BRAVE_KEY + "\nheader"}):
+                    with self.assertRaisesRegex(ActionError, "single-line"):
+                        fetch(resource(SEARCH_URL), [], opa_port=9000)
+                connect.return_value.request.assert_not_called()
+                connect.return_value.getresponse.return_value.status = 401
+                with self.assertRaisesRegex(ActionError, "rejected API access"):
+                    fetch(resource(SEARCH_URL), [], opa_port=9000)
+                headers = connect.return_value.request.call_args.kwargs["headers"]
+                self.assertEqual(headers["X-Subscription-Token"], FAKE_BRAVE_KEY)
+
+    @patch.dict(os.environ, {"BRAVE_SEARCH_API_KEY": FAKE_BRAVE_KEY})
+    @patch("opa_broker.policy_query", return_value=[])
+    @patch("opa_broker.HTTPSConnection")
+    def test_search_provider_errors_are_specific_and_redacted(self, connect, query):
+        response = connect.return_value.getresponse.return_value
+        response.read.return_value = FAKE_BRAVE_KEY.encode()
+        for status in (202, 302, 401, 403, 422, 429, 500):
+            response.status = status
+            with self.subTest(status=status), self.assertRaisesRegex(ActionError, f"HTTP {status}") as error:
+                fetch(resource(SEARCH_URL), [], opa_port=9000)
+            self.assertNotIn(FAKE_BRAVE_KEY, str(error.exception))
+        response.read.assert_not_called()
+        response.status = 200
+        response.headers.get_content_type.return_value = "text/html"
+        with self.assertRaisesRegex(ActionError, "non-JSON"):
             fetch(resource(SEARCH_URL), [], opa_port=9000)
+        response.headers.get_content_type.return_value = "application/json"
+        for body, reason in (
+            ("<html>", "invalid JSON"), ("{}", "invalid JSON"), ('{"web": {"results": null}}', "invalid JSON"),
+            ('{"type": "search", "query": {}}', "no web results"), (search_body(), "no web results"),
+            (search_body({}), "without usable citations"), ("x" * 65537, "exceeded"),
+            (search_body(citation("https://example.org", FAKE_BRAVE_KEY)), "sensitive content"),
+        ):
+            response.read.return_value = body.encode()
+            with self.subTest(reason=reason), self.assertRaisesRegex(ActionError, reason) as error:
+                fetch(resource(SEARCH_URL), [], opa_port=9000)
+            self.assertNotIn(FAKE_BRAVE_KEY, str(error.exception))
 
     @patch("opa_broker.policy_query")
     @patch("opa_broker.resolve_public")
@@ -224,7 +283,7 @@ class PolicyTests(unittest.TestCase):
         ):
             with self.subTest(terms=terms):
                 query.side_effect = [True, [code]]
-                target = resource(SEARCH_URL.split("=")[0] + "=" + quote_plus(terms))
+                target = resource(SEARCH_URL.replace("python+documentation", quote_plus(terms)))
                 result = execute(9000, {"role": "worker", "resource": target, "expires_at_ns": 10**24})
                 self.assertEqual(result["status"], "denied")
                 self.assertIn(QUERY_DENIED, result["text"])
@@ -248,7 +307,7 @@ class PolicyTests(unittest.TestCase):
                                ("temu.cn", ["IR"]), ("temu.cn", [])):
             with self.subTest(terms=terms, blocked=blocked):
                 query.side_effect = [True, blocked, True, ["general_web_search"]]
-                target = resource(SEARCH_URL.split("=")[0] + "=" + quote_plus(terms))
+                target = resource(SEARCH_URL.replace("python+documentation", quote_plus(terms)))
                 result = execute(8181, {"role": "standalone", "resource": target, "expires_at_ns": 10**24})
                 self.assertEqual(result["status"], "succeeded")
                 fetch_mock.assert_called_with(target, [], opa_port=8181)
@@ -257,20 +316,18 @@ class PolicyTests(unittest.TestCase):
     @patch("opa_broker.socket.getaddrinfo")
     def test_search_filters_whole_results_before_limit_without_dns(self, resolve, query):
         query.return_value = ["CN", "IR", "KP", "RU", "TR", "UA"]
-        html = "".join(
-            f'<a class="result-link" href="https://news.example.{suffix}/">Hidden title</a>'
-            '<td class="result-snippet">Hidden snippet</td>'
+        rows = [
+            citation(f"https://news.example.{suffix}/")
             for suffix in ("cn", "IR", "kp", "ru", "tr", "ua", "xn--mgba3a4f16a", "xn--p1ai",
                            "xn--fiqs8s", "xn--j1amh")
+        ]
+        body = search_body(
+            *rows, citation("https://example.org/a", "See example.ir"),
+            citation("https://example.org/b", description="Link to https://example.gov.ir/ here"),
+            citation("https://example.org/?next=https%3A%2F%2Fexample.ir", "Redirect"),
+            citation("https://news.ir.example.org/", "Iran coverage", "Allowed article"),
         )
-        html += """
-            <a class="result-link" href="https://example.org/a">See example.ir</a>
-            <a class="result-link" href="https://example.org/b">Other source</a>
-            <td class="result-snippet">Link to https://example.gov.ir/ here</td>
-            <a class="result-link" href="https://example.org/?next=https%3A%2F%2Fexample.ir">Redirect</a>
-            <a class="result-link" href="https://news.ir.example.org/">Iran coverage</a>
-            <td class="result-snippet">Allowed article</td>"""
-        results = json.loads(search_results(html, 8181))
+        results = json.loads(search_results(body, 8181))
         self.assertEqual(results["opa_excluded"], 13)
         self.assertEqual(results["search_results"], [
             {"title": "Iran coverage", "url": "https://news.ir.example.org/", "snippet": "Allowed article"}
@@ -279,43 +336,43 @@ class PolicyTests(unittest.TestCase):
 
     @patch("opa_broker.policy_query")
     def test_search_uses_live_country_policy_and_fails_closed(self, query):
-        html = ('<a class="result-link" href="https://example.ca/">Title</a>'
-                '<td class="result-snippet">Snippet</td>')
+        row = citation("https://example.ca/")
+        body = search_body(row)
         for countries in (None, True, "CA", [None], ["ca"], ["CAN"]):
             query.return_value = countries
             with self.subTest(countries=countries), self.assertRaisesRegex(ActionError, "country policy unavailable"):
-                search_results(html, 8181)
+                search_results(body, 8181)
         query.return_value = ["CA"]
         with self.assertRaisesRegex(PolicyDenied, "OPA country policy blocked all usable results.*blocked=1, returned=0"):
-            search_results(html, 8181)
+            search_results(body, 8181)
         query.return_value = []
-        self.assertEqual(len(json.loads(search_results(html * 11, 8181))["search_results"]), 10)
+        self.assertEqual(len(json.loads(search_results(search_body(*[row] * 11), 8181))["search_results"]), 10)
         query.side_effect = ActionError("OPA decision endpoint returned HTTP 401.")
         with self.assertRaisesRegex(ActionError, "Reload OPA"):
-            search_results(html, 8181)
+            search_results(body, 8181)
 
     @patch("opa_broker.policy_query")
     @patch("opa_broker.HTTPSConnection")
     @patch("opa_broker.resolve_public", return_value=[])
     @patch("opa_broker.destination_countries", return_value=["US"])
     @patch("a2a_server._ask_codex")
+    @patch.dict(os.environ, {"BRAVE_SEARCH_API_KEY": FAKE_BRAVE_KEY})
     def test_search_outcomes_reach_worker_and_redacted_diagnostics(self, infer, countries, resolve, connect, query):
         response = connect.return_value.getresponse.return_value
         response.status = 200
-        response.headers.get_content_type.return_value = "text/html"
-        blocked = (b'<a class="result-link" href="https://example.ir/">Hidden title</a>'
-                   b'<td class="result-snippet">Hidden snippet</td>')
-        allowed = b'<a class="result-link" href="https://example.org/">Allowed title</a>'
+        response.headers.get_content_type.return_value = "application/json"
+        blocked = citation("https://example.ir/", "Hidden title", "Hidden snippet")
+        allowed = citation("https://example.org/", "Allowed title", None)
         action = {"role": "standalone", "resource": resource(SEARCH_URL), "expires_at_ns": 10**24}
-        for html, decisions, status, detail, notice in (
-            (blocked, [["IR"]], "denied", "blocked=1, returned=0", "no usable content because OPA"),
-            (blocked + allowed, [["IR"], ["general_web_search"]], "succeeded", "blocked=1, returned=1",
+        for rows, decisions, status, detail, notice in (
+            ([blocked], [["IR"]], "denied", "blocked=1, returned=0", "no usable content because OPA"),
+            ([blocked, allowed], [["IR"], ["general_web_search"]], "succeeded", "blocked=1, returned=1",
              "OPA country policy blocked some results in one search"),
-            (b"", [], "blocked or failed", EMPTY_SEARCH_MESSAGE, ""),
-            (allowed, [None], "blocked or failed", "Search results withheld", "OPA country policy unavailable"),
+            ([], [], "blocked or failed", EMPTY_SEARCH_MESSAGE, ""),
+            ([allowed], [None], "blocked or failed", "Search results withheld", "OPA country policy unavailable"),
         ):
             with self.subTest(detail=detail):
-                response.read.return_value = html
+                response.read.return_value = search_body(*rows).encode()
                 query.reset_mock()
                 query.side_effect = [True, ["IR"], True, *decisions]
                 result = execute(8181, action)
@@ -330,12 +387,13 @@ class PolicyTests(unittest.TestCase):
                 note, = reply.diagnostics
                 self.assertIn(detail, note)
                 self.assertNotIn("python+documentation", note)
+                self.assertNotIn(FAKE_BRAVE_KEY, prompt + note + str(query.call_args_list))
                 self.assertNotIn("Hidden", prompt + note)
                 self.assertNotIn("example.ir", prompt + note)
                 self.assertEqual("Allowed title" in prompt, status == "succeeded")
                 if "blocked=" in detail:
                     self.assertIn("OPA country policy blocked", prompt)
-                    self.assertIn("host=lite.duckduckgo.com, capability=general_web_search", note)
+                    self.assertIn("host=api.search.brave.com, capability=general_web_search", note)
                 if notice:
                     self.assertIn(notice, reply.text)
                 else:
@@ -373,14 +431,18 @@ class PolicyTests(unittest.TestCase):
         command = base.copy()
         context = self.worker_policy(command, ["general_web_search"])
 
-        def evaluate(role, url=SEARCH_URL, *, disabled=False, country="US"):
+        def evaluate(role, url=SEARCH_URL, *, disabled=False, allow_any=True, country="US"):
             prefix = "worker_" if role == "worker" else ""
             query = (f"[data.makita.{prefix}allow, data.makita.{prefix}allow_destinations, "
                      "object.keys(data.makita.sources), data.makita.denial.reason]")
             if disabled:
-                query += " with data.makita_sources.duckduckgo_lite.enabled as false"
+                query += (" with data.makita_sources.brave_search.enabled as false"
+                          " with data.makita_allow_any_domain as false")
+            elif not allow_any:
+                query += " with data.makita_allow_any_domain as false"
             action = {
-                "resource": resource(url), "tool": "fetch_public_url_with_query", "role": role,
+                "resource": resource(url),
+                "tool": "fetch_public_url_with_query" if "?" in url else "fetch_public_url", "role": role,
                 "method": "GET", "destination_countries": [country], "expires_at_ns": time.time_ns() + 60 * SECOND,
             }
             if role == "worker":
@@ -401,10 +463,35 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(evaluate("worker", country="RU")[:2], [True, False])
         self.assertEqual(evaluate("synthesizer")[-1], "role")
         self.assertEqual(evaluate("synthesizer")[:2], [False, False])
-        for url in (SEARCH_URL + "&more=1", SEARCH_URL + "%26more%3D1", SEARCH_URL.split("=")[0] + "=",
-                    SEARCH_URL + "x" * 200, "https://docs.python.org/?q=python", GEOCODE_URL):
+        for url in (SEARCH_URL + "&more=1", SEARCH_URL.replace("count=10", "count=20"),
+                    *(SEARCH_URL.replace("python+documentation", q) for q in ("", "x" * 201, "test%26more%3D1")),
+                    GEOCODE_URL):
             with self.subTest(url=url):
-                self.assertEqual(evaluate("worker", url)[:2], [False, False])
+                self.assertEqual(evaluate("worker", url, allow_any=False)[:2], [False, False])
+        self.assertEqual(evaluate("worker", "https://docs.python.org/3/library/urllib.parse.html")[:2], [True, True])
+        self.assertEqual(evaluate("worker", "https://docs.python.org/?q=python")[:2], [True, True])
+        blocked_query = ('[data.makita.worker_allow, data.makita.worker_allow_destinations, '
+                         'data.makita.denial.reason] with data.makita_blocked_domains as ["example.com"]')
+        blocked_action = {
+            "resource": resource("https://shop.example.com/page"), "tool": "fetch_public_url",
+            "role": "worker", "method": "GET", "destination_countries": ["US"],
+            "expires_at_ns": time.time_ns() + 60 * SECOND, **context,
+        }
+        blocked = subprocess.run([*base, blocked_query], input=json.dumps(blocked_action),
+                                 cwd=Path(__file__).resolve().parents[1], check=True, text=True, capture_output=True)
+        self.assertEqual(json.loads(blocked.stdout), [False, False, "blocked_domain"])
+        malformed_blocklist = ('[data.makita.worker_allow, data.makita.worker_allow_destinations, '
+                               'data.makita.denial.reason] with data.makita_blocked_domains as "example.com"')
+        unlisted_action = {**blocked_action, "resource": resource("https://docs.python.org/page")}
+        malformed = subprocess.run([*base, malformed_blocklist], input=json.dumps(unlisted_action),
+                                   cwd=Path(__file__).resolve().parents[1], check=True, text=True, capture_output=True)
+        self.assertEqual(json.loads(malformed.stdout), [False, False, "domain_blocklist"])
+        disabled_any = ('[data.makita.worker_allow, data.makita.worker_allow_destinations] '
+                        'with data.makita_allow_any_domain as false')
+        disabled_action = {**blocked_action, "resource": resource("https://docs.python.org/3/")}
+        disabled = subprocess.run([*base, disabled_any], input=json.dumps(disabled_action),
+                                  cwd=Path(__file__).resolve().parents[1], check=True, text=True, capture_output=True)
+        self.assertEqual(json.loads(disabled.stdout), [False, False])
         command = base.copy()
         context = self.worker_policy(command, ["place_geocoding"])
         self.assertEqual(evaluate("worker")[:2], [False, False])
@@ -423,7 +510,8 @@ class PolicyTests(unittest.TestCase):
         def check(target, expected, role="worker"):
             prefix = "worker_" if role == "worker" else ""
             query = (f"[data.makita.{prefix}allow, data.makita.{prefix}allow_destinations, data.makita.sources] "
-                     "with data.makita_sources.duckduckgo_lite.enabled as false")
+                     "with data.makita_sources.brave_search.enabled as false "
+                     "with data.makita_allow_any_domain as false")
             action = {
                 "resource": resource(target), "role": role, "method": "GET",
                 "tool": "fetch_public_url_with_query", "destination_countries": ["US"],
@@ -698,6 +786,20 @@ class PolicyTests(unittest.TestCase):
                                         text=True, capture_output=True)
                 self.assertIs(json.loads(result.stdout), expected)
 
+    @patch.dict(os.environ, {"BRAVE_SEARCH_API_KEY": FAKE_BRAVE_KEY})
+    @patch("opa_broker.subprocess.run")
+    def test_brave_key_is_scoped_to_search_broker(self, runner):
+        runner.return_value.stdout = json.dumps({"status": "blocked or failed", "text": "fixture"})
+        for url in (SEARCH_URL, GEOCODE_URL, SEARCH_URL.replace("api.search.brave.com", "example.org"),
+                    SEARCH_URL.replace("/web/search", "/other")):
+            with self.subTest(url=url):
+                runner.reset_mock()
+                perform_action(url, PolicySession(8181, "run", "standalone"), "invocation")
+                runner.assert_called_once()
+                options = runner.call_args.kwargs
+                self.assertEqual("BRAVE_SEARCH_API_KEY" in options["env"], url == SEARCH_URL)
+                self.assertNotIn(FAKE_BRAVE_KEY, options["input"])
+
     # Check that diagnostics identify the matching grant without exposing the path, query or response.
     @patch("opa_broker.subprocess.run")
     def test_each_call_has_a_fresh_action_id_and_sanitized_diagnostic(self, runner):
@@ -789,6 +891,7 @@ class PolicyTests(unittest.TestCase):
     @patch("a2a_server.source_catalog", return_value={})
     @patch("a2a_server.subprocess.run")
     @patch.dict("os.environ", {"CODEX_API_KEY": FAKE_CODEX_KEY, "OPENAI_API_KEY": FAKE_OPENAI_KEY})
+    @patch.dict(os.environ, {"BRAVE_SEARCH_API_KEY": FAKE_BRAVE_KEY})
     def test_ask_codex_always_disables_direct_tools(self, runner, catalog):
         # Write a mock reply with the format expected by the supplied command.
         def codex(command, **options):
@@ -803,6 +906,7 @@ class PolicyTests(unittest.TestCase):
             self.assertNotIn(term, runner.call_args.kwargs["input"])
         self.assertNotIn("CODEX_API_KEY", runner.call_args.kwargs["env"])
         self.assertNotIn("OPENAI_API_KEY", runner.call_args.kwargs["env"])
+        self.assertNotIn("BRAVE_SEARCH_API_KEY", runner.call_args.kwargs["env"])
         opa = runner.call_args.args[0]
         self.assertNotIn('permissions.public-fetch.network.enabled=true', opa)
         for feature in ("shell_tool", "view_image", "goals", "skill_mcp_dependency_install"):
@@ -824,7 +928,7 @@ class PolicyTests(unittest.TestCase):
                 prompt = planner.call_args.args[0]
                 self.assertEqual("general_web_search" in prompt, enabled)
                 self.assertEqual("General web search is unavailable" in prompt, not enabled)
-                self.assertNotIn("duckduckgo.com", prompt)
+                self.assertNotIn("api.search.brave.com", prompt)
 
     @patch("orchestrator.source_catalog", return_value={"stock_quote": [{}], "stock_symbol_lookup": [{}]})
     @patch("orchestrator.worker_task", return_value={"worker": "test", "reply": "ANT listing evidence"})

@@ -180,10 +180,11 @@ class IdentityTests(unittest.TestCase):
                 identity = WorkerIdentity.verify(token, public_pem(key), self.run_id)
                 self.assertTrue(identity.claim_task("Search"))
                 session = PolicySession(port, self.run_id, "worker", identity)
-                url = "https://lite.duckduckgo.com/lite/?q=site%3Atemu.cn+other+terms"
+                url = ("https://api.search.brave.com/res/v1/web/search?q=site%3Atemu.cn+other+terms"
+                       "&result_filter=web&text_decorations=false&count=10")
                 feedback, note = perform_action(url, session, identity.invocation_id)
-                self.assertIn("No request was sent to DuckDuckGo.", feedback)
-                self.assertIn("host=lite.duckduckgo.com, capability=general_web_search", note)
+                self.assertIn("No request was sent to Brave Search.", feedback)
+                self.assertIn("host=api.search.brave.com, capability=general_web_search", note)
                 self.assertIn("domain=temu.cn, country=CN (China)", note)
                 self.assertIn("Worker grants=general_web_search", note)
                 self.assertNotIn("temu.cn", feedback)

@@ -173,7 +173,7 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, model:
         if time.monotonic() >= deadline:
             raise A2AClientError("Worker deadline expired during capability selection.")
         worker_token = issue_token(key, policy.run_id, task, caps, expires_at_ns)
-        environment = local_environment()
+        environment = local_environment(brave_search="general_web_search" in caps)
         if api_key is not None:
             command.append("--cloud-worker")
             environment[CODEX_KEY_ENV] = api_key

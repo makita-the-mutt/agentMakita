@@ -12,10 +12,10 @@
 | --- | --- |
 | [Short-lived worker identities](#short-lived-worker-identities) | The orchestrator signs a token for one assignment, binding it to the task text, run, worker invocation, permitted capabilities, and deadline. The worker accepts the task once and tracks a distinct action ID for each lookup, up to two per assignment. |
 | [Open Policy Agent (OPA) policies](#opa-authorization) | The broker requires approval before DNS resolution and again before connecting. OPA verifies the worker token and checks that the role and capability permit an HTTPS GET for that host, path, and query in the [source catalog](#opa-source-catalog). A denial or unavailable OPA stops the lookup. |
-| [GeoIP and search filtering](#outbound-country-blocking) | The broker stops a lookup if any destination IP has an unknown or blocked country. It blocks searches that name blocked country domains before contacting DuckDuckGo and filters returned links and snippets. The default blocklist covers China, Iran, North Korea, Russia, Turkey, and Ukraine. |
+| [GeoIP and search filtering](#outbound-country-blocking) | The broker stops a lookup if any destination IP has an unknown or blocked country. It blocks searches that name blocked country domains before contacting Brave Search and filters returned links and snippets. The default blocklist covers China, Iran, North Korea, Russia, Turkey, and Ukraine. |
 | [Cloud and local inference](#request-flows) | One mode covers planning, worker inference, and synthesis. The text client defaults to `--cloud` for the orchestrator. Send only public prompts to hosted Codex. Use `--local` for private prompts to keep inference in LM Studio. The broker and OPA run locally in both modes. |
 
-**Local inference still allows public lookups.** [General web search](#general-web-search) is enabled by default and sends search terms to DuckDuckGo. Keep sensitive data out of URLs and search terms in both modes. [Disable general web search](#disable-general-web-search) to limit lookups to specific providers.
+**Local inference still allows public lookups.** [General web search](#general-web-search) is enabled in the bundled policy and requires a separate Brave Search API key. Brave receives public search terms even in local mode. Keep sensitive data out of URLs and search terms in both modes. [Disable general web search](#disable-general-web-search) to limit lookups to specific providers.
 
 ## Development and operational governance
 
@@ -256,14 +256,16 @@ flowchart TD
     subgraph external["External services · no worker JWT or signing key"]
         cloud["Hosted Codex"]
         site["Approved public source"]
+        brave["Web query API<br/>(Brave is bundled)"]
     end
     admit <-->|"Cloud mode · public task, guidance,<br/>lookup results and model replies"| cloud
-    broker <-->|"Both checks allow · HTTPS GET and data"| site
+    broker <-->|"Other approved HTTPS requests and data"| site
+    broker <-->|"Approved search · provider credentials<br/>Public terms and results"| brave
 
     classDef identity fill:#e8f0ff,stroke:#37599b,color:#142c55
     classDef outside fill:#fff4dc,stroke:#a26414,color:#613c0c
     class issuer,boot,admit,opa identity
-    class cloud,site outside
+    class cloud,site,brave outside
 ```
 
 An invalid or expired startup identity prevents the worker from opening a port. A wrong bearer token, altered task or replay fails before inference. A denied lookup stops at the broker. Text-only workers skip the broker entirely. If the persistent signing key is missing, the orchestrator can sign a text-only task with a temporary key.
@@ -287,25 +289,30 @@ flowchart TD
     worker -->|Answer without a URL| done["Return findings to the orchestrator"]
     worker -->|URL proposed| action["Check deadline and record a fresh action ID<br/>At most two attempts per invocation"]
     action -->|Expired or over limit| blocked
-    action -->|"JWT, IDs, URL and deadline"| first["1. OPA before DNS<br/>worker_allow<br/>Verify JWT with the configured public key<br/>Check role, IDs, expiry and signed capability<br/>Match enabled source, HTTPS GET, host, path and query"]
-    first -->|Allow general web search| terms["Broker checks decoded search terms<br/>against the live OPA country list"]
+    action -->|"JWT, IDs, URL and deadline"| first["1. OPA before DNS<br/>worker_allow<br/>Verify JWT with the configured public key<br/>Check role, IDs, expiry and signed capability<br/>Match catalog source or enabled any-domain rule<br/>Reject explicitly blocked domains"]
+    first -->|Allow Brave Search endpoint| terms["Broker checks decoded search terms<br/>against the live OPA country list"]
     terms -->|Blocked domain or unavailable list| blocked
     terms -->|Permitted| dns
-    first -->|Allow specific provider| dns["Broker resolves public IP addresses<br/>and maps each to a country using local GeoIP"]
+    first -->|Allow other HTTPS URL| dns["Broker resolves public IP addresses<br/>and maps each to a country using local GeoIP"]
     dns -->|Resolution or GeoIP failure| blocked
     dns -->|Resolved addresses| second["2. OPA before connection<br/>worker_allow_destinations<br/>Repeat the identity and URL checks<br/>Require every country to be known and allowed"]
-    second -->|Allow| fetch["Broker sends HTTPS GET to an approved IP<br/>The JWT stays local"]
+    second -->|Allow Brave Search| key{"Local Brave key available?"}
+    key -->|No| blocked
+    key -->|Yes, add Brave header| fetch
+    second -->|Allow other HTTPS URL| fetch["Broker sends HTTPS GET to an approved IP<br/>The JWT stays local"]
     first -->|Deny| blocked["Stop and report failure<br/>No HTTPS request"]
     second -->|Deny| blocked
     fetch -->|Specific provider| result["Return public data to the worker"]
-    fetch -->|General web search| snippets["Filter results using the OPA country blocklist<br/>Return remaining titles, links and snippets<br/>Do not follow result links"]
+    fetch -->|Brave Search| response{"HTTP 200 and valid web search JSON?"}
+    response -->|No| error["Report provider error without response body"]
+    response -->|Yes| snippets["Filter results using the OPA country blocklist<br/>Return remaining titles, links and snippets<br/>Do not follow result links"]
 
     classDef policy fill:#e8f0ff,stroke:#37599b,color:#142c55,stroke-width:2px
     classDef deny fill:#ffefed,stroke:#b74236,color:#76231a
     classDef success fill:#e4f6ed,stroke:#257a51,color:#16472f
     class first,terms,second policy
-    class blocked deny
-    class fetch,result,snippets,answer success
+    class blocked,error deny
+    class result,snippets,answer success
 ```
 
 The worker rejects repeated task submissions and duplicate action IDs in memory. OPA checks each request independently. The standalone listener and one-off command use the same two policy stages under the `standalone` role without a worker JWT.
@@ -347,13 +354,15 @@ agentMakita was built and tested on Windows with Windows Subsystem for Linux (WS
 
 2. [Download and load a model in LM Studio](#prepare-the-lm-studio-model). The bundled local model for all three roles is `openai/gpt-oss-20b`. To change any role, [set up your personal config.toml](#set-up-your-personal-configtoml).
 
+   For general web research, [configure a Brave Search API key](#general-web-search) before launching. Text tasks and dedicated providers such as stock quotes work without it.
+
 3. From the repository root, run the [restart script](restart_makita.sh) if your Linux or WSL environment has a systemd user manager and access to `lms` or `lms.exe`. It starts stopped components and asks for confirmation before restarting running ones. With the shared defaults it manages the LM Studio API on port `1234`, OPA on `8181`, the orchestrator on `8766`, and the standalone listener on `8765`.
 
    ```bash
    ./restart_makita.sh
    ```
 
-   The default launch runs the orchestrator in the foreground. It checks the exported `CODEX_API_KEY` first, then `OPENAI_API_KEY`, and [prompts for a key](#set-the-codex-api-key) only if both are missing or blank. For a key-free background launch, use `./restart_makita.sh --local` and pass `--local` to the text client. If you prefer manual foreground processes or lack a systemd user manager, [start the components individually](#start-the-components-individually). See [Restart agentMakita](#restart-agentmakita) for custom ports and existing services.
+   The default launch runs the orchestrator in the foreground. It checks the exported `CODEX_API_KEY` first, then `OPENAI_API_KEY`, and [prompts for a key](#set-the-codex-api-key) only if both are missing or blank. For a background launch without an OpenAI key, use `./restart_makita.sh --local` and pass `--local` to the text client. If you prefer manual foreground processes or lack a systemd user manager, [start the components individually](#start-the-components-individually). See [Restart agentMakita](#restart-agentmakita) for custom ports and existing services.
 
 4. From a second terminal, send a public test prompt to the orchestrator. Add `--local` if you chose the background launch.
 
@@ -379,7 +388,7 @@ python3 -B send_a2a.py --local 'Compare Amazon (AMZN) and Google (GOOGL) by perc
 
 If you set `MAKITA_PORT` for the restart script, use that value with `--port`. Public HTTPS lookups in both modes require OPA approval. The [stock comparison](#amazon-vs-google-stock-analysis) uses dedicated quote endpoints and works with [general web search disabled](#disable-general-web-search).
 
-To try [general web search](#general-web-search) with the bundled catalog, use public keywords and ask for citations.
+To try [general web search](#general-web-search) after configuring Brave, use public keywords and ask for citations.
 
 ```bash
 python3 -B send_a2a.py --local 'Search the web for Python documentation. List the relevant links and summarize their search snippets.'
@@ -395,6 +404,7 @@ python3 -B send_a2a.py --local 'Search the web for Python documentation. List th
 | LM Studio desktop or the headless llmster runtime | The local Responses API at `127.0.0.1:1234`. Use a downloaded model that supports structured JSON through that API. agentMakita defaults to `openai/gpt-oss-20b`. Choose a model that fits your hardware and storage. [Codex integration](https://lmstudio.ai/docs/integrations/codex) · [Headless setup](https://lmstudio.ai/docs/developer/core/headless) |
 | Open Policy Agent 1.x | Evaluates the bundled Rego policies for source selection and authorizing brokered requests. It listens on `127.0.0.1:8181` by default. [OPA installation](https://www.openpolicyagent.org/docs#running-opa) |
 | `maxminddb` and a Country MMDB file | Local GeoIP destination-country lookups for the OPA policy. Install `maxminddb` in the Python environment you use to run agentMakita. The installer can use the APT package for system Python or pip in an active virtual environment. It offers DB-IP Country Lite, distributed under CC BY 4.0. [Manual GeoIP setup](#set-up-geoip-destination-lookups) · [IP geolocation by DB-IP](https://db-ip.com/) |
+| [Brave Search API key](#general-web-search) | Required only for general web search in either inference mode. |
 | DNS and trusted CA certificates | Resolve provider hostnames and verify TLS for brokered HTTPS connections. |
 | Bash, curl, GNU coreutils, tar, and gzip | Setup and downloads. Bash is needed to launch the installer. The OPA download also uses `sha256sum`. |
 | Git | Clone the repository and use the privacy and Codex development hooks. [Git downloads](https://git-scm.com/downloads) |
@@ -760,17 +770,21 @@ Keep credentials, private logs, personal data, and confidential material out of 
 
 ### OPA authorization
 
-OPA denies a lookup unless an enabled source matches the request. The [Rego policy](policies/makita.rego) checks the URL before DNS resolution and checks it again with the destination countries before the broker connects. The [lookup diagram](#how-opa-authorizes-a-lookup) and the catalog below describe the bundled rules.
+OPA checks each brokered request before DNS resolution and again with the resolved destination countries before connecting. By default, `makita_allow_any_domain` in [policies/sources.json](policies/sources.json) is `true`: an authorized `general_web_search` worker or standalone request can fetch a public HTTPS URL on any host. Exact catalog entries continue to authorize their own endpoints and capabilities. The any-domain rule still requires HTTPS GET, a valid worker capability where applicable, a public destination, an unblocked domain and an allowed GeoIP country. It does not make the browser follow search result links.
+
+`makita_blocked_domains` is a domain blocklist. An entry such as `example.com` blocks both that exact host and every subdomain such as `shop.example.com`, for catalog and any-domain requests. Keep it as an array of domain names; a missing or malformed list fails closed. `makita_blocked_destination_countries` is checked independently against every resolved IP address. A request is denied if any destination country is unknown or listed. The [lookup diagram](#how-opa-authorizes-a-lookup) and the catalog below describe the bundled rules.
+
+To turn off access to unlisted hosts, set `makita_allow_any_domain` to `false` and reload OPA. Requests then need an enabled, matching entry under `makita_sources`. The Brave API is a separate catalog entry: leaving `makita_sources.brave_search.enabled` true still permits Brave search while the any-domain rule is off. To disable general web search completely, turn off both settings as described in [Disable general web search](#disable-general-web-search). These policy switches apply in local and cloud inference, including standalone and one-off runs.
 
 #### OPA source catalog
 
 The catalog is the `makita_sources` object in [policies/sources.json](policies/sources.json). Each **source** has a unique ID and describes an allowed endpoint, its roles and the exact path and query patterns it accepts. A **capability** names the task a source can perform. For example, `yahoo_stock_quote` and `cnbc_stock_quote` are two sources for one capability, `stock_quote`. The [weights](#weighted-source-selection) put Yahoo first.
 
-The repository ships **13 source entries grouped into 12 capabilities**. These examples are active permissions when you load the bundled policy. Both cloud and local planners see the enabled worker capabilities from the running OPA instance. A worker also needs the capability in its signed assignment. Standalone and one-off runs use the `standalone` catalog. Planners and synthesizers cannot fetch URLs themselves.
+The repository ships **13 configured source entries grouped into 12 capabilities**, plus the synthetic `any_https_domain` rule when `makita_allow_any_domain` is true. Both cloud and local planners see the enabled worker capabilities from the running OPA instance. A worker also needs the capability in its signed assignment. Standalone and one-off runs use the `standalone` catalog. Planners and synthesizers cannot fetch URLs themselves.
 
 | Capability | Permitted HTTPS GET |
 | --- | --- |
-| `general_web_search` | [DuckDuckGo Lite](https://duckduckgo.com/duckduckgo-help-pages/features/non-javascript) at `lite.duckduckgo.com/lite/?q={public_search_terms}`. Returns web results from beyond the providers below. [Disable this entry](#disable-general-web-search) to restrict lookups to those providers. |
+| `general_web_search` | A web query API. The bundled example is [Brave Web Search](https://api-dashboard.search.brave.com/api-reference/web/search/get) at `api.search.brave.com/res/v1/web/search`. Configure a provider endpoint in the catalog; provider-specific authentication or response handling may need a broker adapter. |
 | `stock_symbol_lookup` | Yahoo Finance at `query1.finance.yahoo.com/v1/finance/search?q={public_company_or_symbol}&quotesCount=10&newsCount=0&listsCount=0`. The broker returns equity candidates with their issuer names, symbols and exchanges. |
 | `stock_quote` | Yahoo Finance, weight 100, at `query1.finance.yahoo.com/v8/finance/chart/{ticker}?range=1d&interval=1d`. CNBC, weight 90, at `quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols={ticker}&requestMethod=itv&exthrs=1&output=json`. |
 | `place_geocoding` | Open-Meteo at `geocoding-api.open-meteo.com/v1/search` with a URL-encoded public place name, `count=10`, and `language=en`. |
@@ -829,15 +843,15 @@ When OPA denies the request or its resolved destinations, the broker asks local 
 For a search such as `site:temu.cn products`, the broker checks the decoded terms against OPA’s country list. The worker learns why the search stopped. Only the local diagnostic includes the matched domain and country.
 
 ```text
-agentMakita worker 1: OPA action <id>: OPA country policy denied this search because it targets a blocked country domain. No request was sent to DuckDuckGo. host=lite.duckduckgo.com, capability=general_web_search, domain=temu.cn, country=CN (China). Worker grants=general_web_search.
+agentMakita worker 1: OPA action <id>: OPA country policy denied this search because it targets a blocked country domain. No request was sent to Brave Search. host=api.search.brave.com, capability=general_web_search, domain=temu.cn, country=CN (China). Worker grants=general_web_search.
 ```
 
 #### When OPA filters search results
 
-OPA can allow a request to DuckDuckGo while its country policy blocks the results. For example, if all three usable results match blocked country domains, the worker receives no links or snippets from that search. The worker reply and final answer explain why, and the terminal shows the counts.
+OPA can allow a request to Brave Search while its country policy blocks the results. For example, if all three usable results match blocked country domains, the worker receives no links or snippets from that search. The worker reply and final answer explain why, and the terminal shows the counts.
 
 ```text
-agentMakita worker 1: OPA action <id>: OPA country policy blocked all usable results for this search. No content was returned. host=lite.duckduckgo.com, capability=general_web_search, reason=blocked country domain, blocked=3, returned=0. Worker grants=general_web_search.
+agentMakita worker 1: OPA action <id>: OPA country policy blocked all usable results for this search. No content was returned. host=api.search.brave.com, capability=general_web_search, reason=blocked country domain, blocked=3, returned=0. Worker grants=general_web_search.
 ```
 
 With one fully blocked search, the answer includes this notice even if other searches returned evidence.
@@ -848,47 +862,73 @@ With one fully blocked search, the answer includes this notice even if other sea
 | --- | --- |
 | `blocked=3, returned=0` | OPA country policy excluded all three usable results. The worker received no content from this search. |
 | `blocked=2, returned=1` | The worker received one permitted result. The answer flags partial filtering. |
-| `OPA authorized the search request and destination. DuckDuckGo Lite returned no usable search results. Country filtering had no results to evaluate. No content was returned.` | The query and destination passed policy checks. The broker found no usable results to filter. This can happen when there are no matches, the provider presents a challenge or the broker cannot parse the page. |
+| `Brave Search returned no web results. Country filtering had no results to evaluate.` | Brave returned a valid search response without web matches. Try shorter public terms. |
+| `Brave Search requires BRAVE_SEARCH_API_KEY or a private brave_search_api_key file.` | The broker lacks credentials. [Configure the key](#general-web-search) for the process running the lookup. |
+| HTTP 401 or 403 from Brave | Check the API key and access to Web Search on the subscription. |
+| HTTP 429 from Brave | Check the plan’s rate and quota limits. Parallel workers can issue searches at the same time. |
+| Unexpected HTTP status, non-JSON response, invalid JSON or missing usable citations | The broker could not extract reliable web results. Provider error bodies stay out of model inputs and diagnostics. |
 | `OPA country policy unavailable or invalid. Search results withheld.` | The broker could not verify the blocklist and withheld the results. Check that OPA has loaded the current policies. |
 
 The counts describe one search. They reveal no blocked URLs, titles or snippets and cannot establish which specific pages were excluded.
 
 #### General web search
 
-**Why DuckDuckGo Lite?** The specialized providers answer narrow questions, such as the current AMZN price. [DuckDuckGo Lite](https://duckduckgo.com/duckduckgo-help-pages/features/non-javascript) lets the broker find public pages on other topics through a single HTTPS endpoint. It returns HTML that the broker can read without JavaScript, a browser or a search API key. The [broker](opa_broker.py) parses that HTML, so a change to the page format can interrupt search.
+`general_web_search` is the capability for querying a web search API. **Brave is the bundled example, not a policy requirement:** any web query API can be used by configuring its HTTPS endpoint and request shape in the source catalog. If that API needs provider-specific credentials or returns a different response format, add the corresponding broker authentication and response handling. The bundled `brave_search` source uses a [Brave Search API key](https://brave.com/search/api/) and parses Brave Web Search results in both local and cloud mode. The planner still favors dedicated providers when they cover a task. Codex’s built-in search stays disabled.
 
-**Does search need a local database?** agentMakita uses neither DuckDB nor a local DuckDuckGo index. DuckDuckGo processes the search terms remotely. The separate [GeoIP country database](#set-up-geoip-destination-lookups) maps the provider’s IP addresses to countries on your machine. OPA uses those country codes to decide whether the broker may connect. This check applies to every public lookup.
+**For all launch modes**, store the key as a single line in `~/.config/agentmakita/brave_search_api_key` outside the checkout. Use a regular file owned by the account running agentMakita with mode `0600`. The broker reads it on each search. This works with the background services started by `./restart_makita.sh --local` and the standalone listener. The following Bash example uses hidden input and refuses to overwrite an existing file.
 
-With `general_web_search` enabled, the planner and worker instructions favor specific providers for tasks they cover. They can choose search for an explicit web search or a public question outside those providers’ scope. For example, a worker can request `https://lite.duckduckgo.com/lite/?q=python+documentation`. DuckDuckGo receives the query even in local mode. Use only public keywords. Keep personal data, private context and credentials out of searches.
+```bash
+(
+  set +ax
+  set -eC
+  umask 077
+  mkdir -p ~/.config/agentmakita
+  IFS= read -rs -p 'Brave Search API key ' key
+  printf '\n'
+  [[ -n "$key" ]]
+  printf '%s\n' "$key" > ~/.config/agentmakita/brave_search_api_key
+)
+```
 
-The `duckduckgo_lite` entry permits one `q` parameter with up to 200 bytes of search terms. Use `+` or `%20` between words. Each search uses one of the two lookup attempts and passes the same OPA and GeoIP checks as other requests. Codex’s built-in web search stays disabled.
+**When you start `restart_makita.sh` interactively**, it first uses `BRAVE_API_KEY` from the environment. If that variable is unset or blank, it asks for the Brave key with terminal input hidden. It exports a prompted key to the child restart process and forwards the key to the foreground orchestrator. For a foreground orchestrator, standalone listener or one-off runner launched directly, `BRAVE_API_KEY` takes precedence over the private key file. `BRAVE_SEARCH_API_KEY` remains accepted as a compatibility alias when `BRAVE_API_KEY` is unset. Setting a key on `send_a2a.py` alone has no effect on a running server. The orchestrator passes the key only to workers granted `general_web_search`. Codex subprocesses receive no Brave key.
 
-The broker [filters blocked country domains](#outbound-country-blocking) before returning up to ten titles, links and snippets from the Lite page. A snippet may be incomplete or stale. [Search diagnostics](#when-opa-filters-search-results) distinguish OPA filtering from an empty provider response. **Result links grant no access.** The broker never follows them automatically. Reading a result page requires a separate catalog entry matching its URL, a fresh OPA decision and, for a worker, the corresponding signed capability.
+**Bundled Brave example: what leaves the machine.** The broker checks the query and destination with OPA and [GeoIP](#outbound-country-blocking), then sends a GET to the [Brave Web Search API](https://api-dashboard.search.brave.com/api-reference/web/search/get) with the key in the `X-Subscription-Token` header. Keep credentials, private context and personal data out of prompts and URLs. The public query can contain up to 200 UTF-8 bytes. Use `+` or `%20` between words and keep the fixed parameters in order. Each search uses one of the worker’s two lookup attempts.
+
+```text
+https://api.search.brave.com/res/v1/web/search?q=python+documentation&result_filter=web&text_decorations=false&count=10
+```
+
+The broker reads `web.results` from JSON, [filters blocked country domains](#outbound-country-blocking) and returns up to ten titles, links and snippets. Snippets may be incomplete or stale. **Result links grant no access.** The broker never follows them automatically. Reading a result page requires a matching catalog entry, a fresh OPA decision and, for a worker, the corresponding signed capability.
 
 #### Check whether search is active
 
-The bundled catalog enables search by default. The **running OPA instance** determines what agents can use. After upgrading, [restart agentMakita and OPA](#restart-agentmakita) to load the new code and policy together. Then inspect both live catalogs. Adjust the port if needed.
+The bundled catalog enables search by default. The **running OPA instance** determines what agents can use. After upgrading, [restart agentMakita and OPA](#restart-agentmakita) to load the new code and policy together. Then inspect both live catalogs. A listing confirms policy access only. A successful lookup also requires a valid Brave key. Adjust the port if needed.
 
 ```bash
 for role in worker standalone; do
   echo "$role"
   curl -fsS -H 'Content-Type: application/json' -d "{\"input\":{\"role\":\"$role\"}}" \
     http://127.0.0.1:8181/v1/data/makita/sources |
-    python3 -B -c 'import json, sys; print(*sorted(json.load(sys.stdin)["result"]), sep="\n")'
+    python3 -B -c '
+import json, sys
+sources = json.load(sys.stdin)["result"]
+for entry in sources.get("general_web_search", []):
+    print(entry["url_template"])
+'
 done
 ```
 
-Look for `general_web_search` under `worker` for delegated requests and `standalone` for standalone and one-off requests. If it is missing despite `"enabled": true`, check that OPA loaded this checkout’s `policies` directory and that you queried the same port agentMakita uses. Once listed, [try a public lookup](#try-a-public-lookup) and check the broker diagnostics for the outcome.
+Expect a URL starting with `https://api.search.brave.com/res/v1/web/search` under both `worker` and `standalone`. If either role shows a different provider or no URL despite `"enabled": true`, check that OPA loaded this checkout’s `policies` directory and that you queried the same port agentMakita uses. Then [try a public lookup](#try-a-public-lookup) and check the broker diagnostics for the outcome.
 
 #### Disable general web search
 
-**Disable search if you want information limited to the specific providers above.** While search is enabled, snippets can include information from sites outside that list, even when OPA would deny a direct visit. Removing a specific provider alone still leaves web search available.
+**Disable search if you want information limited to the specific providers above.** The any-domain rule and Brave API entry are separate permissions. Setting only `makita_allow_any_domain` to `false` restricts direct fetches to configured catalog endpoints, but Brave search can still return snippets from other sites. Setting only the Brave entry to disabled stops Brave requests, but the any-domain rule still allows an authorized general-web-search assignment to fetch a supplied public HTTPS URL. Set both switches to `false` to remove general web search access.
 
-1. In [policies/sources.json](policies/sources.json), change `"enabled": true` to `"enabled": false` inside `makita_sources.duckduckgo_lite`. Keep the field in place. An omitted `enabled` defaults to `true`. This switch applies to cloud and local inference, including standalone and one-off runs. Personal `config.toml` settings do not control it.
+1. In [policies/sources.json](policies/sources.json), set `"makita_allow_any_domain": false` and change `"enabled": true` to `"enabled": false` inside `makita_sources.brave_search`. Keep both fields in place. An omitted source `enabled` defaults to `true`; an omitted any-domain setting does not enable the generic rule. These switches apply to cloud and local inference, including standalone and one-off runs. Personal `config.toml` settings do not control them.
 2. Run `opa check --strict policies` from the repository root. For a catalog-only edit, reload OPA with `systemctl --user restart agentmakita-opa.service` or stop the foreground process and repeat [Start OPA](#start-opa).
 3. [Check both live catalogs](#check-whether-search-is-active) to confirm the change.
 
-With the other bundled entries unchanged, each list should contain 11 capabilities. Verify that `general_web_search` is absent and both `stock_symbol_lookup` and `stock_quote` are present. You can still run the [Amazon vs Google comparison](#amazon-vs-google-stock-analysis) in either inference mode. Once OPA loads the change it also denies new search requests from workers signed before the change. To restore search, set `enabled` to `true` and reload OPA. To disable all public lookups, set `makita_sources` to `{}` and reload OPA.
+With the other bundled entries unchanged, verify that `general_web_search` is absent and both `stock_symbol_lookup` and `stock_quote` are present in each live catalog. You can still run the [Amazon vs Google comparison](#amazon-vs-google-stock-analysis) in either inference mode. Once OPA loads the change it also denies new search requests from workers signed before the change. To restore general web search, set `makita_allow_any_domain` and the Brave source `enabled` value to `true`, then reload OPA. To disable all public lookups, set `makita_allow_any_domain` to `false`, set `makita_sources` to `{}`, and reload OPA.
 
 #### Short-lived worker identities
 
@@ -989,7 +1029,7 @@ The country lookup uses the IP address of the provider’s server. For weather, 
 **General web search checks country policy at three points.** Both workers and standalone lookups use the same list in local and cloud mode.
 
 1. **Before DNS** the broker reads `search_blocked_countries` from local OPA and checks the decoded search terms. A blocked domain anywhere in the query stops the entire search. With the defaults, `temu.cn`, `site:temu.cn` and `shop.temu.cn` all trigger a [search denial](#reading-an-opa-denial). If the list is unavailable or malformed, the broker withholds the request.
-2. **Before connecting** OPA checks the GeoIP countries of all DuckDuckGo addresses. The broker does not resolve domains mentioned in search terms.
+2. **Before connecting** OPA checks the GeoIP countries of all Brave Search addresses. The broker does not resolve domains mentioned in search terms.
 3. **Before returning results** the broker unwraps links locally and reads the live list again. It drops the entire result if its link, title or snippet contains a blocked country domain. For example, a result linking to `news.example.ir` never reaches the worker, even if the query itself contained no domain.
 
 The broker neither resolves nor visits result links. A site on a generic domain such as `.com` can still appear regardless of where it is hosted, and articles about a blocked country can still appear. The filter applies in both local and cloud mode. Worker replies and the final answer flag full and partial blocks. [Search diagnostics](#when-opa-filters-search-results) show how many results were blocked and returned. If the list is unavailable or malformed, the broker withholds search results. [Restart agentMakita and OPA](#restart-agentmakita) after upgrading to load the new policy endpoint.
@@ -1067,7 +1107,7 @@ network_access = false
 [shell_environment_policy]
 inherit = "core"
 ignore_default_excludes = false
-exclude = ["*PASSWORD*", "*PASSWD*", "*CREDENTIAL*", "CODEX_API_KEY", "OPENAI_API_KEY", "SSH_AUTH_SOCK"]
+exclude = ["*PASSWORD*", "*PASSWD*", "*CREDENTIAL*", "CODEX_API_KEY", "OPENAI_API_KEY", "BRAVE_SEARCH_API_KEY", "SSH_AUTH_SOCK"]
 ```
 
 These defaults restrict Codex shell commands and inherited shell variables. The model endpoint has its own connection, so use local inference for privacy review. Codex applies the project file in trusted checkouts and CLI overrides take precedence. [Codex configuration](https://developers.openai.com/codex/config-basic)

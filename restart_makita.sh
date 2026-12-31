@@ -5,12 +5,17 @@
 restart_makita_cloud_key() {
     local -
     set +ax
-    local key=${CODEX_API_KEY:-} prompted=false
+    local key=${CODEX_API_KEY:-} brave_key=${BRAVE_API_KEY:-} brave_prompted=false prompted=false
     if (( $# )); then
         unset -f restart_makita_cloud_key
     fi
     if [[ ! $key =~ [^[:space:]] ]]; then
         key=${OPENAI_API_KEY:-}
+    fi
+    if [[ ! $brave_key =~ [^[:space:]] && -t 0 ]]; then
+        brave_prompted=true
+        IFS= read -rs -p 'Enter your Brave Search API key ' brave_key || brave_key=
+        printf '\n'
     fi
     if [[ -t 0 && ! $key =~ [^[:space:]] ]]; then
         prompted=true
@@ -25,9 +30,13 @@ restart_makita_cloud_key() {
         if "$prompted"; then
             export "CODEX_API_KEY=$key" "OPENAI_API_KEY=$key" || return 1
         fi
-        CODEX_API_KEY=$key "$BASH" -- "$@"
+        if "$brave_prompted"; then
+            export "BRAVE_API_KEY=$brave_key" || return 1
+        fi
+        CODEX_API_KEY=$key BRAVE_API_KEY=$brave_key "$BASH" -- "$@"
     else
         CODEX_API_KEY=$key
+        BRAVE_API_KEY=$brave_key
     fi
 }
 
@@ -68,7 +77,7 @@ fi
 public_planning=true
 orchestrator_port=
 # Keep API keys out of the environment used to restart local components.
-export -n CODEX_API_KEY OPENAI_API_KEY
+export -n CODEX_API_KEY OPENAI_API_KEY BRAVE_API_KEY BRAVE_SEARCH_API_KEY
 if (( $# == 0 )) || [[ $# == 1 && ( $1 == --cloud || $1 == --public-planning ) ]]; then
     set +ax
     # Preserve the original port for older launch scripts.
@@ -371,7 +380,7 @@ done
 if "$public_planning" && (( failed == 0 )); then
     printf '\n--- Starting the cloud orchestrator on port %s ---\n' "${ports[0]}"
     (
-        export CODEX_API_KEY
+        export CODEX_API_KEY BRAVE_API_KEY BRAVE_SEARCH_API_KEY
         exec python3 -B -u "$repo/orchestrator.py" --port "${ports[0]}" --opa-port "$opa_port"
     )
 fi
