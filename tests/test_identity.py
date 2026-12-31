@@ -143,8 +143,35 @@ class IdentityTests(unittest.TestCase):
                           "resource": resource(url), "method": "GET", "tool": "fetch_public_url_with_query"}
                 authorize(port, action)
                 authorize(port, {**action, "destination_countries": ["US"]}, rule="allow_destinations")
-                with self.assertRaises(ActionError):
-                    authorize(port, {**action, "resource": resource("https://stockanalysis.com/stocks/amzn/")})
+                for target, detail in (
+                    ("https://example.com/private", "capability=none, reason=hostname"),
+                    ("https://api.weather.gov/private", "capability=ambiguous, reason=path"),
+                    (url + "&extra=private", "capability=stock_quote, reason=query"),
+                    (URL, "capability=weather_point_metadata, reason=required capability was not granted"),
+                ):
+                    tool = "fetch_public_url_with_query" if "?" in target else "fetch_public_url"
+                    with self.subTest(target=target), self.assertRaises(ActionError) as error:
+                        authorize(port, {**action, "resource": resource(target), "tool": tool})
+                    self.assertIn(detail, str(error.exception))
+                    self.assertNotIn("private", str(error.exception))
+                for country, reason in (("RU", "country is blocked"), (None, "country is unknown")):
+                    with self.assertRaisesRegex(ActionError, "denied the resolved destinations.*" + reason):
+                        authorize(port, {**action, "destination_countries": [country]}, rule="allow_destinations")
+                with self.assertRaisesRegex(ActionError, "worker identity is invalid or expired"):
+                    authorize(port, {**action, "invocation_id": str(uuid4())})
+                with self.assertRaisesRegex(ActionError, "action deadline expired"):
+                    authorize(port, {**action, "expires_at_ns": 0})
+
+                # Run a real broker subprocess with a denied query. No DNS or external fetch is needed.
+                self.assertTrue(identity.claim_task("Check AMZN"))
+                session = PolicySession(port, self.run_id, "worker", identity)
+                feedback, note = perform_action(url + "&extra=private", session, identity.invocation_id)
+                self.assertIn("host=query1.finance.yahoo.com, capability=stock_quote, reason=query", note)
+                self.assertIn("Worker grants=stock_quote", note)
+                self.assertIn("OPA denied this action.", feedback)
+                self.assertNotIn("host=", feedback)
+                for value in ("AMZN", "range=", "private", token):
+                    self.assertNotIn(value, note + feedback)
             finally:
                 server.terminate()
 

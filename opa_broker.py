@@ -46,6 +46,25 @@ class ActionError(Exception):
     pass
 
 
+class PolicyDenied(ActionError):
+    """A local diagnostic for a negative OPA decision."""
+
+
+DENIAL_REASONS = {
+    "expired": "the action deadline expired",
+    "host": "hostname is outside the source catalog",
+    "path": "path does not match an approved endpoint",
+    "query": "query does not match the endpoint template",
+    "disabled": "matching source is disabled",
+    "role": "source is unavailable to this role",
+    "identity": "worker identity is invalid or expired",
+    "capability": "required capability was not granted to this worker",
+    "country_policy": "country blocklist is unavailable",
+    "country_blocked": "a destination country is blocked",
+    "country_unknown": "a destination country is unknown",
+}
+
+
 # Validate a public HTTPS URL and return the host, path, and optional query for OPA.
 def resource(url: object) -> dict:
     if not isinstance(url, str) or len(url) > 2048 or not url.startswith("https://"):
@@ -93,6 +112,35 @@ def policy_query(port: int, rule: str, inputs: dict) -> object:
     return decision.get("result") if isinstance(decision, dict) else None
 
 
+def capability_names(names: object) -> str:
+    """Only include bounded catalog identifiers in a one-line diagnostic."""
+    if not isinstance(names, (list, tuple)) or not all(
+        isinstance(name, str) and re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,63}", name) for name in names
+    ):
+        return "unknown"
+    return "+".join(sorted(names)) or "none"
+
+
+def denial_detail(port: int, action: dict) -> str:
+    """Explain a denial without displaying the URL, token or arbitrary policy text."""
+    host = action.get("resource", {}).get("host")
+    if not isinstance(host, str) or not DOMAIN.fullmatch(host) or len(host) > 253:
+        host = "unknown"
+    try:
+        detail = policy_query(port, "denial", action)
+    except ActionError:
+        detail = None  # Older policies still deny the lookup.
+    reason = "policy explanation unavailable"
+    capability = "unknown"
+    if isinstance(detail, dict):
+        code = detail.get("reason")
+        if isinstance(code, str):
+            reason = DENIAL_REASONS.get(code, reason)
+        names = detail.get("capabilities")
+        capability = "ambiguous" if isinstance(names, list) and len(names) > 1 else capability_names(names)
+    return f"host={host}, capability={capability}, reason={reason}."
+
+
 # Require an explicit true decision from OPA before proceeding with the action.
 def authorize(port: int, action: dict, *, rule: str = "allow") -> None:
     # An older policy must never silently accept a worker without checking the JWT.
@@ -101,10 +149,8 @@ def authorize(port: int, action: dict, *, rule: str = "allow") -> None:
     if type(decision) is not bool:
         raise ActionError(f"OPA did not return a boolean decision. Check that data.makita.{endpoint} is loaded.")
     if not decision:
-        if rule == "allow_destinations":
-            raise ActionError("OPA denied the resolved destinations. A country is blocked or unknown, "
-                              "or the URL authorization is no longer valid.")
-        raise ActionError("OPA denied this action.")
+        stage = "the resolved destinations" if rule == "allow_destinations" else "this action"
+        raise PolicyDenied(f"OPA denied {stage}. {denial_detail(port, action)}")
 
 
 # Request only the catalog a role can use. The planner plans work for the worker role.
@@ -285,6 +331,8 @@ def execute(port: int, action: dict) -> dict:
         if time.time_ns() >= action["expires_at_ns"]:
             raise ActionError("The authorization deadline expired.")
         return {"status": "succeeded", "text": fetch(action["resource"], addresses)}
+    except PolicyDenied as error:
+        return {"status": "denied", "text": str(error)}
     except ActionError as error:
         return {"status": "blocked or failed", "text": str(error)}
 
@@ -327,9 +375,14 @@ def perform_action(url: str, session: PolicySession, invocation_id: str) -> tupl
     except (OSError, subprocess.SubprocessError, ValueError):
         result = {"status": "blocked or failed", "text": "The OPA action could not run."}
     label = f"OPA action {action_id}"
-    failed = result["status"] != "succeeded"
-    note = f"{label}: {result['text'] if failed else 'public HTTPS GET succeeded.'}"
-    return (note if failed else f"{label} returned:\n{result['text']}"), note
+    if result["status"] == "succeeded":
+        return f"{label} returned from {url}:\n{result['text']}", f"{label}: public HTTPS GET succeeded."
+    note = f"{label}: {result['text']}"
+    if result["status"] == "denied":
+        if session.identity:
+            note += f" Worker grants={capability_names(session.identity.caps)}."
+        return f"{label}: OPA denied this action.", note
+    return note, note
 
 
 # Read an action from standard input, execute it against the selected OPA port, and print the JSON result.

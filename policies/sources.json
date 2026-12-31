@@ -13,51 +13,31 @@
       "weight": 100,
       "notes": "Search DuckDuckGo Lite with short public keywords only (up to 200 UTF-8 bytes). Use + or %20 for spaces, e.g. /lite/?q=python+documentation. Never include private context or credentials. Cite result URLs as search snippets. Links do not grant permission to fetch pages."
     },
-    "yahoo_amzn_quote": {
+    "yahoo_stock_quote": {
       "host": "query1.finance.yahoo.com",
-      "path_pattern": "^/v8/finance/chart/AMZN$",
+      "path_pattern": "^/v8/finance/chart/[A-Z0-9]{1,10}([.-][A-Z0-9]{1,4}){0,2}$",
       "query_pattern": "^range=1d&interval=1d$",
-      "path_template": "/v8/finance/chart/AMZN?range=1d&interval=1d",
+      "path_template": "/v8/finance/chart/{ticker}?range=1d&interval=1d",
       "roles": [
         "worker",
         "standalone"
       ],
       "capability": "stock_quote",
       "weight": 100,
-      "notes": "Amazon (AMZN). Verify symbol and currency in chart.result[0].meta. Report regularMarketPrice, regularMarketTime (Unix seconds) and chartPreviousClose if present. Label the session, cite the fetched URL and report delay only if provided."
+      "notes": "Use one uppercase Yahoo Finance ticker per request, including class or exchange suffixes when needed (e.g. BRK-B or 7203.T). Verify symbol and currency in chart.result[0].meta. Report regularMarketPrice, regularMarketTime (Unix seconds) and chartPreviousClose if present. Label the session, cite the fetched URL and report delay only if provided."
     },
-    "cnbc_amzn_quote": {
+    "cnbc_stock_quote": {
       "host": "quote.cnbc.com",
       "path_pattern": "^/quote-html-webservice/restQuote/symbolType/symbol$",
-      "query_pattern": "^symbols=AMZN&requestMethod=itv&exthrs=1&output=json$",
-      "path_template": "/quote-html-webservice/restQuote/symbolType/symbol?symbols=AMZN&requestMethod=itv&exthrs=1&output=json",
+      "query_pattern": "^symbols=[A-Z0-9]{1,10}([.-][A-Z0-9]{1,4}){0,2}&requestMethod=itv&exthrs=1&output=json$",
+      "path_template": "/quote-html-webservice/restQuote/symbolType/symbol?symbols={ticker}&requestMethod=itv&exthrs=1&output=json",
       "roles": [
         "worker",
         "standalone"
       ],
       "capability": "stock_quote",
       "weight": 90,
-      "notes": "Amazon (AMZN). Verify symbol and currencyCode. Report regular-session last and last_time, previous close or percentage change if available, and curmktstatus and realTime if supplied. Label ExtendedMktQuote separately and cite the fetched URL."
-    },
-    "yahoo_googl_quote": {
-      "host": "query1.finance.yahoo.com",
-      "path_pattern": "^/v8/finance/chart/GOOGL$",
-      "query_pattern": "^range=1d&interval=1d$",
-      "path_template": "/v8/finance/chart/GOOGL?range=1d&interval=1d",
-      "roles": ["worker", "standalone"],
-      "capability": "googl_stock_quote",
-      "weight": 100,
-      "notes": "Google parent Alphabet Class A (GOOGL). Verify symbol and currency in chart.result[0].meta. Report regularMarketPrice, regularMarketTime (Unix seconds) and chartPreviousClose if present. Label the session, cite the fetched URL and report delay only if provided."
-    },
-    "cnbc_googl_quote": {
-      "host": "quote.cnbc.com",
-      "path_pattern": "^/quote-html-webservice/restQuote/symbolType/symbol$",
-      "query_pattern": "^symbols=GOOGL&requestMethod=itv&exthrs=1&output=json$",
-      "path_template": "/quote-html-webservice/restQuote/symbolType/symbol?symbols=GOOGL&requestMethod=itv&exthrs=1&output=json",
-      "roles": ["worker", "standalone"],
-      "capability": "googl_stock_quote",
-      "weight": 90,
-      "notes": "Google parent Alphabet Class A (GOOGL). Verify symbol and currencyCode. Report regular-session last and last_time, previous close or percentage change if available, and curmktstatus and realTime if supplied. Label ExtendedMktQuote separately and cite the fetched URL."
+      "notes": "Use one uppercase CNBC ticker per request. Verify symbol and currencyCode. Report regular-session last and last_time, previous close or percentage change if available, and curmktstatus and realTime if supplied. Label ExtendedMktQuote separately and cite the fetched URL."
     },
     "open_meteo_geocoding": {
       "host": "geocoding-api.open-meteo.com",

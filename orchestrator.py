@@ -280,10 +280,10 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
         "including checking this computer's health or reading its network settings. If the request requires local inspection, "
         "explain that limitation in answer and leave tasks empty. "
     )
-    if len(workers) >= 2 and {"stock_quote", "googl_stock_quote"}.issubset(catalog):
+    if len(workers) >= 2 and "stock_quote" in catalog:
         planning_scope += (
-            "For an Amazon versus Google stock comparison, assign one quote worker per ticker. "
-            "Give each worker only its own ticker and quote capability. Leave comparison to synthesis. "
+            "For stock comparisons, assign one quote worker per ticker when slots permit. "
+            "Give each quote worker its ticker and only stock_quote. Leave comparison to synthesis. "
         )
     planning_prompt = (
         "You are the agentMakita orchestrator. Delegate read-only work by default, even "

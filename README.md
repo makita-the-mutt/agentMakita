@@ -6,7 +6,7 @@
 
 **agentMakita runs independent agents in parallel and limits what each one can do.** A local [orchestrator](#workflow-and-architecture) uses Codex to plan the work, dispatches assignments over Agent2Agent (A2A), and combines the results into one answer.
 
-In the [Amazon vs Google stock analysis](#amazon-vs-google-stock-analysis), one worker looks up Amazon (AMZN) while another looks up Google’s parent company, Alphabet (GOOGL). The synthesizer compares their percentage changes from the previous close and cites both sources. **Both quote capabilities work with general web search disabled.** You can give each worker access to just the ticker it needs.
+In the [Amazon vs Google stock analysis](#amazon-vs-google-stock-analysis), one worker looks up Amazon (AMZN) while another looks up Google’s parent company, Alphabet (GOOGL). The synthesizer compares their percentage changes from the previous close and cites both sources. **Both workers use the same `stock_quote` capability, which works with general web search disabled.** You can substitute other tickers without editing the policy.
 
 ## Runtime security
 
@@ -762,15 +762,14 @@ OPA denies a lookup unless an enabled source matches the request. The [Rego poli
 
 #### OPA source catalog
 
-The catalog is the `makita_sources` object in [policies/sources.json](policies/sources.json). Each **source** has a unique ID and describes an allowed endpoint, its roles and the exact path and query patterns it accepts. A **capability** names the task a source can perform. For example, `yahoo_amzn_quote` and `cnbc_amzn_quote` are two sources for one capability, `stock_quote`. The [weights](#weighted-source-selection) put Yahoo first. Both sources allow only AMZN.
+The catalog is the `makita_sources` object in [policies/sources.json](policies/sources.json). Each **source** has a unique ID and describes an allowed endpoint, its roles and the exact path and query patterns it accepts. A **capability** names the task a source can perform. For example, `yahoo_stock_quote` and `cnbc_stock_quote` are two sources for one capability, `stock_quote`. The [weights](#weighted-source-selection) put Yahoo first.
 
-The repository ships **14 source entries grouped into 12 capabilities**. These examples are active permissions when you load the bundled policy. Both cloud and local planners see the enabled worker capabilities from the running OPA instance. A worker also needs the capability in its signed assignment. Standalone and one-off runs use the `standalone` catalog. Planners and synthesizers cannot fetch URLs themselves.
+The repository ships **12 source entries grouped into 11 capabilities**. These examples are active permissions when you load the bundled policy. Both cloud and local planners see the enabled worker capabilities from the running OPA instance. A worker also needs the capability in its signed assignment. Standalone and one-off runs use the `standalone` catalog. Planners and synthesizers cannot fetch URLs themselves.
 
 | Capability | Permitted HTTPS GET |
 | --- | --- |
 | `general_web_search` | [DuckDuckGo Lite](https://duckduckgo.com/duckduckgo-help-pages/features/non-javascript) at `lite.duckduckgo.com/lite/?q={public_search_terms}`. Returns web results from beyond the providers below. [Disable this entry](#disable-general-web-search) to restrict lookups to those providers. |
-| `stock_quote` | Yahoo Finance, weight 100, at `query1.finance.yahoo.com/v8/finance/chart/AMZN?range=1d&interval=1d`. CNBC, weight 90, at `quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols=AMZN&requestMethod=itv&exthrs=1&output=json`. Both entries cover AMZN only. |
-| `googl_stock_quote` | Yahoo Finance, weight 100, at `query1.finance.yahoo.com/v8/finance/chart/GOOGL?range=1d&interval=1d`. CNBC, weight 90, at `quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols=GOOGL&requestMethod=itv&exthrs=1&output=json`. Both entries cover GOOGL only. |
+| `stock_quote` | Yahoo Finance, weight 100, at `query1.finance.yahoo.com/v8/finance/chart/{ticker}?range=1d&interval=1d`. CNBC, weight 90, at `quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols={ticker}&requestMethod=itv&exthrs=1&output=json`. |
 | `place_geocoding` | Open-Meteo at `geocoding-api.open-meteo.com/v1/search` with a URL-encoded public place name, `count=10`, and `language=en`. |
 | `weather_current_conditions` | Open-Meteo at `api.open-meteo.com/v1/forecast` with latitude, longitude, the configured temperature, humidity, weather code and wind speed fields, and `timezone=auto`. |
 | `weather_point_metadata` | National Weather Service at `api.weather.gov/points/{latitude},{longitude}`. The response supplies the daily and hourly forecast URLs. |
@@ -781,13 +780,27 @@ The repository ships **14 source entries grouped into 12 capabilities**. These e
 | `us_active_weather_alerts` | [National Weather Service](https://www.weather.gov/documentation/services-web-api) active alerts for a US point at `api.weather.gov/alerts/active?point={latitude},{longitude}`. |
 | `air_quality_current_estimates` | [Open-Meteo and CAMS](https://open-meteo.com/en/docs/air-quality-api) at `air-quality-api.open-meteo.com/v1/air-quality` with latitude, longitude, `current=us_aqi,pm2_5,pm10` and `timezone=auto`. These are modeled estimates. |
 
-For example, when you run `python3 -B send_a2a.py 'What is the price of Amazon stock?'`, a worker can request either listed AMZN API URL. The public webpages `www.cnbc.com/quotes/AMZN` and `finance.yahoo.com/quote/AMZN/` fail the source check because their hosts and paths have no matching entry. Even an approved API URL must pass the destination-country check before the broker fetches the quote.
+For `stock_quote`, replace `{ticker}` with a single symbol in the provider’s format. OPA accepts 1–10 uppercase letters or digits followed by up to two optional suffixes. Each suffix starts with a dot or hyphen and contains 1–4 uppercase letters or digits. Examples include `AAPL`, `BRK-B` and `7203.T`. OPA checks the format. The provider determines whether the listing exists and has quote data. Supply the ticker when a company has multiple listings or share classes.
+
+For example, when you run `python3 -B send_a2a.py 'What is the price of Amazon stock?'`, a worker can request either quote API with `AMZN`. The public webpages `www.cnbc.com/quotes/AMZN` and `finance.yahoo.com/quote/AMZN/` fail the source check because their hosts and paths have no matching entry. Even an approved API URL must pass the destination-country check before the broker fetches the quote.
 
 All public HTTPS lookups go through agentMakita’s OPA broker. The A2A client sends the prompt and the planner assigns lookups to workers. A worker with signed lookup capabilities, standalone listener or one-off invocation can propose up to two distinct URLs. Text-only workers and the synthesizer receive an answer-only schema. An unexpected URL field from either role is ignored. For workers the broker requires an explicit Boolean `true` from `POST /v1/data/makita/worker_allow` before resolving the hostname and from `POST /v1/data/makita/worker_allow_destinations` before connecting. Other roles use `allow` and `allow_destinations` on the same loopback listener. A denial, malformed response, timeout, or unavailable OPA blocks the fetch. Text-only answers can still run because they make no brokered requests. Use `--opa-port PORT` or `[a2a].opa_port` if OPA uses a different loopback port.
 
 OPA receives `run_id`, `invocation_id`, `action_id`, `role` (`worker` or `standalone`), `tool`, `method` (`GET`), `resource` (`scheme`, `host`, `path`, and `query` when present), and `expires_at_ns`. Plain URLs use `fetch_public_url`. URLs with query strings use `fetch_public_url_with_query`. agentMakita shares a run ID across stages of a request, generates a fresh action ID for each attempted lookup, and reports the ID and outcome in diagnostics. The listener and OPA endpoint assume trusted local operators.
 
 The broker supports public HTTPS GET on port 443 and returns up to 64 KiB of text or JSON. It verifies TLS and rejects nonpublic addresses, redirects, URL credentials, and fragments. OPA denies query strings unless the matching source explicitly permits them. The decision and fetch share a 12-second deadline.
+
+#### Reading an OPA denial
+
+For example, a worker with the `stock_quote` grant might add an unsupported query parameter to a Yahoo Finance request. The terminal would show a message like this one.
+
+```text
+agentMakita worker 1: OPA action <id>: OPA denied this action. host=query1.finance.yahoo.com, capability=stock_quote, reason=query does not match the endpoint template. Worker grants=stock_quote.
+```
+
+Here the worker already has the required grant. Check the source’s query template in [policies/sources.json](policies/sources.json). Other reasons include a disabled source, a missing grant, an invalid worker identity or a blocked destination country. `capability` identifies the closest catalog match. It reads `none` for an unrecognized host or `ambiguous` when several capabilities fit. `Worker grants` lists the capabilities assigned to that worker separately.
+
+After an explicit refusal, the broker asks local OPA for a reason using the `denial` endpoint. If that explanation is unavailable, the lookup stays blocked and the broker reports `policy explanation unavailable`. The diagnostic omits URL paths, query values, credentials and identity tokens. The model’s follow-up receives only the action ID and a generic denial for that lookup.
 
 #### General web search
 
@@ -824,7 +837,7 @@ Look for `general_web_search` under `worker` for delegated requests and `standal
 2. Run `opa check --strict policies` from the repository root. For a catalog-only edit, reload OPA with `systemctl --user restart agentmakita-opa.service` or stop the foreground process and repeat [Start OPA](#start-opa).
 3. [Check both live catalogs](#check-whether-search-is-active) to confirm the change.
 
-With the other bundled entries unchanged, each list should contain 11 capabilities. Verify that `general_web_search` is absent and both `stock_quote` and `googl_stock_quote` are present. You can still run the [Amazon vs Google comparison](#amazon-vs-google-stock-analysis) in either inference mode. Once OPA loads the change it also denies new search requests from workers signed before the change. To restore search, set `enabled` to `true` and reload OPA. To disable all public lookups, set `makita_sources` to `{}` and reload OPA.
+With the other bundled entries unchanged, each list should contain 10 capabilities. Verify that `general_web_search` is absent and `stock_quote` is present. You can still run the [Amazon vs Google comparison](#amazon-vs-google-stock-analysis) in either inference mode. Once OPA loads the change it also denies new search requests from workers signed before the change. To restore search, set `enabled` to `true` and reload OPA. To disable all public lookups, set `makita_sources` to `{}` and reload OPA.
 
 #### Short-lived worker identities
 
@@ -852,7 +865,7 @@ The worker resolves the public place name to coordinates, then fetches modeled c
 
 #### Amazon vs Google stock analysis
 
-**The two quote capabilities work even when [general web search is disabled](#disable-general-web-search).** This lets you scope each agent to a specific task. For a deployment dedicated to this comparison, enable only the four quote entries in [the catalog](policies/sources.json). After changing code and policies, [restart agentMakita and OPA](#restart-agentmakita) to load both.
+**`stock_quote` works even when [general web search is disabled](#disable-general-web-search).** Both workers use this capability to fetch quotes directly from Yahoo Finance or CNBC. For a deployment limited to stock quotes, enable only `yahoo_stock_quote` and `cnbc_stock_quote` in [the catalog](policies/sources.json). After changing code and policies, [restart agentMakita and OPA](#restart-agentmakita) to load both.
 
 With at least two worker slots, try this request. Google refers to Alphabet Class A (`GOOGL`) here.
 
@@ -862,20 +875,26 @@ python3 -B send_a2a.py 'Compare Amazon (AMZN) and Google (GOOGL) using one quote
 
 The orchestrator asks the planner to split the lookups so both workers can run in parallel. Each worker independently confirms its capability before the orchestrator signs the assignment.
 
-| Assignment | Signed capability | Permitted quotes |
+| Assignment | Signed capability | Assigned ticker |
 | --- | --- | --- |
-| Amazon worker | `stock_quote` | AMZN only, from Yahoo Finance or CNBC |
-| Google worker | `googl_stock_quote` | GOOGL only, from Yahoo Finance or CNBC |
+| Amazon worker | `stock_quote` | `AMZN` |
+| Alphabet Class A worker | `stock_quote` | `GOOGL` |
 
-With these assignments, OPA denies a worker access to the other ticker, a search engine or any other URL outside its two approved endpoints. Yahoo Finance ranks first and CNBC is the fallback. Both providers remain subject to [GeoIP checks](#outbound-country-blocking). Check the progress messages for the selected capabilities and the final broker diagnostics for successful lookups.
+The assignment tells each worker which ticker to look up. OPA allows a worker signed only for `stock_quote` to request any matching ticker, one per GET, on either quote endpoint. It denies general web search and other URLs. Yahoo Finance ranks first and CNBC is the fallback. Both providers remain subject to [GeoIP checks](#outbound-country-blocking). Check the progress messages for the selected capabilities and the final broker diagnostics for successful lookups.
 
 The synthesizer uses the workers’ evidence without making another request. For each stock, the percentage change is `100 × (regular-session price / previous close − 1)`. The difference between the two changes is measured in percentage points. Compare quotes from the same trading session, show both timestamps and cite the sources. If a provider omits the data needed for a comparison or the sessions differ, report the gap and leave the comparison open.
 
+To compare another pair, change only the prompt. The same capability and policy cover Apple and Meta.
+
+```bash
+python3 -B send_a2a.py 'Compare Apple (AAPL) and Meta (META) by percentage change since the previous close. Cite both quotes and skip web search.'
+```
+
 #### Change and test a source permission
 
-1. Edit `makita_sources` in [policies/sources.json](policies/sources.json). For example, to allow a Yahoo quote for MSFT, copy `yahoo_amzn_quote` to a new entry named `yahoo_msft_quote`. In the copy, change `AMZN` to `MSFT` in both `path_pattern` and `path_template` and update the company and ticker in `notes`. Keep the exact host, anchored query pattern and roles. Set `capability` to `msft_stock_quote` so workers signed for `stock_quote` retain access to AMZN alone. To revoke it, remove the entry.
+1. To use CNBC alone for quotes, set `"enabled": false` on `yahoo_stock_quote` in [policies/sources.json](policies/sources.json). Leave `cnbc_stock_quote` enabled so workers can still use `stock_quote`. This change applies to every ticker.
 
-2. From the repository root, validate the policy and evaluate a standalone request offline. The second command prints `true` for the existing AMZN entry. Change the ticker in the test path to `MSFT` to check the new permission, then change the role to `synthesizer` to confirm it returns `false`.
+2. From the repository root, validate the policy and evaluate a standalone Yahoo Finance request offline. The second command prints `true` with the bundled defaults and `false` with Yahoo Finance disabled. Change the role to `synthesizer` to confirm that it returns `false` in either case.
 
    ```bash
    opa check --strict policies
@@ -885,7 +904,7 @@ The synthesizer uses the workers’ evidence without making another request. For
      "method": "GET",
      "expires_at_ns": time.now_ns() + 60000000000,
      "resource": {"scheme": "https", "host": "query1.finance.yahoo.com",
-                  "path": "/v8/finance/chart/AMZN", "query": "range=1d&interval=1d"}
+                  "path": "/v8/finance/chart/MSFT", "query": "range=1d&interval=1d"}
    }'
    ```
 
@@ -896,7 +915,7 @@ The synthesizer uses the workers’ evidence without making another request. For
      http://127.0.0.1:8181/v1/data/makita/sources
    ```
 
-To change the authorization logic itself, edit [policies/makita.rego](policies/makita.rego). Keep the six decision names used by agentMakita. With `--authorization=basic`, OPA’s [API access policy](policies/server.rego) allows `GET /health` and `POST` under `/v1/data/makita/` for `sources`, `allow`, `allow_destinations`, `worker_allow`, `worker_allow_destinations` and `worker_ready`. The startup check uses `worker_ready` to verify the signer. That decision grants no lookup permissions. Other API requests are denied.
+To change the authorization logic itself, edit [policies/makita.rego](policies/makita.rego). Keep the decision names used by agentMakita. With `--authorization=basic`, OPA’s [API access policy](policies/server.rego) allows `GET /health` and `POST` under `/v1/data/makita/` for `sources`, `allow`, `allow_destinations`, `worker_allow`, `worker_allow_destinations`, `worker_ready` and `denial`. The startup check uses `worker_ready` to verify the signer. That decision grants no lookup permissions. Other API requests are denied.
 
 #### Outbound country blocking
 

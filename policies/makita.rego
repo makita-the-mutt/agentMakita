@@ -68,17 +68,20 @@ source_available(source) if {
     input.role in source.roles
 }
 
+# Narrow one set of sources for both enforcement and diagnostics. Several
+# capabilities can share a host, so a hostname alone may not identify one.
+host_matches := {s | some s in data.makita_sources; input.resource.host == s.host}
+path_matches := {s | some s in host_matches; regex.match(s.path_pattern, input.resource.path)}
+url_matches := {s | some s in path_matches; query_allowed(s)}
+available_matches := {s | some s in url_matches; source_available(s)}
+
 # Allow an unexpired HTTPS GET only when a configured source matches the role, host, path, and query.
 allow if {
     input.method == "GET"
     input.resource.scheme == "https"
     is_number(input.expires_at_ns)
     input.expires_at_ns > time.now_ns()
-    some source in data.makita_sources
-    source_available(source)
-    input.resource.host == source.host
-    regex.match(source.path_pattern, input.resource.path)
-    query_allowed(source)
+    some source in available_matches
     identity_allowed(source)
 }
 
@@ -96,6 +99,11 @@ query_allowed(source) if {
     regex.match(source.query_pattern, input.resource.query)
 }
 
+known_country(country) if {
+    is_string(country)
+    regex.match("^[A-Z]{2}$", country)
+}
+
 # Each DNS answer needs a known country outside the blocked set before HTTPS.
 allow_destinations if {
     allow
@@ -104,11 +112,54 @@ allow_destinations if {
     is_array(input.destination_countries)
     count(input.destination_countries) > 0
     every country in input.destination_countries {
-        is_string(country)
-        regex.match("^[A-Z]{2}$", country)
+        known_country(country)
         not country in blocked
     }
 }
+
+# A separate read-only explanation can never authorize a lookup. Return only
+# a fixed reason code and catalog names, never URL components or JWT claims.
+denial := {"reason": denial_reason, "capabilities": names} if {
+    names := {s.capability | some s in closest_matches}
+}
+
+closest_matches := available_matches if count(available_matches) > 0
+else := url_matches if count(url_matches) > 0
+else := path_matches if count(path_matches) > 0
+else := host_matches
+
+denial_reason := "expired" if input.expires_at_ns <= time.now_ns()
+else := "host" if count(host_matches) == 0
+else := "path" if count(path_matches) == 0
+else := "query" if count(url_matches) == 0
+else := "disabled" if {
+    every s in url_matches { object.get(s, "enabled", true) != true }
+}
+else := "role" if count(available_matches) == 0
+else := "identity" if {
+    input.role == "worker"
+    not verified_worker_caps
+}
+else := "capability" if {
+    input.role == "worker"
+    every s in available_matches { not identity_allowed(s) }
+}
+else := "country_policy" if {
+    allow
+    input.destination_countries
+    not is_array(data.makita_blocked_destination_countries)
+}
+else := "country_blocked" if {
+    allow
+    some country in input.destination_countries
+    country in data.makita_blocked_destination_countries
+}
+else := "country_unknown" if {
+    allow
+    input.destination_countries
+    not allow_destinations
+}
+else := "unavailable"
 
 # Group sources by capability and sort each group by descending weight, then by ID.
 sources := {capability: ranked |

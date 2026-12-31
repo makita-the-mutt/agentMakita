@@ -210,7 +210,7 @@ class PolicyTests(unittest.TestCase):
         def evaluate(role, url=SEARCH_URL, *, disabled=False, country="US"):
             prefix = "worker_" if role == "worker" else ""
             query = (f"[data.makita.{prefix}allow, data.makita.{prefix}allow_destinations, "
-                     "object.keys(data.makita.sources)]")
+                     "object.keys(data.makita.sources), data.makita.denial.reason]")
             if disabled:
                 query += " with data.makita_sources.duckduckgo_lite.enabled as false"
             action = {
@@ -224,14 +224,16 @@ class PolicyTests(unittest.TestCase):
             return json.loads(result.stdout)
 
         for role in ("worker", "standalone"):
-            allowed, destinations, catalog = evaluate(role)
+            allowed, destinations, catalog, _ = evaluate(role)
             self.assertTrue(allowed and destinations)
             self.assertIn("general_web_search", catalog)
-            allowed, destinations, remaining = evaluate(role, disabled=True)
+            allowed, destinations, remaining, reason = evaluate(role, disabled=True)
             self.assertFalse(allowed or destinations)
+            self.assertEqual(reason, "disabled")
             self.assertEqual(set(remaining), set(catalog) - {"general_web_search"})
         self.assertEqual(evaluate("standalone", GEOCODE_URL, disabled=True)[:2], [True, True])
         self.assertEqual(evaluate("worker", country="RU")[:2], [True, False])
+        self.assertEqual(evaluate("synthesizer")[-1], "role")
         self.assertEqual(evaluate("synthesizer")[:2], [False, False])
         for url in (SEARCH_URL + "&more=1", SEARCH_URL + "%26more%3D1", SEARCH_URL.split("=")[0] + "=",
                     SEARCH_URL + "x" * 200, "https://docs.python.org/?q=python", GEOCODE_URL):
@@ -242,33 +244,49 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(evaluate("worker")[:2], [False, False])
 
     @unittest.skipUnless(shutil.which("opa"), "OPA CLI is unavailable")
-    def test_quote_workers_are_ticker_scoped_without_web_search(self):
-        query = ("[data.makita.worker_allow, data.makita.worker_allow_destinations, data.makita.sources] "
-                 "with data.makita_sources.duckduckgo_lite.enabled as false")
-        for cap, ticker, other in (("stock_quote", "AMZN", "GOOGL"), ("googl_stock_quote", "GOOGL", "AMZN")):
-            command = ["opa", "eval", "--data", "policies", "--stdin-input", "--format", "raw", query]
-            context = self.worker_policy(command, [cap])
-            urls = [
-                f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?range=1d&interval=1d",
-                "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol"
-                f"?symbols={ticker}&requestMethod=itv&exthrs=1&output=json",
-            ]
-            denied = [SEARCH_URL]
-            for url in urls:
-                denied.extend([url.replace(ticker, other), url.replace(ticker, "GOOG"), url + "&extra=1"])
-            for target in urls + denied:
-                with self.subTest(cap=cap, target=target):
-                    action = {
-                        **context, "resource": resource(target), "role": "worker", "method": "GET",
-                        "tool": "fetch_public_url_with_query", "destination_countries": ["US"],
-                        "expires_at_ns": time.time_ns() + 60 * SECOND,
-                    }
-                    result = subprocess.run(command, input=json.dumps(action), cwd=Path(__file__).resolve().parents[1],
-                                            check=True, text=True, capture_output=True)
-                    allowed, destinations, catalog = json.loads(result.stdout)
-                    self.assertEqual([allowed, destinations], [target in urls] * 2)
-                    self.assertNotIn("general_web_search", catalog)
-                    self.assertEqual([entry["url_template"] for entry in catalog[cap]], urls)
+    def test_stock_quotes_accept_one_ticker_per_request_without_web_search(self):
+        templates = [
+            "https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?range=1d&interval=1d",
+            "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol"
+            "?symbols={ticker}&requestMethod=itv&exthrs=1&output=json",
+        ]
+        base = ["opa", "eval", "--data", "policies", "--stdin-input", "--format", "raw"]
+        command = base.copy()
+        context = self.worker_policy(command, ["stock_quote"])
+
+        def check(target, expected, role="worker"):
+            prefix = "worker_" if role == "worker" else ""
+            query = (f"[data.makita.{prefix}allow, data.makita.{prefix}allow_destinations, data.makita.sources] "
+                     "with data.makita_sources.duckduckgo_lite.enabled as false")
+            action = {
+                "resource": resource(target), "role": role, "method": "GET",
+                "tool": "fetch_public_url_with_query", "destination_countries": ["US"],
+                "expires_at_ns": time.time_ns() + 60 * SECOND,
+            }
+            if role == "worker":
+                action.update(context)
+            result = subprocess.run([*command, query], input=json.dumps(action),
+                                    cwd=Path(__file__).resolve().parents[1], check=True, text=True, capture_output=True)
+            allowed, destinations, catalog = json.loads(result.stdout)
+            self.assertEqual([allowed, destinations], [expected, expected], target)
+            self.assertNotIn("general_web_search", catalog)
+            self.assertEqual([entry["url_template"] for entry in catalog["stock_quote"]], templates)
+
+        for template in templates:
+            for ticker in ("AMZN", "GOOGL", "AAPL", "META", "BRK-B", "BRK.B", "7203.T"):
+                check(template.format(ticker=ticker), True)
+            check(template.format(ticker="MSFT"), True, role="standalone")
+            for ticker in ("AAPL,META", "AAPL..B", "AAPL-", "aapl", "A" * 11):
+                check(template.format(ticker=ticker), False)
+            check(template.format(ticker="AAPL") + "&extra=1", False)
+        check(templates[0].format(ticker="AAPL/META"), False)
+        check(templates[1].format(ticker="AAPL%2CMETA"), False)
+        check(SEARCH_URL, False)
+
+        command = base.copy()
+        context = self.worker_policy(command, ["place_geocoding"])
+        for template in templates:
+            check(template.format(ticker="AAPL"), False)
 
     # Check that only a JSON boolean true from OPA grants permission.
     @patch("opa_broker.HTTPConnection")
@@ -284,6 +302,20 @@ class PolicyTests(unittest.TestCase):
                 with self.subTest(body=body), self.assertRaises(ActionError):
                     authorize(8181, {"method": "GET"})
         self.assertEqual(connect.call_args.args, ("127.0.0.1", 8181))
+
+    @patch("opa_broker.resolve_public")
+    @patch("opa_broker.policy_query")
+    def test_explanation_cannot_authorize_or_echo_private_values(self, query, resolve):
+        action = {"role": "standalone", "resource": resource("https://example.com/private?key=redacted")}
+        for detail in (True, None, ActionError("private"), {"reason": "private", "capabilities": ["key=redacted"]}):
+            query.side_effect = [False, detail]
+            result = execute(8181, action)
+            self.assertEqual(result["status"], "denied")
+            self.assertIn("host=example.com, capability=unknown, reason=policy explanation unavailable", result["text"])
+            self.assertNotIn("private", result["text"])
+            self.assertNotIn("redacted", result["text"])
+            query.assert_called_with(8181, "denial", action)
+        resolve.assert_not_called()
 
     # Verify that mixed public and nonpublic DNS results are rejected before HTTPS.
     @patch("opa_broker.HTTPSConnection")
@@ -429,6 +461,7 @@ class PolicyTests(unittest.TestCase):
         for _ in range(2):
             output, note = perform_action("https://example.com/path", session, identity.invocation_id)
             self.assertIn("fixture response", output)
+            self.assertIn("https://example.com/path", output)
             self.assertNotIn("fixture response", note)
             self.assertNotIn("example.com", note)
         actions = [json.loads(call.kwargs["input"]) for call in runner.call_args_list]
@@ -459,7 +492,7 @@ class PolicyTests(unittest.TestCase):
     @patch("a2a_server.perform_action")
     @patch("a2a_server._ask_codex")
     def test_opa_replies_with_confirmed_diagnostic_after_lookup(self, infer, perform, catalog):
-        url = "https://example.com/"
+        url = "https://example.com/private?key=redacted"
         infer.side_effect = [
             InferenceReply(json.dumps({"fetch_url": url, "answer": ""})),
             InferenceReply('{"fetch_url":"","answer":"That lookup was denied."}'),
@@ -471,6 +504,8 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(reply.diagnostics, ["OPA action abc: OPA denied this action."])
         self.assertEqual(perform.call_args.args[:2], (url, policy))
         self.assertIn("OPA denied this action.", infer.call_args.args[0])
+        self.assertNotIn("/private", infer.call_args.args[0])
+        self.assertNotIn("key=redacted", infer.call_args.args[0])
         self.assertIn("fetch_url", infer.call_args.args[1]["required"])
 
     # Check that the lookup limit stops a third attempt and preserves earlier broker diagnostics.
@@ -530,16 +565,16 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual("General web search is unavailable" in prompt, not enabled)
                 self.assertNotIn("duckduckgo.com", prompt)
 
-    @patch("orchestrator.source_catalog", return_value={"stock_quote": [{}], "googl_stock_quote": [{}]})
+    @patch("orchestrator.source_catalog", return_value={"stock_quote": [{}]})
     @patch("orchestrator._ask_codex", return_value=plan(answer="Direct response"))
     @patch("orchestrator.ask_codex", return_value=plan(answer="Direct response"))
     def test_planners_identify_quote_capabilities_without_search(self, local, hosted, catalog):
         for cloud, planner in ((False, local), (True, hosted)):
-            orchestrate("Compare Amazon and Google stocks", model="local", workers=["local", "local"],
+            orchestrate("Compare Apple and Meta stocks", model="local", workers=["local", "local"],
                         progress=Mock(), cloud_model="planner", public_planning=cloud, cloud_api_key=FAKE_CODEX_KEY)
             prompt = planner.call_args.args[0]
-            self.assertIn("stock_quote only for Amazon (AMZN)", prompt)
-            self.assertIn("googl_stock_quote only for Google parent Alphabet Class A (GOOGL)", prompt)
+            self.assertIn("Use only stock_quote for stock prices and quote comparisons", prompt)
+            self.assertIn("one uppercase ticker per GET", prompt)
             self.assertIn("one quote worker per ticker", prompt)
             self.assertNotIn("general_web_search", prompt)
 
