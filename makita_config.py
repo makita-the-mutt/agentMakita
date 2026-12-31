@@ -1,17 +1,18 @@
 # Contains shared settings defaults and CLI helpers. It loads and validates agentMakita TOML settings.
-"""Load and validate the operator's agentMakita settings."""
+"""Load shared agentMakita defaults and optional personal overrides."""
 
 from argparse import ArgumentParser, Namespace
+from copy import deepcopy
+from functools import cache
 from pathlib import Path
 import os
 import tomllib
 
 
 CONFIG_PATH = Path.home() / ".config" / "agentmakita" / "config.toml"
-DEFAULT_OPA_PORT = 8181
 LOCAL_MODEL_ENV = "MAKITA_LOCAL_MODEL"
-DEFAULT_LOCAL_MODEL = "openai/gpt-oss-20b"
-MODEL_HELP = f"Model default: {LOCAL_MODEL_ENV}, then {DEFAULT_LOCAL_MODEL}."
+MODEL_DEFAULTS_PATH = Path(__file__).resolve().with_name("model_defaults.toml")
+MODEL_HELP = f"Local model defaults come from {LOCAL_MODEL_ENV}, then {MODEL_DEFAULTS_PATH.name}."
 CODEX_KEY_ENV = "CODEX_API_KEY"
 
 
@@ -21,9 +22,9 @@ def local_environment() -> dict[str, str]:
             if name not in {CODEX_KEY_ENV, "OPENAI_API_KEY"}}
 
 
-# Resolve the model from an explicit override, the environment, or the built-in default.
-def local_model(override: str | None = None) -> str:
-    return (override or "").strip() or os.environ.get(LOCAL_MODEL_ENV, "").strip() or DEFAULT_LOCAL_MODEL
+# Resolve the local model from an override, the environment, or the role's TOML default.
+def local_model(override: str | None = None, *, role: str = "synthesizer") -> str:
+    return (override or "").strip() or os.environ.get(LOCAL_MODEL_ENV, "").strip() or shared_defaults()["local"][role]
 
 
 # Add the shared option for selecting a TOML settings file.
@@ -33,14 +34,14 @@ def add_config_argument(parser: ArgumentParser) -> None:
 
 # Add the shared option for selecting the loopback OPA port.
 def add_opa_argument(parser: ArgumentParser) -> None:
-    parser.add_argument("--opa-port", type=int, help="Local OPA listener port (default: 8181)")
+    parser.add_argument("--opa-port", type=int, help="Override the configured local OPA listener port")
 
 
 # Resolve the OPA port from the CLI, settings, or default and check its range.
 def opa_port(parser: ArgumentParser, args: Namespace, config: dict) -> int:
     port = args.opa_port
     if port is None:
-        port = config.get("a2a", {}).get("opa_port", DEFAULT_OPA_PORT)
+        port = config.get("a2a", {}).get("opa_port", shared_defaults()["a2a"]["opa_port"])
     if not 1 <= port <= 65535:
         parser.error("--opa-port must be from 1 through 65535.")
     return port
@@ -62,6 +63,34 @@ def table(value: object, name: str, keys: set[str] | None = None) -> dict:
     return value
 
 
+@cache
+def shared_defaults() -> dict:
+    """Validate the repository defaults once per process, independent of the working directory."""
+    modes = ("local", "cloud")
+    names = ("synthesizer", "planner", "worker")
+    try:
+        with MODEL_DEFAULTS_PATH.open("rb") as source:
+            defaults = tomllib.load(source)
+        for mode in modes:
+            models = table(defaults.get(mode), mode, set(names))
+            for name in names:
+                value = models.get(name)
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"{mode}.{name} must be a non-empty string")
+                models[name] = value.strip()
+        validate({key: value for key, value in defaults.items() if key not in modes})
+        for field in ("a2a.opa_port", "orchestrator.port", "orchestrator.max_workers",
+                      "orchestrator.planner.mode", "standalone.default.port"):
+            value = defaults
+            for key in field.split("."):
+                if key not in value:
+                    raise ValueError(f"missing {field}")
+                value = value[key]
+        return defaults
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"Cannot use defaults file {MODEL_DEFAULTS_PATH}: {error}") from None
+
+
 # Validate a backend table's allowed settings and check model, mode, port, and worker values.
 def backend(value: object, name: str, *extra: str, with_mode: bool = True) -> None:
     keys = {"model", *extra}
@@ -70,8 +99,9 @@ def backend(value: object, name: str, *extra: str, with_mode: bool = True) -> No
     settings = table(value, name, keys)
     if "mode" in settings and settings["mode"] not in ("local", "cloud"):
         raise ValueError(f"{name}.mode must be local or cloud")
-    if "model" in settings and (not isinstance(settings["model"], str) or not settings["model"].strip()):
-        raise ValueError(f"{name}.model must be a non-empty string")
+    for field in ("model", "cloud_model", "synthesizer", "cloud_synthesizer"):
+        if field in settings and (not isinstance(settings[field], str) or not settings[field].strip()):
+            raise ValueError(f"{name}.{field} must be a non-empty string")
     if "port" in settings and (type(settings["port"]) is not int or not 0 <= settings["port"] <= 65535):
         raise ValueError(f"{name}.port must be an integer from 0 through 65535")
     if "max_workers" in settings and (type(settings["max_workers"]) is not int or settings["max_workers"] < 1):
@@ -83,18 +113,19 @@ def validate(config: dict) -> None:
     table(config, "config", {"a2a", "orchestrator", "workers", "standalone", "one_off"})
     # Accept retired access settings in existing files. Rego now governs every lookup.
     a2a = table(config.get("a2a", {}), "a2a", {"opa_port", "access_mode", "web_search", "shell_network_domains"})
-    port = a2a.get("opa_port", DEFAULT_OPA_PORT)
-    if type(port) is not int or not 1 <= port <= 65535:
+    port = a2a.get("opa_port")
+    if "opa_port" in a2a and (type(port) is not int or not 1 <= port <= 65535):
         raise ValueError("a2a.opa_port must be an integer from 1 through 65535")
     orchestrator = config.get("orchestrator", {})
-    backend(orchestrator, "orchestrator", "port", "max_workers", "planner")
+    backend(orchestrator, "orchestrator", "port", "max_workers", "planner", "synthesizer", "cloud_synthesizer",
+            "cloud_model")
     backend(orchestrator.get("planner", {}), "orchestrator.planner")
     workers = table(config.get("workers", {}), "workers", {"defaults", "slots"})
-    backend(workers.get("defaults", {}), "workers.defaults")
+    backend(workers.get("defaults", {}), "workers.defaults", "cloud_model")
     for slot, settings in table(workers.get("slots", {}), "workers.slots").items():
         if not slot.isascii() or not slot.isdecimal() or slot.startswith("0"):
             raise ValueError("workers.slots keys must be positive slot numbers")
-        backend(settings, f"workers.slots.{slot}")
+        backend(settings, f"workers.slots.{slot}", "cloud_model")
     for name, settings in table(config.get("standalone", {}), "standalone").items():
         backend(settings, f"standalone.{name}", "port")
     one_off = table(config.get("one_off", {}), "one_off", {"model", "local", "cloud"})
@@ -105,17 +136,44 @@ def validate(config: dict) -> None:
             backend(one_off[mode], f"one_off.{mode}", with_mode=False)
 
 
-# Read and validate the selected TOML file, allowing the default file to be absent.
+def apply_overrides(settings: dict, overrides: dict) -> None:
+    """Preserve unspecified keys, including those in nested TOML tables."""
+    for key, value in overrides.items():
+        if isinstance(value, dict):
+            apply_overrides(settings.setdefault(key, {}), value)
+        else:
+            settings[key] = value
+
+
 def load_config(parser: ArgumentParser, args: Namespace) -> dict:
+    """Layer one optional file over shared settings. Model IDs are resolved separately by role."""
+    config = {key: deepcopy(value) for key, value in shared_defaults().items() if key not in ("local", "cloud")}
     path = args.config.expanduser() if args.config is not None else CONFIG_PATH
     try:
         with path.open("rb") as source:
-            config = tomllib.load(source)
-        validate(config)
+            overrides = tomllib.load(source)
+        validate(overrides)
     except FileNotFoundError:
         if args.config is None:
-            return {}
+            return config
         parser.error(f"Settings file does not exist: {path}")
     except (OSError, ValueError) as error:
         parser.error(f"Cannot use settings file {path}: {error}")
+    # A legacy model-only planner table must never inherit cloud access.
+    planner = overrides.get("orchestrator", {}).get("planner", {})
+    if "model" in planner:
+        planner.setdefault("mode", "local")
+    apply_overrides(config, overrides)
     return config
+
+
+if __name__ == "__main__":
+    parser = ArgumentParser(description=__doc__)
+    add_config_argument(parser)
+    parser.add_argument("--ports", action="store_true", help="Print the orchestrator, standalone and OPA ports")
+    args = parser.parse_args()
+    settings = load_config(parser, args)
+    if args.ports:
+        print(settings["orchestrator"]["port"], settings["standalone"]["default"]["port"], settings["a2a"]["opa_port"])
+    else:
+        print("Configuration valid")

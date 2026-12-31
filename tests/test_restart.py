@@ -37,7 +37,7 @@ class RestartTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.repo = Path(directory.name)
-        for name in ("restart_makita.sh", "restart_listener.py"):
+        for name in ("restart_makita.sh", "restart_listener.py", "makita_config.py", "model_defaults.toml"):
             shutil.copy(REPO / name, self.repo / name)
         (self.repo / "orchestrator.py").write_text(LISTENER)
         (self.repo / "worker_identity.py").write_text("""\
@@ -157,6 +157,16 @@ print("foreground exit")
         self.assertIn(f"\n{port}\n", result.stdout)
         self.assertIsNotNone(old.poll())
         self.assertNotIn("stop -- agentmakita-orchestrator.service", actions)
+
+    def test_restart_inherits_custom_ports_without_environment_overrides(self):
+        old, port = self.listener("orchestrator.py")
+        config = self.repo / ".config" / "agentmakita" / "config.toml"
+        config.parent.mkdir(parents=True)
+        config.write_text(f"[orchestrator]\nport = {port}\n[a2a]\nopa_port = 9101\n")
+        result, actions = self.restart("")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn(f"orchestrator.py (PID {old.pid}, port {port})", result.stdout)
+        self.assertIn("identity --check-opa 9101", actions)
 
     def test_new_unit_loads_public_file_and_checks_worker_identity(self):
         (self.repo / "absent").touch()

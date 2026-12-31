@@ -24,12 +24,11 @@ from worker_identity import WorkerIdentity
 from git_privacy import RULES
 from makita_config import (
     CODEX_KEY_ENV, MODEL_HELP, add_config_argument, add_opa_argument, configured_model, load_config,
-    local_environment, local_model, opa_port,
+    local_environment, local_model, opa_port, shared_defaults,
 )
 from opa_broker import ACTION_SECONDS, ActionError, PolicySession, perform_action, source_catalog
 
 VERSION = "1.0"
-PORT = 8765
 RPC_PATH = "/a2a"
 CARD_PATH = "/.well-known/agent-card.json"
 MAX_BODY = 65536
@@ -69,8 +68,25 @@ def diagnostic_text(notes: list[str]) -> str:
     return "Diagnostics\n" + "\n".join(f"- {note}" for note in dict.fromkeys(notes))
 
 
+MODEL_UNAVAILABLE = "The provider reported an unavailable model."
+MODEL_FAILURE = re.compile(
+    r"\b(?:model_(?:not_found|not_available|unavailable|not_loaded|access_denied|not_supported)"
+    r"|(?:unknown|invalid|unsupported)_model)\b"
+    r"|\b(?:unknown|invalid|unsupported|unrecognized) model\b(?! (?:output|response|parameter|argument))"
+    r"|\b(?:no models? (?:(?:are|is) )?(?:currently )?(?:loaded|available|found|matching)"
+    r"|(?:failed to load|could not find|cannot find|do not have access to|not authorized to use) (?:the )?model)\b"
+    r"|\bmodel\b(?: with (?:id|identifier))?(?:\s+(?:'[^']+'|\"[^\"]+\"|\S+))?"
+    r"\s+(?:(?:is|was) )?(?:currently )?"
+    r"(?:does not exist|not found|not available|unavailable|not loaded|not supported|not accessible"
+    r"|not enabled|cannot be found|could not be found)\b",
+    re.IGNORECASE,
+)
+
+
 # Translate recognized provider failures into diagnostics without echoing the original message.
 def provider_error(message: str) -> str | None:
+    if MODEL_FAILURE.search(message):
+        return MODEL_UNAVAILABLE
     if match := re.search(r"\bunexpected status(?: code)?[: ]+([45][0-9]{2})\b", message, re.IGNORECASE):
         return f"Codex provider returned {describe_http(match[1])}."
     if re.search(r"connection refused|error sending request|stream disconnected", message, re.IGNORECASE):
@@ -102,23 +118,23 @@ def codex_diagnostics(events: BinaryIO, stderr: BinaryIO, *, failed: bool) -> li
             continue
         kind = event.get("type")
         if kind in ("error", "turn.failed"):
-            error = event.get("error") if kind == "turn.failed" else event
-            message = error.get("message") if isinstance(error, dict) else None
-            if isinstance(message, str):
-                note = provider_error(message)
-                if note:
-                    notes[note] = None
-                elif kind == "turn.failed":
-                    notes["Codex reported a failed turn."] = None
+            error = event.get("error")
+            fields = (event, error) if isinstance(error, dict) else (event,)
+            for item in fields:
+                for key in ("code", "type", "message", "error"):
+                    value = item.get(key)
+                    if isinstance(value, str) and (note := provider_error(value)):
+                        notes[note] = None
+            if kind == "turn.failed" and not notes:
+                notes["Codex reported a failed turn."] = None
     if failed:
         stderr.seek(0)
         for line in stderr:
             text = line.decode("utf-8", errors="replace")
-            if text.lower().startswith("error:"):
-                if note := provider_error(text):
-                    notes[note] = None
-                elif "unexpected argument" in text or "unrecognized option" in text:
-                    notes["Codex rejected its command-line arguments."] = None
+            if note := provider_error(text):
+                notes[note] = None
+            elif text.lower().startswith("error:") and ("unexpected argument" in text or "unrecognized option" in text):
+                notes["Codex rejected its command-line arguments."] = None
     return list(notes)
 
 
@@ -127,6 +143,44 @@ class RpcError(Exception):
     def __init__(self, code: int, message: str):
         super().__init__(message)
         self.code = code
+
+
+class ModelUnavailableError(RpcError):
+    """Give the operator the override for the failed inference without quoting provider output."""
+
+    def __init__(self, model: str, role: str, api_key: str | None):
+        if not re.fullmatch(r"[A-Za-z0-9_./:@+-]{1,128}", model) or contains_provider_credential(model, api_key):
+            model = "(ID withheld)"
+        mode = "cloud" if api_key is not None else "local"
+        if mode == "cloud":
+            check = "Check the exact model ID and access for the project used by CODEX_API_KEY."
+            overrides = ""
+            settings = {
+                "planner": '[orchestrator.planner] model with mode = "cloud"',
+                "worker": '[workers.defaults] cloud_model or the overriding [workers.slots."N"] cloud_model',
+                "synthesizer": "[orchestrator] cloud_synthesizer",
+            }
+        else:
+            check = "Load the model in LM Studio and check its ID at http://localhost:1234/v1/models."
+            flag = {
+                "planner": "--synthesizer", "worker": "--worker or --worker-model",
+                "synthesizer": "--synthesizer", "standalone": "--model", "one_off": "--model",
+            }[role]
+            overrides = f" Also check {flag} and MAKITA_LOCAL_MODEL."
+            settings = {
+                "planner": '[orchestrator.planner] model with mode = "local" (local-only listener) '
+                           "or check the inherited [orchestrator] synthesizer",
+                "worker": '[workers.defaults] model or the overriding [workers.slots."N"] model',
+                "synthesizer": "[orchestrator] synthesizer",
+                "standalone": "[standalone.default] model (or [standalone.<agent>] model for a named agent)",
+                "one_off": "[one_off] model",
+            }
+        action = "Retry the command." if role == "one_off" else "Restart the affected listener and retry."
+        super().__init__(-32603, (
+            f"The {mode} {role.replace('_', '-')} model {model} is unavailable. {check} "
+            f"To select another model, set {settings[role]} in ~/.config/agentmakita/config.toml "
+            f"(or the file passed to --config).{overrides} {action}"
+        ))
 
 
 @dataclass
@@ -190,6 +244,10 @@ def select_capabilities(task: str, catalog: dict, infer: Callable[..., Inference
         if lines and lines[0] in {"```json", "```"} and lines[-1] == "```":
             lines = lines[1:-1]
         needed = json.loads("\n".join(lines))["needed"]
+    except ModelUnavailableError as error:
+        if strict:
+            raise ActionError(str(error)) from None
+        raise
     except RpcError:
         if strict:
             raise ActionError("Capability selection failed during inference.") from None
@@ -228,16 +286,16 @@ def source_guidance(task: str, policy: PolicySession, infer: Callable[..., Infer
 # Give inference the OPA source catalog and broker up to two requested lookups where applicable.
 def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = None,
               policy: PolicySession | None, source_task: str | None = None,
-              worker_api_key: str | None = None, catalog: dict | None = None,
-              timeout: float = INFERENCE_TIMEOUT) -> InferenceReply:
-    if worker_api_key is not None and (policy is None or policy.role != "worker"):
-        raise ValueError("Hosted worker inference requires a worker policy session.")
+              hosted_api_key: str | None = None, catalog: dict | None = None,
+              timeout: float = INFERENCE_TIMEOUT, model_role: str | None = None) -> InferenceReply:
+    if hosted_api_key is not None and (policy is None or policy.role not in ("worker", "synthesizer")):
+        raise ValueError("Hosted inference requires a worker or synthesizer policy session.")
     if policy is None:
-        return _ask_codex(prompt, schema, model=model, local_only=True)
+        return _ask_codex(prompt, schema, model=model, local_only=True, role="one_off")
     budget = min(timeout, policy.identity.remaining()) if policy.identity else timeout
     deadline = monotonic() + budget
-    infer = partial(_ask_codex, model=model, api_key=worker_api_key)
-    name = "Cloud Codex" if worker_api_key is not None else "Local Codex"
+    infer = partial(_ask_codex, model=model, api_key=hosted_api_key, role=model_role or policy.role)
+    name = "Cloud Codex" if hosted_api_key is not None else "Local Codex"
     text_only = policy.role == "synthesizer" or (
         policy.role == "worker" and (not policy.identity or not policy.identity.caps)
     )
@@ -333,10 +391,10 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
         raise
 
 
-# Run one isolated Codex invocation. Public planning and delegated public work use the hosted provider.
+# Run one isolated Codex invocation. Public requests use hosted planning, workers and synthesis.
 def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = None,
                timeout: float = INFERENCE_TIMEOUT, local_only: bool = False,
-               api_key: str | None = None) -> InferenceReply:
+               api_key: str | None = None, role: str = "planner") -> InferenceReply:
     if api_key is not None and (local_only or not model or schema is None):
         raise ValueError("Hosted inference requires a model and a structured public request.")
     if api_key is not None:
@@ -363,8 +421,9 @@ def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = N
             provider = ["-c", 'model_provider="openai"', "--model", model]
             guidance = "Use only the supplied public inputs. Local files and system settings are unavailable."
         else:
+            model = local_model(model)
             provider = [
-                "-c", 'model_provider="lms_win"', "--model", local_model(model),
+                "-c", 'model_provider="lms_win"', "--model", model,
                 "-c", 'model_providers.lms_win.name="LM Studio"',
                 "-c", 'model_providers.lms_win.base_url="http://localhost:1234/v1"',
                 "-c", 'model_providers.lms_win.wire_api="responses"',
@@ -427,8 +486,12 @@ def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = N
                 if answer:
                     if api_key is not None and contains_provider_credential(answer, api_key):
                         raise RpcError(-32603, "Cloud Codex reply contained a possible provider credential.")
+                    if MODEL_UNAVAILABLE in diagnostics:
+                        diagnostics.remove(MODEL_UNAVAILABLE)
                     return InferenceReply(answer, diagnostics)
                 failure = f"{name} wrote an empty reply."
+        if MODEL_UNAVAILABLE in diagnostics:
+            raise ModelUnavailableError(model, role, api_key)
         if diagnostics:
             failure += "\n\n" + diagnostic_text(diagnostics)
         raise RpcError(-32603, failure)
@@ -469,7 +532,7 @@ def planning_options(params: dict, enabled: bool) -> dict:
     if not isinstance(metadata, dict) or PUBLIC_PLANNING not in metadata:
         return {}
     if metadata[PUBLIC_PLANNING] is not True:
-        raise RpcError(-32602, "Public planning metadata must be true when present.")
+        raise RpcError(-32602, "Cloud mode metadata must be true when present.")
     if not enabled:
         raise RpcError(-32602, "Cloud planning is unavailable on this listener.")
     return {"public_planning": True}
@@ -677,7 +740,7 @@ def main() -> None:
     if args.agent != "default" and args.agent not in standalone:
         parser.error(f"Unknown standalone agent {args.agent!r}.")
     settings = standalone.get(args.agent, {})
-    port = settings.get("port", PORT) if args.port is None else args.port
+    port = settings.get("port", shared_defaults()["standalone"]["default"]["port"]) if args.port is None else args.port
     saved_model = configured_model(parser, settings, f"standalone.{args.agent}")
     model = args.model if args.cloud_worker else local_model(args.model or saved_model)
     policy_port = opa_port(parser, args, config)
@@ -704,7 +767,7 @@ def main() -> None:
             policy = PolicySession(policy_port, identity.run_id, "worker", identity)
         else:
             policy = PolicySession(policy_port, str(uuid4()), "standalone")
-        return ask_codex(prompt, model=model, policy=policy, worker_api_key=api_key)
+        return ask_codex(prompt, model=model, policy=policy, hosted_api_key=api_key)
 
     serve(port, answer, print_port=args.print_port, worker_token=identity.token if identity else None)
 

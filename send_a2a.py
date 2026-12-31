@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Contains the A2A command-line client. It sends text to a local listener and displays progress and replies.
-"""Send text to agentMakita. By default hosted Codex plans the entire message and runs its delegated tasks."""
+"""Send text to agentMakita. Hosted Codex handles planning, workers and synthesis by default."""
 
 import argparse
 from contextlib import closing
@@ -11,7 +11,7 @@ from unicodedata import category
 from a2a_client import A2AClientError, check_local_listener, reply_text, send_message, stream_message
 from a2a_server import MAX_BODY
 from makita_config import add_config_argument, load_config
-from orchestrator import PORT, REQUEST_TIMEOUT
+from orchestrator import REQUEST_TIMEOUT
 
 
 # Escape control and formatting characters while preserving newlines and tabs.
@@ -53,12 +53,14 @@ def main() -> int:
     parser.add_argument("--port", type=int)
     parser.add_argument("--json", action="store_true", help="Print one non-streaming A2A response as JSON")
     parser.add_argument("--no-progress", action="store_true", help="Print only the final text answer")
-    planning = parser.add_mutually_exclusive_group()
-    planning.add_argument("--local-planning", dest="public_planning", action="store_false",
-                          help="Use local Codex for planning and workers. Use this for private messages.")
-    planning.add_argument("--public-planning", dest="public_planning", action="store_true",
-                          help="Use hosted Codex for planning and workers (default). Use only for public messages.")
-    parser.set_defaults(public_planning=None)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--local", dest="cloud", action="store_false",
+                      help="Run planning, workers and synthesis locally. Use this for private messages.")
+    mode.add_argument("--cloud", action="store_true",
+                      help="Use hosted Codex for all roles (default on the orchestrator). Use only for public messages.")
+    mode.add_argument("--local-planning", dest="cloud", action="store_false", help=argparse.SUPPRESS)
+    mode.add_argument("--public-planning", dest="cloud", action="store_true", help=argparse.SUPPRESS)
+    parser.set_defaults(cloud=None)
     args = parser.parse_args()
     if args.text is None and sys.stdin.isatty():
         parser.error("Provide text or pipe it into this command.")
@@ -67,10 +69,10 @@ def main() -> int:
         parser.error("Provide a non-empty message.")
     port = args.port
     if port is None:
-        port = load_config(parser, args).get("orchestrator", {}).get("port", PORT)
+        port = load_config(parser, args)["orchestrator"]["port"]
 
     try:
-        public_planning = check_local_listener(port, public_planning=args.public_planning)
+        public_planning = check_local_listener(port, public_planning=args.cloud)
         if args.json:
             reply = send_message(port, prompt, REQUEST_TIMEOUT, public_planning=public_planning)
             print(json.dumps(reply, indent=2, ensure_ascii=False))

@@ -21,7 +21,6 @@ fi
 user_bin="$HOME/.local/bin"
 export PATH="${CODEX_INSTALL_DIR:-$user_bin}:$user_bin:$HOME/.lmstudio/bin:$PATH"
 db_path=${MAKITA_GEOIP_DB:-"$HOME/.local/share/agentmakita/GeoLite2-Country.mmdb"}
-model=${MAKITA_LOCAL_MODEL:-openai/gpt-oss-20b}
 kernel=$(uname -s)
 architecture=$(uname -m)
 missing=0
@@ -246,7 +245,10 @@ ensure 'PyJWT with cryptography' check_identity install_identity
 ensure 'Python maxminddb' check_reader install_reader
 ensure 'Country MMDB (DB-IP Country Lite, CC BY 4.0)' check_db install_db "$db_path"
 
-if lm_server_models | model_list_contains; then
+if ! model=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &&
+        python3 -B -c 'from makita_config import local_model; print(local_model())'); then
+    model_status=3
+elif lm_server_models | model_list_contains; then
     model_status=0
 elif ! "$check_only" && find_lms && has timeout &&
         confirm 'Check the downloaded model library with the LM Studio CLI (may start LM Studio)?'; then
@@ -257,8 +259,14 @@ else
 fi
 case $model_status in
     0) printf 'Found local model %s\n' "$model" ;;
+    3)
+        printf 'Could not determine the local model. Check Python and model_defaults.toml.\n' >&2
+        missing=1
+        ;;
     1)
         printf 'Missing local model %s\n' "$model"
+        printf '%s\n' 'Download it in LM Studio or set MAKITA_LOCAL_MODEL to an installed model ID and rerun.' \
+            'This check uses [local] synthesizer in model_defaults.toml when MAKITA_LOCAL_MODEL is unset.'
         if ! "$check_only" && confirm "Download $model with LM Studio (may be several GB)?"; then
             if ! "$lms" get "$model" || ! check_model_library; then
                 printf 'Model download could not be verified. Check LM Studio and its model directory.\n' >&2

@@ -18,12 +18,12 @@ PUBLIC_PATHS = {
     b".agents/skills/agentmakita-codex-integration/SKILL.md",
     b".gitignore", b"AGENTS.md", b"README.md", b"a2a_client.py",
     b"a2a_server.py", b"codex-hooks.example.json", b"config.example.toml", b"dev_hooks.py",
-    b"git_privacy.py", b"install_dependencies.sh", b"makita_config.py", b"orchestrator.py",
+    b"git_privacy.py", b"install_dependencies.sh", b"makita_config.py", b"model_defaults.toml", b"orchestrator.py",
     b"opa_broker.py", b"policies/makita.rego", b"policies/server.rego", b"policies/sources.json",
     b"restart_makita.sh", b"run_agent.py", b"send_a2a.py", b"smoke_a2a.py",
     b"tests/test_opa.py", b"worker_identity.py", b"tests/test_identity.py",
     b"restart_listener.py",
-    b"tests/test_restart.py",
+    b"tests/test_restart.py", b"tests/test_dev_hooks.py",
 }
 HOOKS = ("pre-commit", "commit-msg", "pre-push")
 MAX_BYTES = 512 * 1024
@@ -111,7 +111,7 @@ def check_file(path: bytes, mode: bytes, oid: bytes) -> None:
 
 # Scan every staged file and check the configured author and committer identities.
 def check_index() -> None:
-    for entry in git("ls-files", "--stage", "-z").split(b"\0"):
+    for entry in git("ls-files", "--stage", "--full-name", "-z", "--", ":/").split(b"\0"):
         if not entry:
             continue
         fields, path = entry.split(b"\t", 1)
@@ -180,14 +180,46 @@ def check_push() -> None:
     check_history(tips)
 
 
-# Install copies of this script as Git hooks after checking for conflicting hook settings or files.
-def install() -> None:
+def hook_directory() -> Path:
     override = subprocess.run(
         ["git", "config", "--get-all", "core.hooksPath"], capture_output=True, check=False,
     )
     if override.returncode != 1:
         raise Rejected("A custom core.hooksPath is active or Git could not check it.")
     hooks = Path(os.fsdecode(git("rev-parse", "--path-format=absolute", "--git-common-dir").strip())) / "hooks"
+    if hooks.is_symlink():
+        raise Rejected("Review the symbolic link at the Git hooks directory.")
+    return hooks
+
+
+def check_hooks() -> None:
+    """Verify the installed guards without executing or replacing them."""
+    hooks = hook_directory()
+    source = Path(__file__).read_bytes()
+    for name in HOOKS:
+        target = hooks / name
+        if target.is_symlink():
+            raise Rejected(f"Review the symbolic link at the {name} hook.")
+        if not target.is_file() or not os.access(target, os.X_OK):
+            raise Rejected(f"The {name} hook is missing or not executable. Review and run python3 -B git_privacy.py install.")
+        if target.read_bytes() != source:
+            raise Rejected(f"The {name} hook differs from git_privacy.py. Review installed copies locally before replacing them.")
+
+
+def preflight() -> None:
+    """Check unstaged edits, new files, the complete index and installed guards."""
+    modified = git("diff-files", "--name-only", "--no-renames", "--diff-filter=d", "-z", "--", ":/")
+    new = git("ls-files", "--others", "--exclude-standard", "--full-name", "-z", "--", ":/")
+    paths = [os.fsdecode(path) for path in (modified + new).split(b"\0") if path]
+    if paths:
+        check_worktree(paths)
+    check_index()
+    check_hooks()
+
+
+# Install copies of this script as Git hooks after checking for conflicting hook settings or files.
+def install() -> None:
+    hooks = hook_directory()
     source = Path(__file__).read_bytes()
     for name in HOOKS:
         target = hooks / name
@@ -213,7 +245,7 @@ def main() -> None:
         check_push()
     else:
         parser = argparse.ArgumentParser(description=__doc__)
-        parser.add_argument("check", choices=("install", "files", "index", "history"))
+        parser.add_argument("check", choices=("install", "files", "index", "history", "preflight"))
         parser.add_argument("paths", nargs="*")
         args = parser.parse_args()
         if args.paths and args.check != "files":
@@ -224,6 +256,8 @@ def main() -> None:
             check_worktree(args.paths)
         elif args.check == "index":
             check_index()
+        elif args.check == "preflight":
+            preflight()
         else:
             check_history(["--all"])
     print("Git privacy check passed.", file=sys.stderr)

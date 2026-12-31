@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "statusMessage": "agentMakita: Record source baseline",
+            "statusMessage": "agentMakita: Record checkout baseline",
             "command": "python3 -B \"$(git rev-parse --show-toplevel)/dev_hooks.py\""
           }
         ]
@@ -40,7 +40,7 @@
         "hooks": [
           {
             "type": "command",
-            "statusMessage": "agentMakita: Run tests after source changes",
+            "statusMessage": "agentMakita: Check Git privacy and run relevant tests",
             "command": "python3 -B \"$(git rev-parse --show-toplevel)/dev_hooks.py\"",
             "timeout": 65
           }

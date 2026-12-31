@@ -30,7 +30,7 @@ def check_local_listener(port: int, *, public_planning: bool | None = False) -> 
             public_planning = card.get("name") != "agentMakita"
         if public_planning and not any(extension.get("uri") == PUBLIC_PLANNING for extension in extensions):
             raise A2AClientError("Cloud planning is unavailable on this listener. "
-                                 "Use --local-planning or select a cloud-capable orchestrator.")
+                                 "Use --local or select a cloud-capable orchestrator.")
         return public_planning
     except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
         raise A2AClientError(f"Could not check the listener's cloud routes ({error}).") from error

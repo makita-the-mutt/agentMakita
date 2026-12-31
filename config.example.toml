@@ -1,37 +1,41 @@
 # Shows the TOML settings for OPA, the orchestrator, workers, standalone agents, and one-off tasks.
 #
-# Copy to ~/.config/agentmakita/config.toml. Use LM Studio model IDs for local inference.
-# Omitted local model settings use MAKITA_LOCAL_MODEL or openai/gpt-oss-20b.
+# Optional. Copy to ~/.config/agentmakita/config.toml and uncomment only your overrides.
+# All omitted settings inherit from model_defaults.toml.
+# MAKITA_LOCAL_MODEL overrides those local defaults when no model is specified here.
 # Configure permitted public lookups in policies/makita.rego.
 
 [a2a]
-opa_port = 8181  # Loopback OPA port for every agentMakita entry point.
+# opa_port = 8181  # Loopback OPA port for every agentMakita entry point.
 
 [orchestrator]
-port = 8766
-max_workers = 5
-# model = "<LM Studio model ID>"
+# port = 8766
+# max_workers = 5
+# synthesizer = "<LM Studio model ID>"
+# cloud_synthesizer = "<hosted synthesis model ID>"
 
-# Public planning and its delegated workers use the same hosted model (default gpt-6.3-astra).
+# Cloud requests use the [cloud] defaults for synthesis, planning and workers.
 # Hosted inference requires CODEX_API_KEY.
-# Use send_a2a.py --local-planning for local planning and local workers.
+# Use send_a2a.py --local to run all inference locally.
 # To configure a local-only listener, uncomment the table below.
 # [orchestrator.planner]
 # mode = "local"
 # model = "<LM Studio model ID>"
-# For hosted Codex, use mode = "cloud" and model = "gpt-6.3-astra".
+# For hosted Codex, use mode = "cloud" and model = "<hosted planner model ID>".
 
-# Worker model settings below apply to local planning.
+# Set model for local workers and cloud_model for cloud workers.
 [workers.defaults]
 # model = "<LM Studio model ID>"
+# cloud_model = "<hosted worker model ID>"
 
-# Optional model override for the second delegated task.
+# Optional overrides for the second delegated task. Each setting is independent.
 # [workers.slots."2"]
 # model = "<LM Studio model ID>"
+# cloud_model = "<second hosted worker model ID>"
 
 [standalone.default]
-port = 8765
+# port = 8765
 # model = "<LM Studio model ID>"
 
-[one_off]
+# [one_off]
 # model = "<LM Studio model ID>"

@@ -23,12 +23,12 @@ from worker_identity import SECOND, WorkerIdentity, issue_token, public_pem
 from a2a_server import (
     PUBLIC_PLANNING, InferenceReply, RpcError, _ask_codex, ask_codex, dispatch, main as listener_main,
 )
-from makita_config import add_opa_argument, opa_port, validate
+from makita_config import add_opa_argument, load_config, local_model, opa_port, shared_defaults, validate
 from opa_broker import (
     ActionError, PolicySession, authorize, destination_countries, execute, fetch, perform_action,
     public_address, resolve_public, resource,
 )
-from orchestrator import PLAN_SCHEMA, main as orchestrator_main, orchestrate, orchestrator_card
+from orchestrator import PLAN_SCHEMA, main as orchestrator_main, orchestrate, orchestrator_card, worker_task
 from run_agent import main as one_off_main
 from send_a2a import main as send_main
 
@@ -427,8 +427,10 @@ class PolicyTests(unittest.TestCase):
         worker.return_value = {"worker": "worker", "reply": "evidence"}
         reply = orchestrate("local request", model="base", planner_model="separate-local",
                             cloud_model="hosted", workers=["slot-one", "slot-two"], progress=lambda _: None,
-                            cloud_api_key=FAKE_CODEX_KEY)
+                            cloud_synthesis_model="hosted-summary",
+                            cloud_workers=["cloud-one", "cloud-two"], cloud_api_key=FAKE_CODEX_KEY)
         self.assertEqual(reply.text, "local reply")
+        self.assertIsNone(local.call_args.kwargs["hosted_api_key"])
         self.assertEqual([call.kwargs["model"] for call in local.call_args_list], ["separate-local", "base"])
         self.assertCountEqual([(call.args[1], call.kwargs["model"], call.kwargs["api_key"])
                                for call in worker.call_args_list],
@@ -438,7 +440,7 @@ class PolicyTests(unittest.TestCase):
     @patch("orchestrator._ask_codex")
     @patch("orchestrator.ask_codex", return_value=InferenceReply("summary"))
     @patch("orchestrator.worker_task", return_value={"worker": "fixture", "reply": "evidence"})
-    def test_cloud_replans_nyc_research_once_before_dispatch(self, worker, local, hosted, catalog):
+    def test_cloud_replans_nyc_research_once_before_dispatch(self, worker, synthesize, hosted, catalog):
         alerts, transit, warnings, air = NYC_SOURCES
         missing = {"task": "Check events", "requires_lookup": True, "capabilities": []}
         supported = [
@@ -458,8 +460,8 @@ class PolicyTests(unittest.TestCase):
         self.assertIn("no matching capability", hosted.call_args.args[0])
         self.assertCountEqual([(call.args[1], call.kwargs["capabilities"]) for call in worker.call_args_list],
                               [(task["task"], task["capabilities"]) for task in supported])
-        self.assertIn("Events unavailable", local.call_args.args[0])
-        self.assertIn("Check incidents", local.call_args.args[0])
+        self.assertIn("Events unavailable", synthesize.call_args.args[0])
+        self.assertIn("Check incidents", synthesize.call_args.args[0])
         self.assertIn("unavailable in OPA", " ".join(reply.diagnostics))
 
     @patch("orchestrator.source_catalog", return_value={"nyc_subway_service_status": [{}]})
@@ -522,7 +524,9 @@ class PolicyTests(unittest.TestCase):
             return json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": {"message": message}}).encode()
 
         response.read.side_effect = read_reply
-        for flags, expected_metadata in (([], {PUBLIC_PLANNING: True}), (["--local-planning"], {})):
+        cloud = {PUBLIC_PLANNING: True}
+        for flags, expected_metadata in (([], cloud), (["--cloud"], cloud), (["--local"], {}),
+                                         (["--public-planning"], cloud), (["--local-planning"], {})):
             for output in ([], ["--no-progress"], ["--json"]):
                 with self.subTest(flags=flags, output=output):
                     http.getresponse.side_effect = [card, response]
@@ -533,10 +537,148 @@ class PolicyTests(unittest.TestCase):
                     self.assertEqual(request["params"].get("metadata", {}), expected_metadata)
 
     @patch("orchestrator.serve")
-    @patch("orchestrator.load_config", return_value={})
+    @patch("orchestrator.orchestrate")
+    @patch.dict(os.environ, {"MAKITA_LOCAL_MODEL": "", "CODEX_API_KEY": FAKE_CODEX_KEY})
+    def test_model_defaults_and_overrides_by_role(self, run, serve):
+        shared_defaults.cache_clear()
+        self.addCleanup(shared_defaults.cache_clear)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model_defaults.toml"
+            path.write_text("""
+[local]
+synthesizer = "base"
+planner = "local-plan"
+worker = "local-work"
+[cloud]
+synthesizer = "cloud-summary"
+planner = "cloud-plan"
+worker = "cloud-work"
+[a2a]
+opa_port = 9101
+[orchestrator]
+port = 9102
+max_workers = 3
+[orchestrator.planner]
+mode = "cloud"
+[standalone.default]
+port = 9103
+""")
+            personal = Path(directory) / "config.toml"
+            with patch("makita_config.MODEL_DEFAULTS_PATH", path), patch("makita_config.CONFIG_PATH", personal), \
+                    patch("sys.argv", ["orchestrator.py"]):
+                self.assertEqual(local_model(), "base")
+                orchestrator_main()
+                serve.call_args.args[1]("test")
+                options = run.call_args.kwargs
+                self.assertEqual(serve.call_args.args[0], 9102)
+                self.assertEqual(options["policy_port"], 9101)
+                self.assertEqual(options["model"], "base")
+                self.assertEqual(options["planner_model"], "local-plan")
+                self.assertEqual(options["workers"], ["local-work"] * 3)
+                self.assertEqual(options["cloud_model"], "cloud-plan")
+                self.assertEqual(options["cloud_synthesis_model"], "cloud-summary")
+                self.assertEqual(options["cloud_workers"], ["cloud-work"] * 3)
+
+                os.environ["MAKITA_LOCAL_MODEL"] = "env"
+                personal.write_text('[orchestrator]\nsynthesizer = "saved"\n')
+                orchestrator_main()
+                serve.call_args.args[1]("test")
+                options = run.call_args.kwargs
+                self.assertEqual(options["model"], "saved")
+                self.assertEqual(options["planner_model"], "saved")
+                self.assertEqual(options["workers"], ["env"] * 3)
+                self.assertEqual(options["cloud_workers"], ["cloud-work"] * 3)
+
+    def test_optional_settings_inherit_by_field_and_do_not_mutate_defaults(self):
+        parser = argparse.ArgumentParser()
+        args = argparse.Namespace(config=None)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.toml"
+            with patch("makita_config.CONFIG_PATH", path):
+                defaults = load_config(parser, args)
+                self.assertFalse(path.exists())
+                self.assertEqual(defaults["orchestrator"]["max_workers"], 5)
+                self.assertEqual(defaults["orchestrator"]["planner"]["mode"], "cloud")
+                self.assertEqual(defaults["standalone"]["default"]["port"], 8765)
+                path.write_text("""
+[orchestrator]
+max_workers = 2
+[orchestrator.planner]
+model = "private-local-planner"
+[standalone.default]
+model = "local-agent"
+""")
+                custom = load_config(parser, args)
+                self.assertEqual(custom["orchestrator"]["max_workers"], 2)
+                self.assertEqual(custom["orchestrator"]["port"], 8766)
+                self.assertEqual(custom["orchestrator"]["planner"]["mode"], "local")
+                self.assertEqual(custom["standalone"]["default"]["port"], 8765)
+                self.assertEqual(custom["standalone"]["default"]["model"], "local-agent")
+                args.config = Path(__file__).resolve().parents[1] / "config.example.toml"
+                self.assertEqual(load_config(parser, args), defaults)
+                self.assertEqual(shared_defaults()["orchestrator"], defaults["orchestrator"])
+
+    def test_config_cli_ports_with_and_without_personal_file(self):
+        script = Path(__file__).resolve().parents[1] / "makita_config.py"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / ".config" / "agentmakita" / "config.toml"
+            command = ["python3", "-B", str(script), "--ports"]
+            options = dict(cwd=directory, env=dict(os.environ, HOME=directory), capture_output=True, text=True)
+            self.assertEqual(subprocess.run(command, check=True, **options).stdout.strip(), "8766 8765 8181")
+            missing = subprocess.run([*command, "--config", str(path)], **options)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("does not exist", missing.stderr)
+            path.parent.mkdir(parents=True)
+            path.write_text("[orchestrator]\nport = 9102\n[a2a]\nopa_port = 9101\n")
+            self.assertEqual(subprocess.run(command, check=True, **options).stdout.strip(), "9102 8765 9101")
+
+    def test_invalid_model_defaults_fail_with_file_and_field(self):
+        shared_defaults.cache_clear()
+        self.addCleanup(shared_defaults.cache_clear)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "model_defaults.toml"
+            with patch("makita_config.MODEL_DEFAULTS_PATH", path):
+                with self.assertRaisesRegex(SystemExit, "model_defaults.toml"):
+                    shared_defaults()
+                path.write_text('[local]\nsynthesizer = "base"\nplanner = "  "\n')
+                with self.assertRaisesRegex(SystemExit, r"model_defaults.toml.*local.planner"):
+                    shared_defaults()
+                path.write_text('[local]\nsynthesizer = ""\n')
+                with self.assertRaisesRegex(SystemExit, r"model_defaults.toml.*local.synthesizer"):
+                    shared_defaults()
+                bundled = (Path(__file__).resolve().parents[1] / "model_defaults.toml").read_text()
+                path.write_text(bundled.replace("max_workers = 5", "max_workers = 0"))
+                with self.assertRaisesRegex(SystemExit, r"model_defaults.toml.*orchestrator.max_workers"):
+                    shared_defaults()
+                path.write_text(bundled.replace("opa_port = 8181", ""))
+                with self.assertRaisesRegex(SystemExit, r"model_defaults.toml.*a2a.opa_port"):
+                    shared_defaults()
+
+    @patch("orchestrator.serve")
+    @patch("orchestrator.orchestrate")
+    @patch("orchestrator.load_config")
     @patch.dict(os.environ, {"CODEX_API_KEY": FAKE_CODEX_KEY})
-    def test_default_and_local_only_listener_capabilities(self, load, serve):
-        for flags, hosted in (([], True), (["--local-planning"], False)):
+    def test_synthesizer_overrides_and_legacy_names(self, load, run, serve):
+        settings = {"model": "old-local", "cloud_model": "old-cloud"}
+        for overrides, flags, local, cloud in (
+            ({}, [], "old-local", "old-cloud"),
+            ({"synthesizer": "new-local", "cloud_synthesizer": "new-cloud"}, [], "new-local", "new-cloud"),
+            ({"synthesizer": "saved"}, ["--synthesizer", "cli"], "cli", "old-cloud"),
+            ({}, ["--model", "legacy-cli"], "legacy-cli", "old-cloud"),
+        ):
+            with self.subTest(overrides=overrides, flags=flags), patch("sys.argv", ["orchestrator.py", *flags]):
+                load.return_value = {"orchestrator": shared_defaults()["orchestrator"] | settings | overrides}
+                validate(load.return_value)
+                orchestrator_main()
+                serve.call_args.args[1]("test")
+                self.assertEqual(run.call_args.kwargs["model"], local)
+                self.assertEqual(run.call_args.kwargs["cloud_synthesis_model"], cloud)
+
+    @patch("orchestrator.serve")
+    @patch.dict(os.environ, {"CODEX_API_KEY": FAKE_CODEX_KEY})
+    @patch("makita_config.CONFIG_PATH", Path(__file__).parent.parent / "config.example.toml")
+    def test_default_and_local_only_listener_capabilities(self, serve):
+        for flags, hosted in (([], True), (["--local"], False), (["--local-planning"], False)):
             with self.subTest(flags=flags), patch("sys.argv", ["orchestrator.py", *flags]):
                 orchestrator_main()
                 self.assertIs(serve.call_args.kwargs["public_planning"], hosted)
@@ -544,46 +686,54 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual(any(ext["uri"] == PUBLIC_PLANNING for ext in capabilities.get("extensions", [])),
                                  hosted)
 
-    @patch("orchestrator.ask_codex")
     @patch("orchestrator.worker_task")
     @patch("a2a_server.subprocess.run")
     @patch.dict("os.environ", {"OPENAI_API_KEY": FAKE_OPENAI_KEY, "OPENAI_BASE_URL": "https://example.invalid"})
     @patch("orchestrator.source_catalog", return_value={
         "nyc_subway_service_status": [{"notes": "fixture-private", "url_template": "https://example.invalid/"}],
     })
-    def test_public_planner_and_workers_share_hosted_model_and_synthesize_locally(self, catalog, runner, worker, local):
+    def test_public_synthesis_uses_cloud_default_and_keeps_diagnostics_local(self, catalog, runner, worker):
         def codex(command, **options):
             self.assertIn('model_provider="openai"', command)
-            self.assertEqual(command[command.index("--model") + 1], "hosted")
+            expected = "hosted" if runner.call_count == 1 else shared_defaults()["cloud"]["synthesizer"]
+            self.assertEqual(command[command.index("--model") + 1], expected)
             self.assertNotIn("OPENAI_BASE_URL", options["env"])
             self.assertNotIn("OPENAI_API_KEY", options["env"])
             self.assertEqual(options["env"]["CODEX_API_KEY"], FAKE_CODEX_KEY)
             self.assertFalse(any(FAKE_CODEX_KEY in argument for argument in command))
             self.assertNotIn(FAKE_CODEX_KEY, options["input"])
             self.assertIn("Public request", options["input"])
-            self.assertNotIn("Worker evidence", options["input"])
             output = Path(command[command.index("--output-last-message") + 1])
-            self.assertIn("nyc_subway_service_status", options["input"])
             self.assertNotIn("fixture-private", options["input"])
             self.assertNotIn("example.invalid", options["input"])
-            output.write_text(plan(assignment("Review the public topic"), assignment("Verify the evidence")).text)
+            if runner.call_count == 1:
+                self.assertIn("nyc_subway_service_status", options["input"])
+                self.assertNotIn("Worker evidence", options["input"])
+                output.write_text(plan(assignment("Review the public topic"), assignment("Verify the evidence")).text)
+            else:
+                self.assertIn("Worker evidence", options["input"])
+                self.assertIn("Worker could not complete this task", options["input"])
+                schema = Path(command[command.index("--output-schema") + 1])
+                self.assertEqual(list(json.loads(schema.read_text())["properties"]), ["answer"])
+                output.write_text(json.dumps({"answer": "summary"}))
             return Mock(returncode=0)
 
         runner.side_effect = codex
-        worker.return_value = {"worker": "worker", "reply": "Worker evidence"}
-        local.return_value = InferenceReply("summary")
+        worker.side_effect = [
+            {"worker": "first", "reply": "Worker evidence", "diagnostics": ["fixture-private note"],
+             "extra": "fixture-private metadata"},
+            {"worker": "second", "error": "fixture-private error"},
+        ]
         reply = orchestrate("Public request", model="local", cloud_model="hosted", public_planning=True,
                             workers=["local-one", "local-two"], progress=lambda _: None, cloud_api_key=FAKE_CODEX_KEY)
         self.assertEqual(reply.text, "summary")
-        runner.assert_called_once()
+        self.assertEqual(runner.call_count, 2)
+        self.assertIn("first: fixture-private note", reply.diagnostics)
+        self.assertIn("second: fixture-private error", reply.diagnostics)
         self.assertEqual(worker.call_count, 2)
         for call in worker.call_args_list:
-            self.assertEqual(call.kwargs["model"], "hosted")
+            self.assertEqual(call.kwargs["model"], shared_defaults()["cloud"]["worker"])
             self.assertEqual(call.kwargs["api_key"], FAKE_CODEX_KEY)
-        local.assert_called_once()
-        self.assertIn("Worker evidence", local.call_args.args[0])
-        self.assertEqual(local.call_args.kwargs["model"], "local")
-        self.assertEqual(local.call_args.kwargs["policy"].role, "synthesizer")
 
     @patch("a2a_server.serve")
     @patch("a2a_server.source_catalog", return_value={"quote": [{"url_template": "https://example.com/quote"}]})
@@ -648,21 +798,186 @@ class PolicyTests(unittest.TestCase):
             _ask_codex("Public request", PLAN_SCHEMA, model="hosted", api_key=FAKE_CODEX_KEY)
         self.assertNotIn(FAKE_CODEX_KEY, str(error.exception))
 
+    @patch("orchestrator.source_catalog", return_value={})
+    @patch("a2a_server.subprocess.run")
+    def test_unavailable_planner_reports_mode_model_and_override(self, runner, catalog):
+        def reject(command, **options):
+            event = {"type": "turn.failed", "error": {"code": "model_not_found", "message": "private detail"}}
+            options["stdout"].write(json.dumps(event).encode())
+            return Mock(returncode=1)
+
+        runner.side_effect = reject
+        for mode in ("cloud", "local"):
+            cloud = mode == "cloud"
+            with self.subTest(mode=mode), self.assertRaises(RpcError) as caught:
+                orchestrate("Plan this.", model="summary", planner_model="local-id", cloud_model="cloud-id",
+                            workers=["worker"], progress=Mock(), public_planning=cloud,
+                            cloud_api_key=FAKE_CODEX_KEY if cloud else None)
+            message = str(caught.exception)
+            for expected in (f"{mode} planner model {mode}-id is unavailable", "~/.config/agentmakita/config.toml",
+                             "[orchestrator.planner] model", f'mode = "{mode}"', "Restart",
+                             "CODEX_API_KEY" if cloud else "LM Studio"):
+                self.assertIn(expected, message)
+            self.assertNotIn("private detail", message)
+            self.assertNotIn(FAKE_CODEX_KEY, message)
+
+    @patch("a2a_server.subprocess.run")
+    def test_unavailable_model_shows_role_specific_setting(self, runner):
+        def reject(command, **options):
+            if "CODEX_API_KEY" in options["env"]:
+                event = {"type": "error", "message": "unexpected status 404: The model 'x' does not exist"}
+                options["stdout"].write(json.dumps(event).encode())
+            else:
+                options["stderr"].write(b"ERROR: No models loaded. private detail")
+            return Mock(returncode=1)
+
+        runner.side_effect = reject
+        for role, cloud, setting in (
+            ("worker", False, "[workers.defaults] model"),
+            ("worker", True, "[workers.defaults] cloud_model"),
+            ("synthesizer", False, "[orchestrator] synthesizer"),
+            ("synthesizer", True, "[orchestrator] cloud_synthesizer"),
+            ("standalone", False, "[standalone.default] model"),
+            ("one_off", False, "[one_off] model"),
+        ):
+            policy = PolicySession(8181, "test", role) if role != "one_off" else None
+            with self.subTest(role=role, cloud=cloud), self.assertRaises(RpcError) as caught:
+                ask_codex("test", model="example/missing", policy=policy, catalog={},
+                          hosted_api_key=FAKE_CODEX_KEY if cloud else None)
+            self.assertIn(setting, str(caught.exception))
+            self.assertIn("example/missing", str(caught.exception))
+            self.assertNotIn("private detail", str(caught.exception))
+
+    @patch("orchestrator.signing_key", return_value=None)
+    @patch("orchestrator.source_catalog", return_value={"quote": []})
+    @patch("a2a_server.subprocess.run")
+    def test_worker_model_help_survives_capability_selection(self, runner, catalog, key):
+        def reject(command, **options):
+            options["stderr"].write(b"ERROR: Invalid model identifier")
+            return Mock(returncode=1)
+
+        runner.side_effect = reject
+        result = worker_task("worker 2", "Check the quote", Mock(), model="missing",
+                             policy=PolicySession(8181, "test", "worker"), capabilities=["quote"])
+        self.assertIn("local worker model missing is unavailable", result["error"])
+        self.assertIn("workers.slots", result["error"])
+
+    @patch("a2a_server.subprocess.run")
+    def test_model_error_omits_unsafe_id_and_provider_details(self, runner):
+        def reject(command, **options):
+            options["stderr"].write(b"ERROR: Model 'private detail' is not supported")
+            return Mock(returncode=1)
+
+        runner.side_effect = reject
+        with self.assertRaises(RpcError) as caught:
+            ask_codex("test", model="private detail\n", policy=PolicySession(8181, "test", "standalone"),
+                      model_role="one_off", catalog={})
+        self.assertIn("[one_off] model", str(caught.exception))
+        self.assertIn("--model", str(caught.exception))
+        self.assertNotIn("private detail", str(caught.exception))
+
+    @patch("a2a_server.subprocess.run")
+    def test_generic_http_error_does_not_claim_model_unavailable(self, runner):
+        def reject(command, **options):
+            options["stderr"].write(b"ERROR: unexpected status 404: private detail")
+            return Mock(returncode=1)
+
+        runner.side_effect = reject
+        with self.assertRaises(RpcError) as caught:
+            _ask_codex("test", model="example")
+        self.assertIn("404", str(caught.exception))
+        self.assertNotIn("unavailable", str(caught.exception))
+        self.assertNotIn("private detail", str(caught.exception))
+
     def test_lookup_blocks_url_encoded_provider_credentials(self):
         value = "sk%2Dproj%2D" + "x" * 30
         with self.assertRaisesRegex(ActionError, "possible provider credential") as error:
             resource(f"https://example.com/search?q={value}")
         self.assertNotIn(value, str(error.exception))
 
-    @patch("orchestrator.orchestrate", return_value=InferenceReply("reply"))
+    def test_synthesizer_and_cloud_worker_models_must_be_nonempty_strings(self):
+        for value in ("  ", 123, False):
+            for field in ("synthesizer", "cloud_synthesizer", "cloud_model"):
+                with self.assertRaisesRegex(ValueError, f"orchestrator.{field}"):
+                    validate({"orchestrator": {field: value}})
+            for workers in ({"defaults": {"cloud_model": value}}, {"slots": {"2": {"cloud_model": value}}}):
+                with self.subTest(workers=workers), self.assertRaisesRegex(ValueError, "cloud_model"):
+                    validate({"workers": workers})
+
+    @patch("orchestrator.source_catalog", return_value={})
+    @patch("orchestrator._ask_codex", return_value=plan(answer="Direct response"))
+    @patch("orchestrator.ask_codex")
+    @patch("orchestrator.worker_task")
+    def test_direct_cloud_answer_skips_workers_and_synthesis(self, worker, synthesize, planner, catalog):
+        reply = orchestrate("Public request", model="local", workers=["local"], progress=Mock(),
+                            cloud_model="planner", public_planning=True, cloud_api_key=FAKE_CODEX_KEY)
+        self.assertEqual(reply.text, "Direct response")
+        planner.assert_called_once()
+        worker.assert_not_called()
+        synthesize.assert_not_called()
+
+    @patch("orchestrator.source_catalog", return_value={})
+    @patch("orchestrator._ask_codex", return_value=plan(assignment("Review the topic")))
+    @patch("orchestrator.worker_task", return_value={"worker": "first", "reply": FAKE_CODEX_KEY})
+    @patch("a2a_server.subprocess.run")
+    def test_cloud_synthesis_blocks_credential_in_worker_reply(self, runner, worker, planner, catalog):
+        with self.assertRaisesRegex(RpcError, "possible provider credential") as error:
+            orchestrate("Public request", model="local", workers=["local"], progress=Mock(),
+                        cloud_model="planner", public_planning=True, cloud_api_key=FAKE_CODEX_KEY)
+        self.assertNotIn(FAKE_CODEX_KEY, str(error.exception))
+        worker.assert_called_once()
+        runner.assert_not_called()
+
+    @patch("orchestrator.source_catalog")
+    def test_cloud_synthesis_credential_rejected_before_planning(self, catalog):
+        progress = Mock()
+        with self.assertRaisesRegex(RpcError, "cloud synthesis model") as error:
+            orchestrate("Public request", model="local", workers=["local"], progress=progress,
+                        cloud_model="planner", cloud_synthesis_model=FAKE_CODEX_KEY, public_planning=True,
+                        cloud_api_key=FAKE_CODEX_KEY)
+        self.assertNotIn(FAKE_CODEX_KEY, str(error.exception))
+        catalog.assert_not_called()
+        progress.assert_not_called()
+
+    @patch("orchestrator.source_catalog")
+    def test_cloud_worker_credential_rejected_before_planning(self, catalog):
+        progress = Mock()
+        with self.assertRaisesRegex(RpcError, "cloud worker model") as error:
+            orchestrate("Public request", model="local", workers=["local"], progress=progress,
+                        cloud_model="planner", cloud_workers=[FAKE_CODEX_KEY], public_planning=True,
+                        cloud_api_key=FAKE_CODEX_KEY)
+        self.assertNotIn(FAKE_CODEX_KEY, str(error.exception))
+        catalog.assert_not_called()
+        progress.assert_not_called()
+
+    @patch("orchestrator.source_catalog", return_value={})
+    @patch("orchestrator._ask_codex")
+    @patch("orchestrator.worker_task", return_value={"worker": "worker", "reply": "evidence"})
+    @patch("orchestrator.ask_codex", return_value=InferenceReply("summary"))
     @patch("orchestrator.serve")
-    @patch("orchestrator.load_config", return_value={
-        "orchestrator": {"model": "local", "planner": {"mode": "cloud", "model": "hosted"}},
-    })
-    def test_cloud_planner_wired_to_both_listener_callbacks(self, load, serve, run):
-        with patch("sys.argv", ["orchestrator.py"]), patch.dict("os.environ", {"CODEX_API_KEY": FAKE_CODEX_KEY}):
-            orchestrator_main()
-            self.assertNotIn("CODEX_API_KEY", os.environ)
+    def test_cloud_models_wired_to_both_listener_callbacks(self, serve, synthesize, worker, hosted, catalog):
+        hosted.return_value = plan(assignment("first"), assignment("second"))
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "config.toml"
+            config.write_text("""
+[orchestrator]
+synthesizer = "local"
+cloud_synthesizer = "hosted-summary"
+max_workers = 2
+[orchestrator.planner]
+mode = "cloud"
+model = "hosted"
+[workers.defaults]
+model = "local-worker"
+cloud_model = "hosted-worker"
+[workers.slots."2"]
+model = "local-second"
+cloud_model = "hosted-second"
+""")
+            with patch("sys.argv", ["orchestrator.py", "--config", str(config)]), \
+                    patch.dict(os.environ, {"CODEX_API_KEY": FAKE_CODEX_KEY}):
+                orchestrator_main()
+                self.assertNotIn("CODEX_API_KEY", os.environ)
         _, answer, describe = serve.call_args.args
         options = serve.call_args.kwargs
         self.assertEqual(describe(8766)["capabilities"]["extensions"][0]["uri"], PUBLIC_PLANNING)
@@ -673,11 +988,17 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(RpcError, "unavailable"):
             dispatch("SendMessage", params, answer)
         dispatch("SendMessage", params, answer, public_planning=options["public_planning"])
-        self.assertIs(run.call_args.kwargs["public_planning"], True)
         options["stream"]("public request", Mock(), public_planning=True)
-        self.assertEqual(run.call_args.kwargs["cloud_model"], "hosted")
-        self.assertEqual(run.call_args.kwargs["cloud_api_key"], FAKE_CODEX_KEY)
-        self.assertIs(run.call_args.kwargs["public_planning"], True)
+        self.assertEqual([call.kwargs["model"] for call in hosted.call_args_list], ["hosted"] * 2)
+        self.assertEqual([call.kwargs["api_key"] for call in hosted.call_args_list], [FAKE_CODEX_KEY] * 2)
+        self.assertCountEqual([(call.args[1], call.kwargs["model"], call.kwargs["api_key"])
+                               for call in worker.call_args_list],
+                              [("first", "hosted-worker", FAKE_CODEX_KEY),
+                               ("second", "hosted-second", FAKE_CODEX_KEY)] * 2)
+        self.assertEqual([call.kwargs["model"] for call in synthesize.call_args_list], ["hosted-summary"] * 2)
+        for call in synthesize.call_args_list:
+            self.assertEqual(call.kwargs["hosted_api_key"], FAKE_CODEX_KEY)
+            self.assertEqual(call.kwargs["policy"].role, "synthesizer")
 
     # Check that the planner passes the exact public URL to the worker and carries its diagnostics into the reply.
     @patch("orchestrator.worker_task")

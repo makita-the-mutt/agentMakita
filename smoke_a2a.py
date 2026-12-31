@@ -7,7 +7,8 @@ import socket
 import sys
 
 from a2a_client import A2AClientError, check_local_listener, reply_text, stream_message
-from orchestrator import PORT, REQUEST_TIMEOUT
+from makita_config import add_config_argument, load_config
+from orchestrator import REQUEST_TIMEOUT
 
 
 # Send two arithmetic tasks with known results and no need for external data.
@@ -59,8 +60,11 @@ def check_smoke(events):
 # Verify the loopback listener, send the synthetic request, and report the smoke test result.
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--port", type=int, default=PORT, choices=range(1, 65536), metavar="PORT")
+    add_config_argument(parser)
+    parser.add_argument("--port", type=int, choices=range(1, 65536), metavar="PORT")
     args = parser.parse_args()
+    if args.port is None:
+        args.port = load_config(parser, args)["orchestrator"]["port"]
     try:
         check_local_listener(args.port)
     except A2AClientError:

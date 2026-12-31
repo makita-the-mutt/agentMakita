@@ -1,4 +1,4 @@
-"""Handle Codex hook events for staging checks and change-triggered unit tests."""
+"""Handle Codex hook events for privacy checks and change-triggered unit tests."""
 
 import hashlib
 import json
@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 
-from git_privacy import PUBLIC_PATHS, Rejected, check_worktree
+from git_privacy import PUBLIC_PATHS, Rejected, check_worktree, preflight
 from makita_config import local_environment
 
 
@@ -84,23 +84,28 @@ def check_staging(event):
     return {}
 
 
-# Fingerprint working-tree Python and Rego paths from Git's tracked and non-ignored file list.
+# Track the index and all non-ignored edits, with a separate digest for test triggers.
 def file_snapshot():
-    paths = subprocess.check_output(
-        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
-        cwd=ROOT, stderr=subprocess.DEVNULL, timeout=10, env=local_environment(),
-    )
-    # Include file metadata so edits can be detected without reading the files' contents.
-    digest = hashlib.sha256()
-    for name in sorted(set(paths.split(b"\0"))):
-        if name.endswith((b".py", b".rego")):
-            try:
-                info = (ROOT / os.fsdecode(name)).lstat()
-            except FileNotFoundError:
-                continue
-            digest.update(name + b"\0")
-            digest.update(repr((info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)).encode() + b"\0")
-    return digest.hexdigest()
+    def listed(*args):
+        return subprocess.check_output(
+            ["git", "ls-files", "-z", *args],
+            cwd=ROOT, stderr=subprocess.DEVNULL, timeout=10, env=local_environment(),
+        )
+
+    checkout = hashlib.sha256(listed("--stage"))
+    source = hashlib.sha256()
+    paths = listed("--cached", "--others", "--exclude-standard")
+    for name in sorted(set(paths.split(b"\0")) - {b""}):
+        try:
+            info = (ROOT / os.fsdecode(name)).lstat()
+        except FileNotFoundError:
+            continue
+        metadata = info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+        record = name + b"\0" + repr(metadata).encode() + b"\0"
+        checkout.update(record)
+        if name.endswith((b".py", b".rego", b".toml", b".json", b".sh")):
+            source.update(record)
+    return [checkout.hexdigest(), source.hexdigest()]
 
 
 # Locate the checkout and session's baseline in an owner-only temporary directory.
@@ -166,7 +171,21 @@ def run_hook(event):
     if original_turn and turn_id and original_turn != turn_id:
         return {}
     baseline.unlink(missing_ok=True)
-    return run_tests() if before != file_snapshot() else {}
+    after = file_snapshot()
+    if before == after:
+        return {}
+    try:
+        preflight()
+    except (Rejected, OSError, ValueError) as error:
+        detail = str(error) if isinstance(error, Rejected) else "The local check could not complete."
+        return {"decision": "block", "reason": (
+            f"Git privacy preflight failed. {detail} Review locally and rerun "
+            "python3 -B git_privacy.py preflight. Report unresolved issues without exposing private details."
+        )}
+    result = "Git privacy preflight passed."
+    if not isinstance(before, list) or before[1] != after[1]:
+        result += " " + run_tests()["systemMessage"]
+    return message(result)
 
 
 # Read one hook event from standard input and write one JSON response.

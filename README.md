@@ -8,8 +8,12 @@
 
 agentMakita uses Codex to break a request into subtasks and delegate them to parallel workers over Agent2Agent (A2A). The orchestrator gives each worker a [short-lived, signed identity](#short-lived-worker-identities) that limits it to one task, a deadline, and selected capabilities. Before a worker can fetch public data, [Open Policy Agent (OPA)](#opa-authorization) verifies the identity and checks the URL against your policies. After DNS resolution, OPA repeats those checks and verifies that every destination country is allowed before the broker connects.
 
-- **Public mode (default).** The A2A text client sends the full prompt to hosted Codex for planning. Delegated workers use the same cloud model, and when they return findings, the orchestrator combines them locally in [LM Studio](https://lmstudio.ai/). Even when agents use cloud inference, OPA denies brokered public HTTPS lookups by default. You control which domains, URL paths, and query strings each agent role can access through the [OPA source catalog](#opa-authorization).
-- **Local planning mode (`--local-planning`).** All model inference is strictly local, including planning, worker execution, and final synthesis. Use this mode for private prompts. Public HTTPS lookups still require OPA authorization.
+The orchestrator uses one mode for the whole request. The **planner** can answer directly or assign tasks to **workers**. After delegation, the **synthesizer** combines their replies and explains any gaps. [Choose a model for each role](#model-ids-and-defaults) in your [personal configuration](#set-up-your-personal-configtoml).
+
+- **Cloud (`--cloud`, the text client default for the orchestrator)** uses hosted Codex for all three roles. Send only public prompts.
+- **Local (`--local`)** uses LM Studio for all three roles. Use it for private prompts. Keep sensitive information out of lookup URLs in either mode.
+
+In both modes, the local broker checks public HTTPS lookups against OPA. You control which domains, paths and query strings each agent role can access through the [source catalog](#opa-authorization).
 
 - Use [weighted source selection](#weighted-source-selection) to give workers a preferred order among sources that serve the same purpose.
 - Use the [outbound region lock](#outbound-country-blocking) to block brokered HTTPS requests by destination country. The bundled policy blocks China, North Korea, and Russia using a local GeoIP database.
@@ -24,9 +28,11 @@ agentMakita uses Codex to break a request into subtasks and delegate them to par
 - [Getting started](#getting-started)
   - [Try a public lookup](#try-a-public-lookup)
   - [Dependencies](#dependencies)
-- [Full config.toml example](#full-configtoml-example)
+- [Shared defaults and personal overrides](#shared-defaults-and-personal-overrides)
+  - [Set up your personal config.toml](#set-up-your-personal-configtoml)
   - [Model IDs and defaults](#model-ids-and-defaults)
-  - [Configure the planner](#configure-the-planner)
+  - [If a model is unavailable](#if-a-model-is-unavailable)
+  - [Configure the planner, workers and synthesizer](#configure-the-planner-workers-and-synthesizer)
   - [Set the Codex API key](#set-the-codex-api-key)
 - [Run the agentMakita orchestrator](#run-the-agentmakita-orchestrator)
   - [Start the components individually](#start-the-components-individually)
@@ -54,14 +60,22 @@ The client, orchestrator, workers, broker and OPA run locally. Each worker gets 
 
 ### How the planner checks lookup access
 
-The orchestrator reads the **worker** catalog from local OPA before planning. Hosted Codex receives the public request and available capability names. With `--local-planning`, LM Studio receives the request, the same names and relevant source guidance. Both planners describe each task with `task`, `requires_lookup` and `capabilities`. The planner can also report unsupported parts of the request in `answer`.
+The orchestrator reads the **worker** catalog from local OPA before planning. Hosted Codex receives the public request and available capability names. With `--local`, LM Studio receives the request, the same names and relevant source guidance. Both planners describe each task with `task`, `requires_lookup` and `capabilities`. The planner can also report unsupported parts of the request in `answer`.
 
 ```mermaid
 flowchart TD
-    request{"A2A planning mode?"} -->|Hosted and unavailable| reject["Reject request"]
-    request -->|Local or hosted and enabled| catalog["Read the worker catalog from local OPA"]
-    catalog -->|Hosted| hosted["Hosted Codex<br/>Public request and capability names"]
-    catalog -->|Local| local["LM Studio<br/>Request, names and selected guidance"]
+client["Text client reads the orchestrator Agent Card"] --> mode{"Request mode?"}
+    mode -->|"--cloud (default)"| available{"Cloud advertised?"}
+    available -->|No| reject["Stop before sending the prompt"]
+    available -->|Yes| marked["Send A2A request with cloud metadata"]
+    mode -->|"--local"| plain["Send unmarked A2A request"]
+    marked --> enabled{"Cloud configured and key present?"}
+    enabled -->|No| fail["Reject cloud request"]
+    enabled -->|Yes| catalog["Read the worker catalog from local OPA"]
+    plain --> catalog
+    catalog -->|Cloud| hosted["Cloud planner via hosted Codex<br/>Public prompt and capability names"]
+    catalog -->|Local| local["Local planner via LM Studio<br/>Prompt, names and selected guidance"]
+
     hosted --> plan{"Plan contains tasks?"}
     local --> plan
     plan -->|No| direct["Return the planner's answer"]
@@ -75,15 +89,17 @@ flowchart TD
     valid -->|No| gap["Return limitations and diagnostics"]
     valid -->|Yes| delegate["Prepare supported tasks in parallel"]
     check -->|Yes| delegate
+    delegate -->|Cloud| cw["Cloud worker model per slot"] --> cs["Cloud synthesizer"]
+    delegate -->|Local| lw["Local worker model per slot"] --> ls["Local synthesizer"]
 ```
 
-The text client checks the Agent Card before sending the prompt. It marks hosted requests by default and refuses hosted planning on a local-only listener. Unmarked A2A requests use local planning. An empty or unavailable catalog still permits text tasks. The orchestrator reports which condition it encountered and skips research that needs missing capabilities.
+The mode stays the same through delegation and synthesis. The client refuses cloud requests on a local-only orchestrator before sending the prompt. An unmarked A2A request uses local inference throughout. An empty or unavailable catalog still permits text tasks. The orchestrator reports which condition it encountered and skips research that needs missing capabilities.
 
 Research tasks must name one or two distinct capabilities from the catalog. Text tasks must have an empty list. Both planning attempts share a 180-second deadline. If the revision times out or returns a malformed plan, the orchestrator keeps the supported assignments from the first plan. The broker enforces the two-request limit even when a single capability has multiple sources.
 
 ### How a worker gets its identity
 
-All A2A traffic travels over loopback. The sequence shows one supported assignment. Other assignments run in parallel. The task model is the hosted planner model for public work or the configured local worker model for that slot. The orchestrator runs capability selection before starting the worker process.
+All A2A traffic travels over loopback. The sequence shows one supported assignment. Other assignments run in parallel. The orchestrator selects the slot's cloud or local worker model according to the request mode. It uses that model for capability selection before starting the worker process with the same model.
 
 ```mermaid
 ---
@@ -97,10 +113,12 @@ sequenceDiagram
     participant C as A2A client
     participant O as Orchestrator
     participant P as Local OPA
-    participant M as Task model
+    participant M as Worker model
     participant W as Worker
     participant B as Local broker
+    participant S as Synthesizer
 
+    Note over O,S: Cloud uses hosted Codex for both models. Local uses LM Studio.
     alt Research task
         O->>P: Refresh worker catalog
         P-->>O: Available sources
@@ -136,12 +154,13 @@ sequenceDiagram
         W-->>O: Findings and diagnostics over A2A
         O->>O: Stop worker
     end
-    Note over O,W: After all workers stop
-    O->>O: Combine results and gaps in local LM Studio<br/>Answer only, no lookups
+    Note over O,S: After all assignments finish, keep raw diagnostics local
+    O->>S: Original prompt, tasks, replies and gaps
+    S-->>O: Combined answer without lookups
     O-->>C: Final answer and diagnostics
 ```
 
-Each worker's 180-second budget includes capability selection. The orchestrator skips a research assignment if the signing key is missing, the catalog loses a required capability, or the task model fails to confirm the planned set. Progress explains the reason. A text task gets an empty capability list. The signing key stays with the orchestrator and the JWT stays out of model prompts. Final synthesis uses the original request, worker results and reported gaps. Direct answers skip worker creation and synthesis.
+Each worker's 180-second budget includes capability selection. The orchestrator skips a research assignment if the signing key is missing, the catalog loses a required capability, or the worker model fails to confirm the planned set. Progress explains the reason. A text task gets an empty capability list. The signing key stays with the orchestrator and the JWT stays out of model prompts. Final synthesis uses the original request, worker results and reported gaps. Direct answers skip worker creation and synthesis.
 
 ### How OPA authorizes a lookup
 
@@ -155,8 +174,9 @@ config:
     rankSpacing: 32
 ---
 flowchart TD
-    role{"Which role handles the task?"} -->|Text-only worker or synthesizer| answer["Answer from supplied evidence<br/>No URL field or broker call"]
+    role{"Which role in cloud or local mode?"} -->|Text-only worker or synthesizer| answer["Answer from supplied evidence<br/>No URL field or broker call"]
     role -->|Worker with signed capabilities| worker["Model may propose a public URL"]
+    worker -->|Answer without a URL| done["Return findings to the orchestrator"]
     worker -->|URL proposed| action["Check deadline and record a fresh action ID<br/>At most two attempts per invocation"]
     action -->|Expired or over limit| blocked
     action -->|"JWT, IDs, URL and deadline"| first["1. OPA before DNS<br/>worker_allow<br/>Verify JWT with the configured public key<br/>Check role, IDs, expiry and signed capability<br/>Match HTTPS GET, host, path and query"]
@@ -183,22 +203,24 @@ The worker rejects repeated task submissions and duplicate action IDs in memory.
 | Step | From → To | What happens |
 | --- | --- | --- |
 | 1 | Terminal → Text client | You enter or pipe in a prompt. |
-| 2 | Text client ↔ Orchestrator | The client checks the Agent Card and sends the A2A request. |
-| 3 | Orchestrator ↔ OPA and planner | Read the worker catalog, plan up to `max_workers` assignments and validate each one. The planner can revise once. A direct answer goes to step 8. |
-| 4 | Orchestrator → Workers | Confirm research capabilities with the task model. Sign a one-task identity for each accepted assignment and launch its worker. Report skipped work. |
+| 2 | Text client ↔ Orchestrator | The client checks the Agent Card and marks cloud requests. Local requests omit the marker. |
+| 3 | Orchestrator ↔ OPA and planner | Read the worker catalog, use the selected mode’s planner to plan up to `max_workers` assignments and validate each one. The planner can revise once. A direct answer goes to step 8. |
+| 4 | Orchestrator → Workers | Confirm research capabilities with the worker model. Sign a one-task identity for each accepted assignment and launch its worker. Report skipped work. |
 | 5 | Workers ↔ Codex | Workers with signed capabilities can propose URLs for the local broker. Text-only workers answer from supplied information. |
 | 6 | Workers → Orchestrator | Workers return findings and diagnostics over A2A. The orchestrator stops each worker as it finishes. |
-| 7 | Orchestrator ↔ LM Studio | Combine results and evidence gaps locally with lookups disabled. |
+| 7 | Orchestrator ↔ Synthesizer | The cloud or local synthesizer combines the prompt, worker results and gaps. Lookups are disabled. |
 | 8 | Orchestrator → Text client → Terminal | The default client streams progress, including replanning, capability selections, skipped tasks and findings. The final response carries the answer and diagnostics. |
 
 | Other path | From → To | What happens |
 | --- | --- | --- |
-| Standalone A2A | Text client ↔ Standalone agent ↔ Codex | A standalone listener runs the request directly. |
-| One-off | Terminal ↔ One-off launcher ↔ Codex | The launcher runs a single task and exits. |
+| Standalone A2A | Text client ↔ Standalone agent ↔ Codex | The standalone listener uses one local model without delegation. |
+| One-off | Terminal ↔ One-off launcher ↔ Codex | The launcher uses one local model and exits. |
 | Local inference | Codex ↔ [LM Studio](https://lmstudio.ai/) | Codex calls the configured local model. |
-| Public planning and delegation | Orchestrator and workers ↔ hosted Codex | The text client selects hosted planning and worker inference by default. |
+| Cloud inference | Codex ↔ OpenAI | The orchestrator and worker processes run locally. The planner, workers and synthesizer use hosted models. |
 
 ## Getting started
+
+**You can skip creating `~/.config/agentmakita/config.toml`.** The repository ships with [shared defaults](#shared-defaults-and-personal-overrides) for both cloud and local runs. Create a personal file only to change a setting.
 
 agentMakita was built and tested on Windows with Windows Subsystem for Linux (WSL). Run the setup commands in the WSL shell. On native Linux or macOS, use the dependency links below for manual setup where needed. Those platforms have not been tested end to end.
 
@@ -211,17 +233,17 @@ agentMakita was built and tested on Windows with Windows Subsystem for Linux (WS
 
    Run `bash install_dependencies.sh --check` to check dependencies without installing. This mode checks model availability through the running local API. In interactive mode the script can also ask to inspect the local model library, which may start LM Studio. Automatic system packages use APT on Ubuntu or Debian and may require `sudo`. If APT reports stale or missing package metadata, refresh it with `sudo apt update` and rerun. Codex and llmster use their official installers, which may update your user shell profile. To reuse Windows LM Studio from WSL, make `lms.exe` available via `PATH` or set `LM_STUDIO_CLI` to its executable path. The installer can also detect a running Windows LM Studio server through its local API.
 
-2. [Download and load a model in LM Studio](#prepare-the-lm-studio-model). agentMakita defaults to `openai/gpt-oss-20b`. If you choose a different model, set its ID in your [saved configuration](#full-configtoml-example).
+2. [Download and load a model in LM Studio](#prepare-the-lm-studio-model). The bundled local model for all three roles is `openai/gpt-oss-20b`. To change any role, [set up your personal config.toml](#set-up-your-personal-configtoml).
 
-3. From the repository root, run the [restart script](restart_makita.sh) if your Linux or WSL environment has a systemd user manager and access to `lms` or `lms.exe`. It starts stopped components and asks for confirmation before restarting running ones. It manages the LM Studio API on port `1234`, OPA on `8181`, the orchestrator on `8766`, and the standalone listener on `8765`.
+3. From the repository root, run the [restart script](restart_makita.sh) if your Linux or WSL environment has a systemd user manager and access to `lms` or `lms.exe`. It starts stopped components and asks for confirmation before restarting running ones. With the shared defaults it manages the LM Studio API on port `1234`, OPA on `8181`, the orchestrator on `8766`, and the standalone listener on `8765`.
 
    ```bash
    ./restart_makita.sh
    ```
 
-   The default launch prompts for an OpenAI API key and runs the orchestrator in the foreground. For a key-free background launch, use `./restart_makita.sh --local-planning` and pass `--local-planning` to the text client. If you prefer manual foreground processes or lack a systemd user manager, [start the components individually](#start-the-components-individually). See [Restart agentMakita](#restart-agentmakita) for custom ports and existing services.
+   The default launch prompts for an OpenAI API key and runs the orchestrator in the foreground. For a key-free background launch, use `./restart_makita.sh --local` and pass `--local` to the text client. If you prefer manual foreground processes or lack a systemd user manager, [start the components individually](#start-the-components-individually). See [Restart agentMakita](#restart-agentmakita) for custom ports and existing services.
 
-4. From a second terminal, send a public test prompt to the orchestrator.
+4. From a second terminal, send a public test prompt to the orchestrator. Add `--local` if you chose the background launch.
 
    ```bash
    python3 -B send_a2a.py 'Summarize the benefits of keeping a checklist.'
@@ -234,13 +256,13 @@ agentMakita was built and tested on Windows with Windows Subsystem for Linux (WS
 After setting up GeoIP, send a public request from a second terminal. The default client and launcher use port `8766`.
 
 ```bash
-python3 -B send_a2a.py 'What is the current weather in Seattle, Washington?'
+python3 -B send_a2a.py --cloud 'What is the current weather in Seattle, Washington?'
 ```
 
-To plan and run workers locally on the same orchestrator, add the flag to the request.
+To run the same request with local inference, select `--local`.
 
 ```bash
-python3 -B send_a2a.py --local-planning 'What is the current weather in Seattle, Washington?'
+python3 -B send_a2a.py --local 'What is the current weather in Seattle, Washington?'
 ```
 
 If you set `MAKITA_PORT` for the restart script, use that value with `--port`. Public HTTPS lookups in both modes require OPA approval.
@@ -251,7 +273,7 @@ If you set `MAKITA_PORT` for the restart script, use that value with `--port`. P
 | --- | --- |
 | Python 3.11+ with SSL and `tomllib` | The CLI, orchestrator, A2A client and listeners, broker, and tests. A2A uses the Python standard library. [Python downloads](https://www.python.org/downloads/) |
 | `PyJWT[crypto]>=2` | Signs and verifies delegated worker identities. The installer offers `python3-jwt` and `python3-cryptography` for system Python or the PyJWT crypto extra in a virtual environment. |
-| Codex CLI | Local inference through `codex exec`. The standalone CLI installation is sufficient for this workflow. [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) |
+| Codex CLI | Cloud and local inference through `codex exec`. The standalone CLI installation is sufficient for this workflow. [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) |
 | LM Studio desktop or the headless llmster runtime | The local Responses API at `127.0.0.1:1234`. Use a downloaded model that supports structured JSON through that API. agentMakita defaults to `openai/gpt-oss-20b`. Choose a model that fits your hardware and storage. [Codex integration](https://lmstudio.ai/docs/integrations/codex) · [Headless setup](https://lmstudio.ai/docs/developer/core/headless) |
 | Open Policy Agent 1.x | Evaluates the bundled Rego policies for source selection and authorizing brokered requests. It listens on `127.0.0.1:8181` by default. [OPA installation](https://www.openpolicyagent.org/docs#running-opa) |
 | `maxminddb` and a Country MMDB file | Local GeoIP destination-country lookups for the OPA policy. Install `maxminddb` in the Python environment you use to run agentMakita. The installer can use the APT package for system Python or pip in an active virtual environment. It offers DB-IP Country Lite, distributed under CC BY 4.0. [Manual GeoIP setup](#set-up-geoip-destination-lookups) · [IP geolocation by DB-IP](https://db-ip.com/) |
@@ -261,25 +283,113 @@ If you set `MAKITA_PORT` for the restart script, use that value with `--port`. P
 | systemd user manager, `lms` or `lms.exe`, curl, and GNU coreutils | Optional background service and restart workflow. The restart script uses `systemctl`, `systemd-run`, `journalctl`, and `timeout`. Use the foreground commands if the systemd user manager is unavailable. |
 | Windows PowerShell (`powershell.exe`) via WSL interop, Windows .NET Framework `System.Device`, and Windows Location services | Optional one-off device location. These come from the Windows host. The installer checks for PowerShell on `PATH`. [Device location](#device-location) |
 
-## Full `config.toml` example
+## Shared defaults and personal overrides
 
-agentMakita reads `~/.config/agentmakita/config.toml` by default. Copy [config.example.toml](config.example.toml) to get started, or pass `--config PATH` to use another file.
+[model_defaults.toml](model_defaults.toml) ships with the repository. It sets the cloud and local models, the planner mode, the worker limit, and the ports for the orchestrator, standalone listener and OPA. Leave this file in place. Without a personal file, agentMakita reads these settings directly and creates no personal file. You still need the dependencies and access to the selected models.
+
+To check the configuration from the repository root without starting a service or contacting a model provider, run the following commands.
+
+```bash
+python3 -B makita_config.py
+python3 -B makita_config.py --ports
+```
+
+With the shared defaults, the second command prints `8766 8765 8181` in orchestrator, standalone and OPA order.
+
+### Set up your personal `config.toml`
+
+Skip this section if the defaults work for you. Otherwise, create `~/.config/agentmakita/config.toml` with only the fields you want to change. For example, this complete personal file limits the orchestrator to three workers and keeps all shared ports, modes and model IDs.
+
+```toml
+[orchestrator]
+max_workers = 3
+```
+
+agentMakita reads the shared defaults first, then applies your settings field by field, including inside nested tables. Omitted settings continue to follow updates to the shared defaults. Explicit command-line options such as `--max-workers` take precedence for that run. See [Model IDs and defaults](#model-ids-and-defaults) for model overrides and the `MAKITA_LOCAL_MODEL` fallback.
+
+To start with the [commented template](config.example.toml) instead, follow these steps.
+
+1. From the repository root, create a private copy. This keeps any existing file intact.
+
+   ```bash
+   (
+     umask 077
+     dir="$HOME/.config/agentmakita"
+     mkdir -p "$dir"
+     if [ ! -e "$dir/config.toml" ]; then
+       cp config.example.toml "$dir/config.toml"
+     fi
+   )
+   ```
+
+2. Open `~/.config/agentmakita/config.toml` in your editor. Uncomment only the settings you want to override, including their table headings if commented. Replace model placeholders with real IDs. Edit existing tables in place. Keep API keys out of this file.
+
+   For example, to use the cloud planner's current model for cloud workers too, edit the existing worker table.
+
+   ```toml
+   [workers.defaults]
+   cloud_model = "gpt-6.3-astra"
+   ```
+
+   With no other overrides, the cloud planner stays on Astra and the cloud synthesizer stays on Sol. Local models are unchanged. Comment out the line to inherit the shared worker default again.
+
+3. Check the personal file explicitly from the repository root. This command reports a missing file or invalid setting.
+
+   ```bash
+   python3 -B makita_config.py --config "$HOME/.config/agentmakita/config.toml"
+   ```
+
+4. [Restart the affected listener](#restart-individual-listeners) to pick up the settings. A one-off command reads its settings each time. To use a different file, start the listener with `python3 -B orchestrator.py --config PATH`. This replaces the personal file for that process. Pass the same option to the client if it needs a custom port. The client cannot change a running listener’s models.
+
+To return to the shared defaults, comment out the overrides or move the personal file out of the way and restart affected listeners. Existing personal settings remain active until you do this. An explicit `--config PATH` must exist and still inherits the shared defaults.
+
+Use the tables below in your personal file. The `[cloud]` and `[local]` model tables belong only in `model_defaults.toml`.
 
 | Table | Settings |
 | --- | --- |
 | `[a2a]` | `opa_port` sets the loopback OPA port for all agentMakita entry points. The default is `8181`. |
-| `[orchestrator]` | `port` defaults to `8766`, `max_workers` defaults to `5`, and `model` selects the local synthesis model and the default local planner model. |
-| `[orchestrator.planner]` | Hosted planning and delegated workers default to `gpt-6.3-astra`. Set `mode = "cloud"` with `model` to choose another hosted model. A local-mode or legacy model-only table configures a local-only listener. |
-| `[workers.defaults]` | `model` selects the default local worker model. |
-| `[workers.slots."2"]` | `model` overrides the model for the second local worker slot. Use any positive slot number within `max_workers`. |
+| `[orchestrator]` | `port` defaults to `8766` and `max_workers` defaults to `5`. Use `synthesizer` for local synthesis and `cloud_synthesizer` for hosted synthesis. |
+| `[orchestrator.planner]` | Set `mode = "cloud"` with `model` to choose a hosted planner. A local-mode or legacy model-only table configures a local-only listener. |
+| `[workers.defaults]` | `model` selects the default local worker model. `cloud_model` selects the default hosted worker model. |
+| `[workers.slots."2"]` | Override `model` for local requests or `cloud_model` for cloud requests in the second slot. Use any positive slot number within `max_workers`. |
 | `[standalone.default]` | `port` defaults to `8765`. Set `model` to choose the standalone model. Use `--agent NAME` to select another `[standalone.NAME]` table. |
 | `[one_off]` | `model` selects the model for `run_agent.py`. |
 
+The shared `mode = "local"` entries under `[orchestrator]`, `[workers.defaults]` and `[standalone.default]` describe the local backends. Leave them set to `local`. The `[orchestrator.planner]` mode controls whether the listener accepts cloud requests. Its default is `cloud`, which also permits `--local` requests.
+
+Older files may contain `[a2a]` settings named `access_mode`, `web_search` or `shell_network_domains`. agentMakita ignores these fields. [OPA policy](policies/makita.rego) controls lookup permissions.
+
 ### Model IDs and defaults
 
-For local inference, use the exact model ID reported by LM Studio. An explicit `--model` takes precedence over the entry point's configured base model. The orchestrator also accepts `--worker-model MODEL` for the default local worker model and `--worker SLOT:MODEL` for individual slots. An unset base model falls back to `MAKITA_LOCAL_MODEL` and then `openai/gpt-oss-20b`.
+Each row shows the default ID in [model_defaults.toml](model_defaults.toml) and the matching setting in your personal file.
 
-### Configure the planner
+| Mode | Role | Shared ID | Personal override |
+| --- | --- | --- | --- |
+| Cloud | Planner | `gpt-6.3-astra` | `[orchestrator.planner]` with `mode = "cloud"` and `model` |
+| Cloud | Worker | `gpt-6-luna` | `[workers.defaults] cloud_model` |
+| Cloud | Synthesizer | `gpt-6.2-sol` | `[orchestrator] cloud_synthesizer` |
+| Local | Planner | `openai/gpt-oss-20b` | `[orchestrator.planner]` with `mode = "local"` and `model` (local-only listener) |
+| Local | Worker | `openai/gpt-oss-20b` | `[workers.defaults] model` |
+| Local | Synthesizer | `openai/gpt-oss-20b` | `[orchestrator] synthesizer` |
+
+- **Planner** — The listener has one optional `[orchestrator.planner]` table. A cloud-capable listener also accepts `--local` requests. Setting `mode = "local"` restricts the listener to local requests. For a different local planner on a cloud-capable listener, change `[local] planner` in the shared file if no local synthesis override is set.
+- **Local synthesis** — `--synthesizer MODEL` takes precedence over `[orchestrator] synthesizer`. Either override also supplies the local planner unless an explicit local planner model is set.
+- **Workers** — A slot override takes precedence over the worker default for its mode. For local workers the order is `--worker SLOT:MODEL`, saved slot, `--worker-model MODEL`, then `[workers.defaults] model`.
+- **Fallbacks** — Unset local models use `MAKITA_LOCAL_MODEL` if set, then the matching role under `[local]`. Standalone and one-off commands use their own `--model` or saved `model` first, then the local synthesizer default. The dependency check uses the environment variable or `[local] synthesizer` directly.
+
+Existing orchestrator configurations can still use `model` and `cloud_model`. The new names take precedence when both are present. The orchestrator accepts `--model` as an alias for `--synthesizer`. Standalone agents and one-off tasks continue to use `--model`.
+
+### If a model is unavailable
+
+When Codex reports a missing, unloaded or inaccessible model, agentMakita identifies the mode, role and model ID and points to the relevant setting. Check the diagnostics even if you received an answer. A worker can fail while other workers still return results.
+
+1. Check the ID with the provider. For **local** inference, [start LM Studio](#start-the-lm-studio-api), load the model and run `curl --noproxy '*' -fsS http://127.0.0.1:1234/v1/models`. For **cloud** inference, check which models the project associated with the listener's `CODEX_API_KEY` can use.
+2. To switch models, [edit your personal config](#set-up-your-personal-configtoml) or the listener's explicit `--config` file. Use the [setting for the affected role](#model-ids-and-defaults). For example, if cloud worker 2 failed, check `[workers.slots."2"] cloud_model` before changing `[workers.defaults] cloud_model`. Check launch flags and `MAKITA_LOCAL_MODEL` if a local model ID differs from what you expected.
+3. [Restart the affected listener](#restart-individual-listeners) and retry. For a one-off command, change `[one_off] model` or pass `--model ID` and rerun it.
+
+Availability is checked when a role runs. A direct planner answer does not test the workers or synthesizer. A connection or authentication error alone does not establish whether a model is available.
+
+### Configure the planner, workers and synthesizer
 
 To run a local-only listener with a separate local planner, add this table to `~/.config/agentmakita/config.toml` and substitute the exact model ID served by LM Studio.
 
@@ -289,21 +399,33 @@ mode = "local"
 model = "<LM Studio model ID>"
 ```
 
-For Astra via hosted Codex, use the following settings. The model must be available to your Codex account. [Codex CLI example using Astra](https://developers.openai.com/cookbook/examples/codex/reporting_parity/readme)
+The following example sets all three cloud models for this listener. Choose model IDs available to your Codex account. If a table already exists, edit its settings in place.
 
 ```toml
+[orchestrator]
+cloud_synthesizer = "gpt-6.2-sol"
+
 [orchestrator.planner]
 mode = "cloud"
 model = "gpt-6.3-astra"
+
+[workers.defaults]
+cloud_model = "gpt-6-luna"
+
+# Optionally use a different model for the second assignment.
+# [workers.slots."2"]
+# cloud_model = "<second hosted worker model ID>"
 ```
 
-Restart the orchestrator after saving either configuration. Local planning requires no API key.
+For each cloud assignment, the orchestrator checks the slot's `cloud_model` first, then `[workers.defaults] cloud_model`, then `[cloud] worker` in `model_defaults.toml`. For cloud synthesis, `[orchestrator] cloud_synthesizer` overrides `[cloud] synthesizer`. Local requests ignore these settings.
+
+Restart the orchestrator after saving either configuration. Local mode requires no API key.
 
 ### Set the Codex API key
 
 Create a key in your OpenAI project. If you previously pasted a key into chat, committed it, or otherwise shared it, revoke it immediately and create a replacement. [OpenAI API keys](https://platform.openai.com/api-keys) · [API key safety](https://help.openai.com/en/articles/5112595-best-practices-for-api-key-safety)
 
-For hosted planning, open two terminals in the repository root on WSL or Linux with a systemd user manager.
+For cloud mode, open two terminals in the repository root on WSL or Linux with a systemd user manager.
 
 **Terminal 1 — Start the orchestrator and supply the API key**
 
@@ -315,7 +437,7 @@ The script checks `CODEX_API_KEY` first, then `OPENAI_API_KEY`. If either contai
 
 After obtaining the key, the script checks LM Studio, OPA, and both agentMakita listeners and asks before restarting running components. If this checkout’s orchestrator already owns port `8766`, confirming the restart replaces it on the same port. This works for a foreground run and for the agentMakita user service. Leave Terminal 1 open while using the foreground orchestrator.
 
-On every launch, the script prepares or validates the orchestrator’s worker signing key and checks that OPA trusts it. It can [upgrade the original transient OPA service](#start-opa) after confirmation. The signing key is separate from the OpenAI API key and is also required for worker lookups in local planning mode.
+On every launch, the script prepares or validates the orchestrator’s worker signing key and checks that OPA trusts it. It can [upgrade the original transient OPA service](#start-opa) after confirmation. The signing key is separate from the OpenAI API key and is also required for worker lookups in local mode.
 
 **Terminal 2 — Send a public request**
 
@@ -323,11 +445,11 @@ On every launch, the script prepares or validates the orchestrator’s worker si
 python3 -B send_a2a.py 'Summarize the benefits of keeping a checklist.'
 ```
 
-If you set `MAKITA_PORT` for the restart script, pass that same port to `send_a2a.py --port`. Pass `--local-planning` to the client to keep planning and worker inference local for an individual request. The orchestrator reads the key at startup in Terminal 1.
+If you set `MAKITA_PORT` for the restart script, pass that same port to `send_a2a.py --port`. Pass `--local` to the client to keep planning, worker inference and synthesis local for an individual request. The orchestrator reads the key at startup in Terminal 1.
 
 **If you see `Cloud planning requires CODEX_API_KEY in the orchestrator environment.`**
 
-The listener you reached started without a key. Check that the client port matches the foreground orchestrator. Restart that orchestrator with the key, or pass `--local-planning` to the client for a key-free request.
+The listener you reached started without a key. Check that the client port matches the foreground orchestrator. Restart that orchestrator with the key, or pass `--local` to the client for a key-free request.
 
 #### Manual foreground launch
 
@@ -345,7 +467,7 @@ For a manual foreground launch, start LM Studio and OPA first, then run this Bas
 
 The subshell keeps the key out of shell history and limits the variable to this launch. Repeat the block when you restart the manual cloud orchestrator. Keep the key out of TOML, `.env` files, shell profiles, command arguments, Git, prompts, and A2A messages.
 
-The orchestrator removes `CODEX_API_KEY` from its inherited environment at startup and passes it in the environment to hosted planner invocations and authenticated public worker processes. Each public worker removes the key from its environment before serving requests and supplies it only to its hosted Codex invocations. Checks reject recognizable provider credentials in cloud requests and brokered lookup URLs. Pattern checks can miss encoded or unfamiliar secrets, so use `--local-planning` whenever the request may contain private data.
+The orchestrator removes `CODEX_API_KEY` from its inherited environment at startup and passes it in the environment to hosted planning and synthesis calls and authenticated cloud worker processes. Each cloud worker removes the key from its environment before serving requests and supplies it only to its hosted Codex invocations. Checks reject recognizable provider credentials in cloud requests and brokered lookup URLs. Pattern checks can miss encoded or unfamiliar secrets, so use `--local` whenever the request may contain private data.
 
 For a manual launch on the default port, you can omit `--port` from the client command.
 
@@ -355,7 +477,7 @@ python3 -B send_a2a.py 'Summarize the benefits of keeping a checklist.'
 
 If the foreground launch reports `Address already in use`, another process owns the orchestrator port. If an agentMakita listener is already serving cloud planning, try the client command above. If you need a separate instance, add `--port 8767` to both the `orchestrator.py` launch and the `send_a2a.py` command.
 
-The client selects hosted planning by default. Use `--local-planning` for sensitive or unreviewed text. The hosted planner receives the public prompt and worker capability names. A revision also includes the previous plan and validation errors. Hosted workers receive their task, selected public source descriptions and brokered results for that task. Keep source catalog entries suitable for public use. The orchestrator combines worker replies locally. The cloud planner can answer directly when the request skips delegation. Public HTTPS lookups still require OPA authorization. On the A2A wire the client requests hosted planning with `"metadata": {"urn:agentmakita:public-planning": true}` and omits that field for local planning. Existing custom clients that omit the field continue to plan locally.
+The text client defaults to `--cloud` for the orchestrator. Use `--local` for sensitive or unreviewed text. The hosted planner receives the public prompt and worker capability names. A revision also includes the previous plan and validation errors. Hosted workers receive their task, selected public source descriptions and brokered results for that task. Keep source catalog entries suitable for public use. The cloud synthesizer receives the public prompt, assigned tasks, worker replies and evidence gaps. The orchestrator keeps raw worker errors and diagnostics local and sends a generic notice for failed workers. The cloud planner can answer directly when the request skips delegation. Public HTTPS lookups still require OPA authorization.
 
 ## Run the agentMakita orchestrator
 
@@ -412,7 +534,7 @@ On Linux with a systemd user manager, you can start a local-only orchestrator in
 ```bash
 cd ~/dev/agentMakita
 systemd-run --user --unit=agentmakita-orchestrator --property=Restart=on-failure --property=RestartSec=3s \
-  --setenv="PATH=$PATH" "$(command -v python3)" -B "$PWD/orchestrator.py" --local-planning
+  --setenv="PATH=$PATH" "$(command -v python3)" -B "$PWD/orchestrator.py" --local
 systemctl --user status agentmakita-orchestrator.service
 ```
 
@@ -432,11 +554,11 @@ The script starts the LM Studio API on port `1234` using `lms.exe` or `lms`, res
 
 When a required agentMakita user unit is missing, the script creates a transient unit. On Linux and WSL it uses `ss` and `/proc` to identify existing listeners on the selected ports. If the port belongs to another application or checkout, the script exits before restarting any components.
 
-The restart terminal streams command stdout and stderr, LM Studio server logs, and journal entries for the OPA and agentMakita user services. In public-planning mode, it also shows the foreground orchestrator’s stdout and stderr as requests run. With `--local-planning`, the script returns once startup finishes. To keep watching the background services, run `journalctl --follow --user-unit=agentmakita-opa.service --user-unit=agentmakita-orchestrator.service --user-unit=agentmakita.service`. Substitute your OPA unit name if you set `OPA_UNIT`. For LM Studio, use `lms log stream --source server`.
+The restart terminal streams command stdout and stderr, LM Studio server logs, and journal entries for the OPA and agentMakita user services. In cloud mode, it also shows the foreground orchestrator’s stdout and stderr as requests run. With `--local`, the script returns once startup finishes. To keep watching the background services, run `journalctl --follow --user-unit=agentmakita-opa.service --user-unit=agentmakita-orchestrator.service --user-unit=agentmakita.service`. Substitute your OPA unit name if you set `OPA_UNIT`. For LM Studio, use `lms log stream --source server`.
 
-The script checks OPA on port `8181`, the orchestrator on `8766`, and the standalone listener on `8765`. Set `OPA_PORT`, `MAKITA_PORT`, or `MAKITA_STANDALONE_PORT` to match a custom setup. By default, the script manages OPA as `agentmakita-opa.service` and starts it with the repository policies if the unit is absent. Set `OPA_UNIT` if you already run OPA under a different systemd user unit. If OPA is running in a terminal, stop that instance before running the script. Set `LM_STUDIO_CLI` to select a specific CLI executable, or run `./restart_makita.sh --help` for the list of overrides.
+The restart script reads the same shared defaults and optional personal overrides as the listeners. `OPA_PORT`, `MAKITA_PORT` and `MAKITA_STANDALONE_PORT` override the configured ports for that launch. If you manage OPA or a listener separately, make sure its startup command uses the matching port. By default, the script manages OPA as `agentmakita-opa.service` and starts it with the repository policies if the unit is absent. Set `OPA_UNIT` if you already run OPA under a different systemd user unit. If OPA is running in a terminal, stop that instance before running the script. Set `LM_STUDIO_CLI` to select a specific CLI executable, or run `./restart_makita.sh --help` for the list of overrides.
 
-The default foreground launch uses port `8766`. The existing `./restart_makita.sh --public-planning` command still selects port `8767`. Use `./restart_makita.sh --local-planning` to manage the background orchestrator service without a key prompt. See [Set the Codex API key](#set-the-codex-api-key) for the key prompt and client command.
+The default foreground launch, `./restart_makita.sh --cloud`, uses port `8766`. To use port `8767`, run `MAKITA_PORT=8767 ./restart_makita.sh --cloud` and pass `--port 8767` to the client. Use `./restart_makita.sh --local` to manage the background orchestrator service without a key prompt. See [Set the Codex API key](#set-the-codex-api-key) for the key prompt and client command.
 
 #### Restart individual listeners
 
@@ -459,11 +581,13 @@ If you run a standalone listener, press `Ctrl+C` in its terminal and relaunch it
 
 A2A listeners bind to `127.0.0.1` and accept connections from local processes without credentials. For a custom [A2A 1.0 JSON-RPC](https://a2a-protocol.org/v1.0.0/specification/#9-json-rpc-protocol-binding) client, read the Agent Card at `http://127.0.0.1:8766/.well-known/agent-card.json`. Use `SendMessage` for a direct response or `SendStreamingMessage` for orchestrator progress and a final answer. The orchestrator handles one user request at a time.
 
-To run the standalone agent, start `python3 -B a2a_server.py` and send a prompt with `python3 -B send_a2a.py --port 8765 "Summarize this task."` It uses `SendMessage`.
+The text client accepts either `--cloud` or `--local`. For compatibility, the cloud request still carries `"metadata": {"urn:agentmakita:public-planning": true}`. A custom A2A client that omits this field uses local models for all roles.
+
+To run the standalone agent, start `python3 -B a2a_server.py` and send a prompt with `python3 -B send_a2a.py --port 8765 "Summarize this task."` It uses `SendMessage` with one local model. The client detects the standalone Agent Card and defaults to local inference there. Explicit `--cloud` requests are rejected.
 
 ## Run a one-off task
 
-Run directly from the repository with LM Studio and OPA on their local ports. The one-off command exits after answering and uses the `standalone` policy role.
+Run directly from the repository with LM Studio and OPA on their local ports. The one-off command runs one local model, exits after answering and uses the `standalone` policy role.
 
 ```bash
 python3 -B run_agent.py 'Fetch https://api.weather.gov/points/47.6062,-122.3321 and cite the source.'
@@ -491,7 +615,7 @@ For example, run `python3 -B run_agent.py 'Tell me the current weather in Seattl
 
 ## Permissions and sensitive data
 
-Keep credentials, private logs, personal data, and confidential material out of lookup URLs and cloud planning requests. Progress can show task text and findings in your terminal. agentMakita runs Codex with shell access, built-in web search, MCP, and other direct tools disabled. Use local inference for private tasks.
+Keep credentials, private logs, personal data, and confidential material out of lookup URLs and cloud requests. Progress can show task text and findings in your terminal. agentMakita runs Codex with shell access, built-in web search, MCP, and other direct tools disabled. Use local inference for private tasks.
 
 ### OPA authorization
 
@@ -512,7 +636,7 @@ OPA denies brokered requests by default. The current source catalog grants the f
 
 For example, when you run `python3 -B send_a2a.py 'What is the price of Amazon stock?'`, a worker can request either listed AMZN API URL. The public webpages `www.cnbc.com/quotes/AMZN` and `finance.yahoo.com/quote/AMZN/` fail the source check because their hosts and paths have no matching entry. Even an approved API URL must pass the destination-country check before the broker fetches the quote.
 
-All public HTTPS lookups go through agentMakita’s OPA broker. The A2A client sends the prompt and the planner assigns lookups to workers. A worker with signed lookup capabilities, standalone listener or one-off invocation can propose up to two distinct URLs. Text-only workers and the local synthesizer receive an answer-only schema. An unexpected URL field from either role is ignored. For workers the broker requires an explicit Boolean `true` from `POST /v1/data/makita/worker_allow` before resolving the hostname and from `POST /v1/data/makita/worker_allow_destinations` before connecting. Other roles use `allow` and `allow_destinations` on the same loopback listener. A denial, malformed response, timeout, or unavailable OPA blocks the fetch. Text-only answers can still run because they make no brokered requests. Use `--opa-port PORT` or `[a2a].opa_port` if OPA uses a different loopback port.
+All public HTTPS lookups go through agentMakita’s OPA broker. The A2A client sends the prompt and the planner assigns lookups to workers. A worker with signed lookup capabilities, standalone listener or one-off invocation can propose up to two distinct URLs. Text-only workers and the synthesizer receive an answer-only schema. An unexpected URL field from either role is ignored. For workers the broker requires an explicit Boolean `true` from `POST /v1/data/makita/worker_allow` before resolving the hostname and from `POST /v1/data/makita/worker_allow_destinations` before connecting. Other roles use `allow` and `allow_destinations` on the same loopback listener. A denial, malformed response, timeout, or unavailable OPA blocks the fetch. Text-only answers can still run because they make no brokered requests. Use `--opa-port PORT` or `[a2a].opa_port` if OPA uses a different loopback port.
 
 OPA receives `run_id`, `invocation_id`, `action_id`, `role` (`worker` or `standalone`), `tool`, `method` (`GET`), `resource` (`scheme`, `host`, `path`, and `query` when present), and `expires_at_ns`. Plain URLs use `fetch_public_url`. URLs with query strings use `fetch_public_url_with_query`. agentMakita shares a run ID across stages of a request, generates a fresh action ID for each attempted lookup, and reports the ID and outcome in diagnostics. The listener and OPA endpoint assume trusted local operators.
 
@@ -532,7 +656,7 @@ Under `makita_sources`, give each source a unique ID and set its lowercase `host
 
 For a source that requires a query string, set an anchored `query_pattern` that matches the entire URL-encoded query and include the query in `path_template`. OPA matches `path_pattern` against the path and `query_pattern` against the string after `?` in its original parameter order. A source without `query_pattern` permits plain paths only.
 
-OPA groups sources by capability and sorts them by weight for the requested role. [Both planners](#how-the-planner-checks-lookup-access) see the full list of worker capability names. Only the local planner receives selected source descriptions. For each research assignment, the task model independently chooses the minimum set of capabilities, including any prerequisites. The orchestrator signs only a matching set. The worker receives guidance for its signed capabilities. Standalone and one-off requests select guidance from the `standalone` catalog. OPA authorizes every URL independently of source ranking.
+OPA groups sources by capability and sorts them by weight for the requested role. [Both planners](#how-the-planner-checks-lookup-access) see the full list of worker capability names. Only the local planner receives selected source descriptions. For each research assignment, the worker model independently chooses the minimum set of capabilities, including any prerequisites. The orchestrator signs only a matching set. The worker receives guidance for its signed capabilities. Standalone and one-off requests select guidance from the `standalone` catalog. OPA authorizes every URL independently of source ranking.
 
 For a lookup that uses two capabilities, try a weather request with a public place name.
 
@@ -638,6 +762,18 @@ python3 -B git_privacy.py install
 
 The installer copies the guard into Git's local hooks directory. It refuses to overwrite a different hook or install alongside a custom hook path. When updating the guard, review any existing hooks before replacing them with the new version. Keep these hooks enabled in every clone that can push.
 
+Run the offline preflight after edits, even before staging anything. [AGENTS.md](AGENTS.md) directs Codex to run it before finishing an edit, including when the optional development hooks are disabled.
+
+```bash
+python3 -B git_privacy.py preflight
+```
+
+The check scans unstaged edits, new non-ignored files, the full Git index and the Git author and committer identities. It also verifies that `pre-commit`, `commit-msg` and `pre-push` are executable copies of the current [git_privacy.py](git_privacy.py). It leaves files, hooks and staging unchanged.
+
+- **Unlisted path** — Review new files locally with `git status --short --untracked-files=all`. Keep private files out of Git. Add only individually reviewed public paths to `PUBLIC_PATHS`.
+- **Missing hook** — Run `python3 -B git_privacy.py install` after reviewing the guard.
+- **Different hook** — Updating the allowlist in the checkout leaves the installed copies unchanged. Compare each copy in Git's hooks directory with the previous trusted guard locally. Preserve customized hooks. Once you have reviewed the changes, replace only confirmed old copies with the reviewed guard, keep them executable and rerun the preflight.
+
 The commit hook scans the index, including previously tracked and force-staged files. The commit message hook checks the message, and the push hook scans every commit reachable from each outgoing branch, including older snapshots and author and committer metadata. These checks run offline and report rule names without showing matched values. The allowed paths are listed in [git_privacy.py](git_privacy.py). Review a new path before adding it to the list.
 
 Before staging, review the files locally for personal or confidential material and scan them with `python3 -B git_privacy.py files README.md`, substituting the exact paths you intend to stage. Git writes content into its local object database as soon as you stage it. Stage files by explicit path, then review the exact staged diff, commit message, and destination before pushing. In a trusted terminal using local inference, run `git diff --cached --no-ext-diff --no-textconv`, `python3 -B git_privacy.py index`, and `python3 -B git_privacy.py history`. Automated patterns can miss confidential prose, identifiers, and encoded or unfamiliar secrets. Keep all such material outside the checkout. Git hooks run on this clone and can be bypassed by other clients. Use GitHub's repository push protection if it is available for the repository. [GitHub push protection](https://docs.github.com/en/code-security/concepts/secret-security/push-protection)
@@ -707,8 +843,8 @@ The annotated listing below documents [codex-hooks.example.json](codex-hooks.exa
             // Execute the action as a shell command.
             "type": "command",
             // Label the source snapshot in the Codex hooks browser.
-            "statusMessage": "agentMakita: Record source baseline",
-            // Run the repository script to record the Python and Rego file snapshot for this turn.
+            "statusMessage": "agentMakita: Record checkout baseline",
+            // Record fingerprints of the index and working files for this turn.
             "command": "python3 -B \"$(git rev-parse --show-toplevel)/dev_hooks.py\""
           }
         ]
@@ -732,7 +868,7 @@ The annotated listing below documents [codex-hooks.example.json](codex-hooks.exa
         ]
       }
     ],
-    // Check for source changes when the Codex turn ends.
+    // Check for repository changes when the Codex turn ends.
     "Stop": [
       {
         // List the actions to run at the end of the turn.
@@ -740,9 +876,9 @@ The annotated listing below documents [codex-hooks.example.json](codex-hooks.exa
           {
             // Execute the action as a shell command.
             "type": "command",
-            // Label the conditional test run in the Codex hooks browser.
-            "statusMessage": "agentMakita: Run tests after source changes",
-            // Run the repository script to compare snapshots and report unit test results after changes.
+            // Label the privacy and test checks in the Codex hooks browser.
+            "statusMessage": "agentMakita: Check Git privacy and run relevant tests",
+            // Check Git privacy after edits and run unit tests after source or configuration edits.
             "command": "python3 -B \"$(git rev-parse --show-toplevel)/dev_hooks.py\"",
             // Allow up to 65 seconds for the Stop handler, including test execution and reporting.
             "timeout": 65
@@ -754,16 +890,18 @@ The annotated listing below documents [codex-hooks.example.json](codex-hooks.exa
 }
 ```
 
+When the index or working files change during a turn, the Stop hook runs the [Git privacy preflight](#git-privacy-checks). A failure sends Codex back once for local review. After a passing check, edits to Python, Rego, TOML, JSON or shell files also trigger the unit suite. Existing handlers that call `dev_hooks.py` for both `UserPromptSubmit` and `Stop` pick up this behavior automatically.
+
 For staging, run only `git add -- path/to/file` in a dedicated shell tool call from the repository root and list each path explicitly. Run scans, diff checks, commits, and pushes in separate calls. The hook calls the same offline scan as `python3 -B git_privacy.py files`. The repository Git privacy hooks are still required for commits and pushes.
 
 agentMakita disables Codex hooks in its inference subprocesses.
 
 ## Local A2A smoke test
 
-With the local orchestrator running, send a synthetic request over loopback.
+With the orchestrator running, send a synthetic request over loopback. This test omits cloud metadata, so it uses local models even on a cloud-capable listener.
 
 ```bash
 python3 -B smoke_a2a.py
 ```
 
-Use `--port PORT` if your orchestrator uses a port other than 8766. The smoke test requires at least two workers. It checks for successful worker replies, worker shutdown, closed worker ports, and a completed answer with both expected sums.
+The smoke test reads the configured orchestrator port. Use `--port PORT` for a temporary override. The smoke test requires at least two workers. It checks for successful worker replies, worker shutdown, closed worker ports, and a completed answer with both expected sums.

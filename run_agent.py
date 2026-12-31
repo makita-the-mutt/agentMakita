@@ -133,7 +133,7 @@ def main() -> int:
             )
         else:
             policy = PolicySession(opa_port(parser, args, config), str(uuid4()), "standalone")
-        reply = ask_codex(prompt, model=model, policy=policy)
+        reply = ask_codex(prompt, model=model, policy=policy, model_role="one_off")
     except (LocationError, RpcError) as error:
         print(error, file=sys.stderr)
         return 1

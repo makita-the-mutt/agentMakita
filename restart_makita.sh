@@ -2,12 +2,12 @@
 # Contains service startup, readiness, and log helpers for restarting LM Studio, OPA, and agentMakita.
 
 # Resolve the key for a launch. With a script path, save a newly entered key in the calling Bash session.
-restart_makita_public_planning_key() {
+restart_makita_cloud_key() {
     local -
     set +ax
     local key=${CODEX_API_KEY:-} prompted=false
     if (( $# )); then
-        unset -f restart_makita_public_planning_key
+        unset -f restart_makita_cloud_key
     fi
     if [[ ! $key =~ [^[:space:]] ]]; then
         key=${OPENAI_API_KEY:-}
@@ -18,7 +18,7 @@ restart_makita_public_planning_key() {
         printf '\n'
     fi
     if [[ ! $key =~ [^[:space:]] ]]; then
-        printf 'Public planning requires an OpenAI API key. Export CODEX_API_KEY or OPENAI_API_KEY, enter the key at the hidden prompt, or use --local-planning.\n' >&2
+        printf 'Cloud mode requires an OpenAI API key. Export CODEX_API_KEY or OPENAI_API_KEY, enter the key at the hidden prompt, or use --local.\n' >&2
         return 1
     fi
     if (( $# )); then
@@ -32,17 +32,17 @@ restart_makita_public_planning_key() {
 }
 
 if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
-    if [[ $# == 1 && $1 == --local-planning ]]; then
-        unset -f restart_makita_public_planning_key
-        "$BASH" -- "${BASH_SOURCE[0]}" --local-planning
+    if [[ $# == 1 && ( $1 == --local || $1 == --local-planning ) ]]; then
+        unset -f restart_makita_cloud_key
+        "$BASH" -- "${BASH_SOURCE[0]}" --local
         return $?
     fi
-    if (( $# > 0 )) && [[ $# != 1 || $1 != --public-planning ]]; then
-        unset -f restart_makita_public_planning_key
-        printf 'Usage: source ./restart_makita.sh [--local-planning | --public-planning]\n' >&2
+    if (( $# > 0 )) && [[ $# != 1 || ( $1 != --cloud && $1 != --public-planning ) ]]; then
+        unset -f restart_makita_cloud_key
+        printf 'Usage: source ./restart_makita.sh [--local | --cloud]\n' >&2
         return 2
     fi
-    restart_makita_public_planning_key "${BASH_SOURCE[0]}" "$@"
+    restart_makita_cloud_key "${BASH_SOURCE[0]}" "$@"
     return $?
 fi
 
@@ -50,16 +50,15 @@ set -euo pipefail
 
 if [[ $# == 1 && $1 == --help ]]; then
     cat <<'EOF'
-Usage: ./restart_makita.sh [--local-planning | --public-planning]
-       source ./restart_makita.sh [--local-planning | --public-planning]
+Usage: ./restart_makita.sh [--local | --cloud]
+       source ./restart_makita.sh [--local | --cloud]
 Start stopped components and restart running ones: LM Studio API, OPA, and both agentMakita user services.
 List running components and ask for confirmation before restarting them.
 Prepare worker keys, upgrade the legacy transient OPA service, and verify worker identities with OPA.
 Stream command output, the LM Studio server log, and the OPA and agentMakita service journals while the script runs.
-The default launch runs the public-planning orchestrator in the foreground on port 8766.
+--cloud (default) runs the cloud orchestrator in the foreground on the configured port.
 It uses an exported CODEX_API_KEY or OPENAI_API_KEY, in that order, or prompts with input hidden.
---local-planning uses the background orchestrator service and skips the API key prompt.
-The legacy --public-planning launch selects port 8767 unless MAKITA_PORT is set.
+--local uses the background orchestrator service and skips the API key prompt.
 Source the script in Bash to export a newly entered key as both variables for the current session.
 Overrides: LM_STUDIO_CLI, OPA_UNIT, OPA_PORT, MAKITA_PORT, MAKITA_STANDALONE_PORT.
 EOF
@@ -67,27 +66,30 @@ EOF
 fi
 
 public_planning=true
-orchestrator_port=8766
+orchestrator_port=
 # Keep API keys out of the environment used to restart local components.
 export -n CODEX_API_KEY OPENAI_API_KEY
-if (( $# == 0 )) || [[ $# == 1 && $1 == --public-planning ]]; then
+if (( $# == 0 )) || [[ $# == 1 && ( $1 == --cloud || $1 == --public-planning ) ]]; then
     set +ax
-    if (( $# )); then
+    # Preserve the original port for older launch scripts.
+    if [[ ${1:-} == --public-planning ]]; then
         orchestrator_port=8767
     fi
-    restart_makita_public_planning_key
-elif [[ $# == 1 && $1 == --local-planning ]]; then
+    restart_makita_cloud_key
+elif [[ $# == 1 && ( $1 == --local || $1 == --local-planning ) ]]; then
     public_planning=false
 else
-    printf 'Usage: ./restart_makita.sh [--local-planning | --public-planning]\n' >&2
+    printf 'Usage: ./restart_makita.sh [--local | --cloud]\n' >&2
     exit 2
 fi
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 units=(agentmakita-orchestrator.service agentmakita.service)
 entrypoints=(orchestrator.py a2a_server.py)
-ports=("${MAKITA_PORT:-$orchestrator_port}" "${MAKITA_STANDALONE_PORT:-8765}")
-opa_port=${OPA_PORT:-8181}
+configured_ports=$(python3 -B "$repo/makita_config.py" --ports)
+read -r default_orchestrator default_standalone default_opa <<< "$configured_ports"
+ports=("${MAKITA_PORT:-${orchestrator_port:-$default_orchestrator}}" "${MAKITA_STANDALONE_PORT:-$default_standalone}")
+opa_port=${OPA_PORT:-$default_opa}
 opa_unit=${OPA_UNIT:-agentmakita-opa.service}
 
 if [[ -v LM_STUDIO_CLI ]]; then
@@ -160,7 +162,7 @@ start_makita_unit() {
             fi
             python=$(command -v python3) || { printf 'Missing command: python3\n' >&2; return 1; }
             if [[ $entrypoint == orchestrator.py ]]; then
-                options+=(--local-planning)
+                options+=(--local)
             fi
             printf '\n--- Starting %s (creating transient user unit) ---\n' "$unit"
             systemd-run --user --unit="$unit" --collect --working-directory="$repo" \
@@ -367,7 +369,7 @@ for i in "${!units[@]}"; do
     fi
 done
 if "$public_planning" && (( failed == 0 )); then
-    printf '\n--- Starting the public-planning orchestrator on port %s ---\n' "${ports[0]}"
+    printf '\n--- Starting the cloud orchestrator on port %s ---\n' "${ports[0]}"
     (
         export CODEX_API_KEY
         exec python3 -B -u "$repo/orchestrator.py" --port "${ports[0]}" --opa-port "$opa_port"

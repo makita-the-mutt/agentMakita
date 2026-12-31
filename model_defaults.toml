@@ -1,0 +1,30 @@
+# Shared defaults. Use ~/.config/agentmakita/config.toml only for personal overrides.
+
+[local]
+synthesizer = "openai/gpt-oss-20b"  # Also the fallback for standalone agents and one-off tasks.
+planner = "openai/gpt-oss-20b"
+worker = "openai/gpt-oss-20b"
+
+[cloud]
+synthesizer = "gpt-6.2-sol"
+planner = "gpt-6.3-astra"
+worker = "gpt-6-luna"
+
+[a2a]
+opa_port = 8181
+
+[orchestrator]
+port = 8766
+max_workers = 5
+mode = "local"  # Backend for local synthesis. Cloud requests use [cloud].
+
+[orchestrator.planner]
+mode = "cloud"  # Accept both cloud and local requests. Set "local" for local-only.
+# Planner IDs come from [cloud] and [local] above.
+
+[workers.defaults]
+mode = "local"  # Backend for local workers. Cloud requests use [cloud].
+
+[standalone.default]
+port = 8765
+mode = "local"
