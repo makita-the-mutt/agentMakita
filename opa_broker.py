@@ -3,6 +3,7 @@
 
 import argparse
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from http.client import HTTPConnection, HTTPSConnection, HTTPException
 import ipaddress
 import json
@@ -13,7 +14,7 @@ import socket
 import subprocess
 import sys
 import time
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
 from git_privacy import RULES
@@ -165,6 +166,68 @@ def destination_countries(addresses: list) -> list[str | None]:
     return countries
 
 
+def search_link(href: str) -> str:
+    """Unwrap DuckDuckGo citation links locally. A link never initiates a request."""
+    try:
+        parts = urlsplit(href)
+        if parts.hostname == "duckduckgo.com" and parts.path == "/l/":
+            href = parse_qs(parts.query).get("uddg", [""])[0]
+            parts = urlsplit(href)
+        if (parts.scheme in {"http", "https"} and DOMAIN.fullmatch(parts.hostname or "")
+                and parts.username is None and len(href) <= 2048
+                and not re.search(RULES["provider credential"], unquote(href))):
+            return href
+    except ValueError:
+        pass
+    return ""
+
+
+class DuckDuckGoResults(HTMLParser):
+    """Extract only result titles, citation URLs and snippets from the Lite response."""
+
+    def __init__(self):
+        super().__init__()
+        self.results = []
+        self.field = ""
+        self.parts = []
+        self.link = ""
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = (attrs.get("class") or "").split()
+        if tag == "a" and "result-link" in classes:
+            self.link = search_link(attrs.get("href") or "")
+            self.field = "a"
+            self.parts = []
+        elif tag == "td" and "result-snippet" in classes and self.link:
+            self.field = "td"
+            self.parts = []
+
+    def handle_data(self, data):
+        if self.field:
+            self.parts.append(data)
+
+    def handle_endtag(self, tag):
+        if tag != self.field:
+            return
+        value = " ".join("".join(self.parts).split())
+        self.field = ""
+        if tag == "a" and self.link:
+            self.results.append({"title": value[:300], "url": self.link, "snippet": ""})
+        elif tag == "td" and self.results:
+            self.results[-1]["snippet"] = value[:600]
+            self.link = ""
+
+
+def search_results(html: str) -> str:
+    parser = DuckDuckGoResults()
+    parser.feed(html)
+    parser.close()
+    if not parser.results:
+        raise ActionError("DuckDuckGo Lite returned no usable search results. Try different public terms or retry later.")
+    return json.dumps({"search_results": parser.results[:10]}, ensure_ascii=False)
+
+
 # Fetch a bounded text or JSON response from a vetted address and verify TLS for the original host.
 def fetch(target: dict, addresses: list) -> str:
     host = target["host"]
@@ -200,7 +263,10 @@ def fetch(target: dict, addresses: list) -> str:
         data = response.read(MAX_BODY + 1)
         if len(data) > MAX_BODY:
             raise ActionError("Public HTTPS response exceeded 64 KiB.")
-        return data.decode("utf-8", errors="replace")
+        text = data.decode("utf-8", errors="replace")
+        if host == "lite.duckduckgo.com" and target["path"] == "/lite/":
+            return search_results(text)
+        return text
     except (OSError, HTTPException):
         raise ActionError("Public HTTPS connection, TLS verification, or response read failed.") from None
     finally:

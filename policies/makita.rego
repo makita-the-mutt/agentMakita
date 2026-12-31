@@ -62,6 +62,12 @@ verified_worker_caps := claims.caps if {
     is_array(claims.caps)
 }
 
+# Apply the same switch to discovery and enforcement, including already signed assignments.
+source_available(source) if {
+    object.get(source, "enabled", true) == true
+    input.role in source.roles
+}
+
 # Allow an unexpired HTTPS GET only when a configured source matches the role, host, path, and query.
 allow if {
     input.method == "GET"
@@ -69,7 +75,7 @@ allow if {
     is_number(input.expires_at_ns)
     input.expires_at_ns > time.now_ns()
     some source in data.makita_sources
-    input.role in source.roles
+    source_available(source)
     input.resource.host == source.host
     regex.match(source.path_pattern, input.resource.path)
     query_allowed(source)
@@ -113,7 +119,7 @@ sources := {capability: ranked |
 # Build sortable catalog entries from valid source definitions available to the caller's role.
 candidates[capability] contains [-weight, id, hint] if {
     some id, source in data.makita_sources
-    input.role in source.roles
+    source_available(source)
     regex.is_valid(source.path_pattern)
     regex.is_valid(object.get(source, "query_pattern", "^$"))
     capability := source.capability

@@ -35,6 +35,7 @@ from send_a2a import main as send_main
 FAKE_CODEX_KEY = "-".join(("test", "codex"))
 FAKE_OPENAI_KEY = "-".join(("test", "openai"))
 
+SEARCH_URL = "https://lite.duckduckgo.com/lite/?q=python+documentation"
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search?name=S%C3%A3o%20Paulo%2C%20Brazil&count=10&language=en"
 CURRENT_URL = (
     "https://api.open-meteo.com/v1/forecast?latitude=-23.5475&longitude=-46.63611"
@@ -175,6 +176,70 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(fetch(target, []), "{}")
         self.assertEqual(connect.return_value.request.call_args.args,
                          ("GET", f"/v1/search?{target['query']}"))
+
+    @patch("opa_broker.HTTPSConnection")
+    def test_search_returns_citations_without_following_links(self, connect):
+        response = connect.return_value.getresponse.return_value
+        response.status = 200
+        response.headers.get_content_type.return_value = "text/html"
+        response.read.return_value = b"""
+            <a href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.python.org%2F&amp;rut=x"
+               class="result-link">Python &amp; <b>docs</b></a>
+            <td class="result-snippet">Read the <b>manual</b>.</td>
+            <a class="result-link" href="javascript:ignore()">Ignore</a>
+            <td class="result-snippet">Discard this</td>
+            <a class="result-link" href="https://www.python.org/">Python</a>
+            <td class="result-snippet">Home page</td>"""
+        results = json.loads(fetch(resource(SEARCH_URL), []))
+        self.assertEqual(results["search_results"], [
+            {"title": "Python & docs", "url": "https://docs.python.org/", "snippet": "Read the manual."},
+            {"title": "Python", "url": "https://www.python.org/", "snippet": "Home page"},
+        ])
+        connect.assert_called_once()
+        connect.return_value.request.assert_called_once()
+        response.read.return_value = b"<html>Challenge or no matches</html>"
+        with self.assertRaisesRegex(ActionError, "no usable search results"):
+            fetch(resource(SEARCH_URL), [])
+
+    @unittest.skipUnless(shutil.which("opa"), "OPA CLI is unavailable")
+    def test_search_switch_controls_discovery_and_both_authorization_stages(self):
+        base = ["opa", "eval", "--data", "policies", "--stdin-input", "--format", "raw"]
+        command = base.copy()
+        context = self.worker_policy(command, ["general_web_search"])
+
+        def evaluate(role, url=SEARCH_URL, *, disabled=False, country="US"):
+            prefix = "worker_" if role == "worker" else ""
+            query = (f"[data.makita.{prefix}allow, data.makita.{prefix}allow_destinations, "
+                     "object.keys(data.makita.sources)]")
+            if disabled:
+                query += " with data.makita_sources.duckduckgo_lite.enabled as false"
+            action = {
+                "resource": resource(url), "tool": "fetch_public_url_with_query", "role": role,
+                "method": "GET", "destination_countries": [country], "expires_at_ns": time.time_ns() + 60 * SECOND,
+            }
+            if role == "worker":
+                action.update(context)
+            result = subprocess.run([*command, query], input=json.dumps(action),
+                                    cwd=Path(__file__).resolve().parents[1], check=True, text=True, capture_output=True)
+            return json.loads(result.stdout)
+
+        for role in ("worker", "standalone"):
+            allowed, destinations, catalog = evaluate(role)
+            self.assertTrue(allowed and destinations)
+            self.assertIn("general_web_search", catalog)
+            allowed, destinations, remaining = evaluate(role, disabled=True)
+            self.assertFalse(allowed or destinations)
+            self.assertEqual(set(remaining), set(catalog) - {"general_web_search"})
+        self.assertEqual(evaluate("standalone", GEOCODE_URL, disabled=True)[:2], [True, True])
+        self.assertEqual(evaluate("worker", country="RU")[:2], [True, False])
+        self.assertEqual(evaluate("synthesizer")[:2], [False, False])
+        for url in (SEARCH_URL + "&more=1", SEARCH_URL + "%26more%3D1", SEARCH_URL.split("=")[0] + "=",
+                    SEARCH_URL + "x" * 200, "https://docs.python.org/?q=python", GEOCODE_URL):
+            with self.subTest(url=url):
+                self.assertEqual(evaluate("worker", url)[:2], [False, False])
+        command = base.copy()
+        context = self.worker_policy(command, ["place_geocoding"])
+        self.assertEqual(evaluate("worker")[:2], [False, False])
 
     # Check that only a JSON boolean true from OPA grants permission.
     @patch("opa_broker.HTTPConnection")
@@ -418,6 +483,22 @@ class PolicyTests(unittest.TestCase):
             self.assertEqual(opa[opa.index(feature) - 1], "--disable")
         self.assertEqual(opa[opa.index("--web-search") + 1], "disabled")
         self.assertIn("mcp_servers={}", opa)
+
+    @patch("orchestrator.source_catalog")
+    @patch("orchestrator._ask_codex", return_value=plan(answer="Direct response"))
+    @patch("orchestrator.ask_codex", return_value=plan(answer="Direct response"))
+    def test_planners_follow_live_search_availability(self, local, hosted, catalog):
+        for cloud, planner in ((False, local), (True, hosted)):
+            for enabled in (True, False):
+                catalog.return_value = {"place_geocoding": [{}]}
+                if enabled:
+                    catalog.return_value["general_web_search"] = [{"url_template": SEARCH_URL}]
+                orchestrate("Find Python documentation", model="local", workers=["local"], progress=Mock(),
+                            cloud_model="planner", public_planning=cloud, cloud_api_key=FAKE_CODEX_KEY)
+                prompt = planner.call_args.args[0]
+                self.assertEqual("general_web_search" in prompt, enabled)
+                self.assertEqual("General web search is unavailable" in prompt, not enabled)
+                self.assertNotIn("duckduckgo.com", prompt)
 
     @patch("orchestrator.worker_task")
     @patch("orchestrator.ask_codex")

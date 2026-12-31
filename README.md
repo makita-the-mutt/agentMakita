@@ -13,7 +13,9 @@ The orchestrator uses one mode for the whole request. The **planner** can answer
 - **Cloud (`--cloud`, the text client default for the orchestrator)** uses hosted Codex for all three roles. Send only public prompts.
 - **Local (`--local`)** uses LM Studio for all three roles. Use it for private prompts. Keep sensitive information out of lookup URLs in either mode.
 
-In both modes, the local broker checks public HTTPS lookups against OPA. You control which domains, paths and query strings each agent role can access through the [source catalog](#opa-authorization).
+In both modes, the local broker checks public HTTPS lookups against OPA. You control which domains, paths and query strings each agent role can access through the [OPA source catalog](#opa-source-catalog).
+
+**General web search is enabled by default.** [Disable general web search](#disable-general-web-search) if you want lookups limited to the specific providers listed in the catalog. Even with local inference, searches send public keywords to DuckDuckGo.
 
 - Use [weighted source selection](#weighted-source-selection) to give workers a preferred order among sources that serve the same purpose.
 - Use the [outbound region lock](#outbound-country-blocking) to block brokered HTTPS requests by destination country. The bundled policy blocks China, North Korea, and Russia using a local GeoIP database.
@@ -46,6 +48,10 @@ In both modes, the local broker checks public HTTPS lookups against OPA. You con
   - [Device location](#device-location)
 - [Permissions and sensitive data](#permissions-and-sensitive-data)
   - [OPA authorization](#opa-authorization)
+    - [OPA source catalog](#opa-source-catalog)
+    - [General web search](#general-web-search)
+    - [Check whether search is active](#check-whether-search-is-active)
+    - [Disable general web search](#disable-general-web-search)
     - [Short-lived worker identities](#short-lived-worker-identities)
     - [Weighted source selection](#weighted-source-selection)
     - [NYC safety example](#nyc-safety-example)
@@ -74,7 +80,7 @@ client["Text client reads the orchestrator Agent Card"] --> mode{"Request mode?"
     mode -->|"--local"| plain["Send unmarked A2A request"]
     marked --> enabled{"Cloud configured and key present?"}
     enabled -->|No| fail["Reject cloud request"]
-    enabled -->|Yes| catalog["Read the worker catalog from local OPA"]
+    enabled -->|Yes| catalog["Read enabled worker capabilities from local OPA"]
     plain --> catalog
     catalog -->|Cloud| hosted["Cloud planner via hosted Codex<br/>Public prompt and capability names"]
     catalog -->|Local| local["Local planner via LM Studio<br/>Prompt, names and selected guidance"]
@@ -254,21 +260,22 @@ flowchart TD
     worker -->|Answer without a URL| done["Return findings to the orchestrator"]
     worker -->|URL proposed| action["Check deadline and record a fresh action ID<br/>At most two attempts per invocation"]
     action -->|Expired or over limit| blocked
-    action -->|"JWT, IDs, URL and deadline"| first["1. OPA before DNS<br/>worker_allow<br/>Verify JWT with the configured public key<br/>Check role, IDs, expiry and signed capability<br/>Match HTTPS GET, host, path and query"]
+    action -->|"JWT, IDs, URL and deadline"| first["1. OPA before DNS<br/>worker_allow<br/>Verify JWT with the configured public key<br/>Check role, IDs, expiry and signed capability<br/>Match enabled source, HTTPS GET, host, path and query"]
     first -->|Allow| dns["Broker resolves public IP addresses<br/>and maps each to a country using local GeoIP"]
     dns -->|Resolution or GeoIP failure| blocked
     dns -->|Resolved addresses| second["2. OPA before connection<br/>worker_allow_destinations<br/>Repeat the identity and URL checks<br/>Require every country to be known and allowed"]
     second -->|Allow| fetch["Broker sends HTTPS GET to an approved IP<br/>The JWT stays local"]
     first -->|Deny| blocked["Stop and report failure<br/>No HTTPS request"]
     second -->|Deny| blocked
-    fetch --> result["Return public data to the worker"]
+    fetch -->|Specific provider| result["Return public data to the worker"]
+    fetch -->|General web search| snippets["Return titles, links and snippets to the worker<br/>Do not follow result links"]
 
     classDef policy fill:#e8f0ff,stroke:#37599b,color:#142c55,stroke-width:2px
     classDef deny fill:#ffefed,stroke:#b74236,color:#76231a
     classDef success fill:#e4f6ed,stroke:#257a51,color:#16472f
     class first,second policy
     class blocked deny
-    class fetch,result,answer success
+    class fetch,result,snippets,answer success
 ```
 
 The worker rejects repeated task submissions and duplicate action IDs in memory. OPA checks each request independently. The standalone listener and one-off command use the same two policy stages under the `standalone` role without a worker JWT.
@@ -341,6 +348,12 @@ python3 -B send_a2a.py --local 'What is the current weather in Seattle, Washingt
 ```
 
 If you set `MAKITA_PORT` for the restart script, use that value with `--port`. Public HTTPS lookups in both modes require OPA approval.
+
+To try [general web search](#general-web-search) with the bundled catalog, use public keywords and ask for citations.
+
+```bash
+python3 -B send_a2a.py --local 'Search the web for Python documentation. List the relevant links and summarize their search snippets.'
+```
 
 ### Dependencies
 
@@ -707,10 +720,17 @@ Keep credentials, private logs, personal data, and confidential material out of 
 
 ### OPA authorization
 
-OPA denies brokered requests by default. The current source catalog grants the following permissions to the `worker` and `standalone` roles. The `synthesizer` has no lookup sources and can use the findings returned by workers. [Source catalog and country blocklist](policies/sources.json)
+OPA denies a lookup unless an enabled source matches the request. The [Rego policy](policies/makita.rego) checks the URL before DNS resolution and checks it again with the destination countries before the broker connects. The [lookup diagram](#how-opa-authorizes-a-lookup) and the catalog below describe the bundled rules.
+
+#### OPA source catalog
+
+The catalog is the `makita_sources` object in [policies/sources.json](policies/sources.json). Each **source** has a unique ID and describes an allowed endpoint, its roles and the exact path and query patterns it accepts. A **capability** names the task a source can perform. For example, `yahoo_amzn_quote` and `cnbc_amzn_quote` are two sources for one capability, `stock_quote`. The [weights](#weighted-source-selection) put Yahoo first. Both sources allow only AMZN.
+
+The repository ships **12 source entries grouped into 11 capabilities**. These examples are active permissions when you load the bundled policy. Both cloud and local planners see the enabled worker capabilities from the running OPA instance. A worker also needs the capability in its signed assignment. Standalone and one-off runs use the `standalone` catalog. Planners and synthesizers cannot fetch URLs themselves.
 
 | Capability | Permitted HTTPS GET |
 | --- | --- |
+| `general_web_search` | [DuckDuckGo Lite](https://duckduckgo.com/duckduckgo-help-pages/features/non-javascript) at `lite.duckduckgo.com/lite/?q={public_search_terms}`. Returns web results from beyond the providers below. [Disable this entry](#disable-general-web-search) to restrict lookups to those providers. |
 | `stock_quote` | Yahoo Finance, weight 100, at `query1.finance.yahoo.com/v8/finance/chart/AMZN?range=1d&interval=1d`. CNBC, weight 90, at `quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols=AMZN&requestMethod=itv&exthrs=1&output=json`. Both entries cover AMZN only. |
 | `place_geocoding` | Open-Meteo at `geocoding-api.open-meteo.com/v1/search` with a URL-encoded public place name, `count=10`, and `language=en`. |
 | `weather_current_conditions` | Open-Meteo at `api.open-meteo.com/v1/forecast` with latitude, longitude, the configured temperature, humidity, weather code and wind speed fields, and `timezone=auto`. |
@@ -729,6 +749,43 @@ All public HTTPS lookups go through agentMakita’s OPA broker. The A2A client s
 OPA receives `run_id`, `invocation_id`, `action_id`, `role` (`worker` or `standalone`), `tool`, `method` (`GET`), `resource` (`scheme`, `host`, `path`, and `query` when present), and `expires_at_ns`. Plain URLs use `fetch_public_url`. URLs with query strings use `fetch_public_url_with_query`. agentMakita shares a run ID across stages of a request, generates a fresh action ID for each attempted lookup, and reports the ID and outcome in diagnostics. The listener and OPA endpoint assume trusted local operators.
 
 The broker supports public HTTPS GET on port 443 and returns up to 64 KiB of text or JSON. It verifies TLS and rejects nonpublic addresses, redirects, URL credentials, and fragments. OPA denies query strings unless the matching source explicitly permits them. The decision and fetch share a 12-second deadline.
+
+#### General web search
+
+**Why DuckDuckGo Lite?** The specialized providers answer narrow questions, such as the current AMZN price. [DuckDuckGo Lite](https://duckduckgo.com/duckduckgo-help-pages/features/non-javascript) lets the broker find public pages on other topics through a single HTTPS endpoint. It returns HTML that the broker can read without JavaScript, a browser or a search API key. The [broker](opa_broker.py) parses that HTML, so a change to the page format can interrupt search.
+
+**Does search need a local database?** agentMakita uses neither DuckDB nor a local DuckDuckGo index. DuckDuckGo processes the search terms remotely. The separate [GeoIP country database](#set-up-geoip-destination-lookups) maps the provider’s IP addresses to countries on your machine. OPA uses those country codes to decide whether the broker may connect. This check applies to every public lookup.
+
+With `general_web_search` enabled, the planner and worker instructions favor specific providers for tasks they cover. They can choose search for an explicit web search or a public question outside those providers’ scope. For example, a worker can request `https://lite.duckduckgo.com/lite/?q=python+documentation`. DuckDuckGo receives the query even in local mode. Use only public keywords. Keep personal data, private context and credentials out of searches.
+
+The `duckduckgo_lite` entry permits one `q` parameter with up to 200 bytes of search terms. Use `+` or `%20` between words. Each search uses one of the two lookup attempts and passes the same OPA and GeoIP checks as other requests. Codex’s built-in web search stays disabled.
+
+The broker extracts up to ten titles, links and snippets from the Lite page. A snippet may be incomplete or stale. If the provider returns a challenge or no usable matches, the broker reports the failure. **Result links grant no access.** The broker never follows them automatically. Reading a result page requires a separate catalog entry matching its URL, a fresh OPA decision and, for a worker, the corresponding signed capability.
+
+#### Check whether search is active
+
+The bundled catalog enables search by default. The **running OPA instance** determines what agents can use. After upgrading, [restart agentMakita and OPA](#restart-agentmakita) to load the new code and policy together. Then inspect both live catalogs. Adjust the port if needed.
+
+```bash
+for role in worker standalone; do
+  echo "$role"
+  curl -fsS -H 'Content-Type: application/json' -d "{\"input\":{\"role\":\"$role\"}}" \
+    http://127.0.0.1:8181/v1/data/makita/sources |
+    python3 -B -c 'import json, sys; print(*sorted(json.load(sys.stdin)["result"]), sep="\n")'
+done
+```
+
+Look for `general_web_search` under `worker` for delegated requests and `standalone` for standalone and one-off requests. If it is missing despite `"enabled": true`, check that OPA loaded this checkout’s `policies` directory and that you queried the same port agentMakita uses. Once listed, [try a public lookup](#try-a-public-lookup) and check the broker diagnostics for the outcome.
+
+#### Disable general web search
+
+**Disable search if you want information limited to the specific providers above.** While search is enabled, snippets can include information from sites outside that list, even when OPA would deny a direct visit. Removing a specific provider alone still leaves web search available.
+
+1. In [policies/sources.json](policies/sources.json), change `"enabled": true` to `"enabled": false` inside `makita_sources.duckduckgo_lite`. Keep the field in place. An omitted `enabled` defaults to `true`. This switch applies to cloud and local inference, including standalone and one-off runs. Personal `config.toml` settings do not control it.
+2. Run `opa check --strict policies` from the repository root. For a catalog-only edit, reload OPA with `systemctl --user restart agentmakita-opa.service` or stop the foreground process and repeat [Start OPA](#start-opa).
+3. [Check both live catalogs](#check-whether-search-is-active) to confirm the change.
+
+With the other bundled entries unchanged, each list should contain ten capabilities including `stock_quote` and `place_geocoding`. Verify that `general_web_search` is absent from both. Once OPA loads the change it also denies new search requests from workers signed before the change. To restore search, set `enabled` to `true` and reload OPA. To disable all public lookups, set `makita_sources` to `{}` and reload OPA.
 
 #### Short-lived worker identities
 
