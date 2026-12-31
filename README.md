@@ -40,7 +40,7 @@ The [Git privacy checks](#git-privacy-checks) run offline. They limit publicatio
 - **At commit**, `pre-commit` checks the full index and Git identities. `commit-msg` scans the proposed message.
 - **Before push**, `pre-push` checks branch names and scans every commit reachable from the outgoing branches, including file snapshots, messages, and author and committer identities.
 
-[Install the Git hooks](#git-privacy-checks) in each clone. Optional [Codex development hooks](#codex-development-hooks) also check staging commands, run the privacy preflight after edits, and run tests for code, policy, or configuration changes.
+[Install the Git hooks](#git-privacy-checks) in each clone. Optional [Codex development hooks](#codex-development-hooks) also check staging commands, run the privacy preflight after edits, run relevant tests and prompt for [README and diagram review](#readme-and-diagram-review).
 
 ## Table of contents
 
@@ -87,6 +87,7 @@ The [Git privacy checks](#git-privacy-checks) run offline. They limit publicatio
 - [Git privacy checks](#git-privacy-checks)
   - [Codex during privacy review](#codex-during-privacy-review)
 - [Codex development hooks](#codex-development-hooks)
+  - [README and diagram review](#readme-and-diagram-review)
 - [Local A2A smoke test](#local-a2a-smoke-test)
 
 ## Workflow and architecture
@@ -1149,9 +1150,9 @@ The annotated listing below documents [codex-hooks.example.json](codex-hooks.exa
           {
             // Execute the action as a shell command.
             "type": "command",
-            // Label the privacy and test checks in the Codex hooks browser.
-            "statusMessage": "agentMakita: Check Git privacy and run relevant tests",
-            // Check Git privacy after edits and run unit tests after source or configuration edits.
+            // Label the end-of-turn checks in the Codex hooks browser.
+            "statusMessage": "agentMakita: Check Git privacy, tests and README review",
+            // Check privacy first, run relevant tests and prompt for documentation review.
             "command": "python3 -B \"$(git rev-parse --show-toplevel)/dev_hooks.py\"",
             // Allow up to 65 seconds for the Stop handler, including test execution and reporting.
             "timeout": 65
@@ -1168,6 +1169,28 @@ When the index or working files change during a turn, the Stop hook runs the [Gi
 For staging, run only `git add -- path/to/file` in a dedicated shell tool call from the repository root and list each path explicitly. Run scans, diff checks, commits, and pushes in separate calls. The hook calls the same offline scan as `python3 -B git_privacy.py files`. The repository Git privacy hooks are still required for commits and pushes.
 
 agentMakita disables Codex hooks in its inference subprocesses.
+
+### README and diagram review
+
+[AGENTS.md](AGENTS.md) directs Codex to use the [architecture diagrams skill](.agents/skills/agentmakita-architecture-diagrams/SKILL.md) whenever code, configuration, policy or architecture changes. Before staging or finishing, Codex checks the final behavior against the README, including examples, defaults, tables and every Mermaid diagram. It updates affected material in the same task. If everything remains accurate, it briefly explains why. This review applies even with hooks disabled or when the README has already been edited.
+
+The optional [development hook](dev_hooks.py) compares working files with the start of the turn. If another project file changes while `README.md` stays untouched or is missing, it asks Codex to review the documentation once. This includes changes to repository instructions and skills. Ignored personal settings and staging alone do not trigger the reminder.
+
+```mermaid
+flowchart TD
+    changed["Index or working files changed"] --> privacy{"Privacy preflight passed?"}
+    privacy -->|No| fix["Return to Codex for local privacy review"]
+    privacy -->|Yes| source{"Code, policy or configuration changed?"}
+    source -->|Yes| tests["Run unit tests"] --> review
+    source -->|No| review{"Another working file changed and<br/>README untouched or missing?"}
+    review -->|No| report["Report check results"]
+    review -->|Yes| prompt["Return results and ask Codex once<br/>to review README and Mermaid diagrams"]
+    prompt --> stale{"Documentation needs changes?"}
+    stale -->|Yes| update["Update affected text and diagrams<br/>Run privacy preflight again"]
+    stale -->|No| explain["Explain why the documentation still matches"]
+```
+
+The hook checks file metadata. Codex verifies the meaning of the changes. For a manual review of changes made outside a Codex turn, ask Codex to use `$agentmakita-architecture-diagrams` on the relevant diff.
 
 ## Local A2A smoke test
 

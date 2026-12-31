@@ -1,4 +1,4 @@
-"""Handle Codex hook events for privacy checks and change-triggered unit tests."""
+"""Handle Codex hook events for privacy checks, unit tests and README review."""
 
 import hashlib
 import json
@@ -84,7 +84,7 @@ def check_staging(event):
     return {}
 
 
-# Track the index and all non-ignored edits, with a separate digest for test triggers.
+# Separate index changes, test inputs and README review without storing paths or file contents.
 def file_snapshot():
     def listed(*args):
         return subprocess.check_output(
@@ -94,6 +94,8 @@ def file_snapshot():
 
     checkout = hashlib.sha256(listed("--stage"))
     source = hashlib.sha256()
+    review = hashlib.sha256()
+    readme = None
     paths = listed("--cached", "--others", "--exclude-standard")
     for name in sorted(set(paths.split(b"\0")) - {b""}):
         try:
@@ -103,9 +105,17 @@ def file_snapshot():
         metadata = info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
         record = name + b"\0" + repr(metadata).encode() + b"\0"
         checkout.update(record)
+        if name == b"README.md":
+            readme = hashlib.sha256(record).hexdigest()
+            continue
+        # Include repository instructions and skills even when no executable code changed.
+        review.update(record)
         if name.endswith((b".py", b".rego", b".toml", b".json", b".sh")):
             source.update(record)
-    return [checkout.hexdigest(), source.hexdigest()]
+    return {
+        "checkout": checkout.hexdigest(), "source": source.hexdigest(),
+        "review": review.hexdigest(), "readme": readme,
+    }
 
 
 # Locate the checkout and session's baseline in an owner-only temporary directory.
@@ -183,8 +193,20 @@ def run_hook(event):
             "python3 -B git_privacy.py preflight. Report unresolved issues without exposing private details."
         )}
     result = "Git privacy preflight passed."
-    if not isinstance(before, list) or before[1] != after[1]:
+    # A turn that updates this hook may have started with the old two-digest baseline.
+    if not isinstance(before, dict):
+        before = {"source": before[1]} if isinstance(before, list) and len(before) == 2 else {}
+    if before.get("source") != after["source"]:
         result += " " + run_tests()["systemMessage"]
+    if before.get("review") != after["review"] and (
+        after["readme"] is None or before.get("readme") == after["readme"]
+    ):
+        return {"decision": "block", "reason": (
+            f"{result} Use $agentmakita-architecture-diagrams to review README.md and its "
+            "Mermaid diagrams against this turn's changes. Update affected sections and diagrams, "
+            "then rerun python3 -B git_privacy.py preflight after edits. If the documentation "
+            "is already accurate, leave it unchanged and briefly explain why."
+        )}
     return message(result)
 
 

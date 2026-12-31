@@ -40,7 +40,7 @@
         "hooks": [
           {
             "type": "command",
-            "statusMessage": "agentMakita: Check Git privacy and run relevant tests",
+            "statusMessage": "agentMakita: Check Git privacy, tests and README review",
             "command": "python3 -B \"$(git rev-parse --show-toplevel)/dev_hooks.py\"",
             "timeout": 65
           }
