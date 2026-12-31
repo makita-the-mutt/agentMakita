@@ -10,6 +10,7 @@ import tomllib
 
 
 CONFIG_PATH = Path.home() / ".config" / "agentmakita" / "config.toml"
+CHECKOUT_CONFIG_PATH = Path(__file__).resolve().with_name("config.toml")
 LOCAL_MODEL_ENV = "MAKITA_LOCAL_MODEL"
 MODEL_DEFAULTS_PATH = Path(__file__).resolve().with_name("model_defaults.toml")
 MODEL_HELP = f"Local model defaults come from {LOCAL_MODEL_ENV}, then {MODEL_DEFAULTS_PATH.name}."
@@ -29,7 +30,8 @@ def local_model(override: str | None = None, *, role: str = "synthesizer") -> st
 
 # Add the shared option for selecting a TOML settings file.
 def add_config_argument(parser: ArgumentParser) -> None:
-    parser.add_argument("--config", type=Path, help="Settings file (default: ~/.config/agentmakita/config.toml)")
+    parser.add_argument("--config", type=Path,
+                        help="Settings file (defaults to ~/.config/agentmakita/config.toml, then checkout config.toml)")
 
 
 # Add the shared option for selecting the loopback OPA port.
@@ -149,17 +151,20 @@ def apply_overrides(settings: dict, overrides: dict) -> None:
 def load_config(parser: ArgumentParser, args: Namespace) -> dict:
     """Layer one optional file over shared settings. Model IDs are resolved separately by role."""
     config = {key: deepcopy(value) for key, value in shared_defaults().items() if key not in ("local", "cloud")}
-    path = args.config.expanduser() if args.config is not None else CONFIG_PATH
-    try:
-        with path.open("rb") as source:
-            overrides = tomllib.load(source)
-        validate(overrides)
-    except FileNotFoundError:
-        if args.config is None:
-            return config
-        parser.error(f"Settings file does not exist: {path}")
-    except (OSError, ValueError) as error:
-        parser.error(f"Cannot use settings file {path}: {error}")
+    paths = (args.config.expanduser(),) if args.config is not None else (CONFIG_PATH, CHECKOUT_CONFIG_PATH)
+    for path in paths:
+        try:
+            with path.open("rb") as source:
+                overrides = tomllib.load(source)
+            validate(overrides)
+            break
+        except FileNotFoundError:
+            if args.config is not None:
+                parser.error(f"Settings file does not exist: {path}")
+        except (OSError, ValueError) as error:
+            parser.error(f"Cannot use settings file {path}: {error}")
+    else:
+        return config
     # A legacy model-only planner table must never inherit cloud access.
     planner = overrides.get("orchestrator", {}).get("planner", {})
     if "model" in planner:

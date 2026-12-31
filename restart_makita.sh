@@ -183,7 +183,7 @@ legacy_opa_pid() {
     [[ $(systemctl --user show --property=Transient --value -- "$opa_unit") == yes ]] || return 1
     pid=$(systemctl --user show --property=MainPID --value -- "$opa_unit") || return 1
     [[ $pid =~ ^[1-9][0-9]*$ && /proc/$pid/exe -ef $opa ]] || return 1
-    cmp <(printf '%s\0' "$opa" "${opa_args[@]}") "/proc/$pid/cmdline" >/dev/null || return 1
+    cmp -s <(printf '%s\0' "$opa" "${opa_args[@]}") "/proc/$pid/cmdline" || return 1
     printf '%s\n' "$pid"
 }
 

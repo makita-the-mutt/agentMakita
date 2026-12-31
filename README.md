@@ -4,24 +4,52 @@
 
 > **Disclaimer** — This is my personal exploratory work and is not associated with my employer.
 
-**Why agentMakita?** agentMakita focuses on **agentic security**. It lets you manage multiple agents running in parallel while enforcing limits on what each agent can do, which resources it can access, and how long its permissions last.
+**agentMakita runs independent agents in parallel and limits what each one can do.** A local [orchestrator](#workflow-and-architecture) uses Codex to plan the work, dispatches assignments over Agent2Agent (A2A), and combines the results into one answer.
 
-agentMakita uses Codex to break a request into subtasks and delegate them to parallel workers over Agent2Agent (A2A). The orchestrator gives each worker a [short-lived, signed identity](#short-lived-worker-identities) that limits it to one task, a deadline, and selected capabilities. Before a worker can fetch public data, [Open Policy Agent (OPA)](#opa-authorization) verifies the identity and checks the URL against your policies. After DNS resolution, OPA repeats those checks and verifies that every destination country is allowed before the broker connects.
+In the [Amazon vs Google stock analysis](#amazon-vs-google-stock-analysis), one worker looks up Amazon (AMZN) while another looks up Google’s parent company, Alphabet (GOOGL). The synthesizer compares their percentage changes from the previous close and cites both sources. **Both quote capabilities work with general web search disabled.** You can give each worker access to just the ticker it needs.
 
-The orchestrator uses one mode for the whole request. The **planner** can answer directly or assign tasks to **workers**. After delegation, the **synthesizer** combines their replies and explains any gaps. [Choose a model for each role](#model-ids-and-defaults) in your [personal configuration](#set-up-your-personal-configtoml).
+## Runtime security
 
-- **Cloud (`--cloud`, the text client default for the orchestrator)** uses hosted Codex for all three roles. Send only public prompts.
-- **Local (`--local`)** uses LM Studio for all three roles. Use it for private prompts. Keep sensitive information out of lookup URLs in either mode.
+| Control | What agentMakita enforces |
+| --- | --- |
+| [Short-lived worker identities](#short-lived-worker-identities) | The orchestrator signs a token for one assignment, binding it to the task text, run, worker invocation, permitted capabilities, and deadline. The worker accepts the task once and tracks a distinct action ID for each lookup, up to two per assignment. |
+| [Open Policy Agent (OPA) policies](#opa-authorization) | The broker requires approval before DNS resolution and again before connecting. OPA verifies the worker token and checks that the role and capability permit an HTTPS GET for that host, path, and query in the [source catalog](#opa-source-catalog). A denial or unavailable OPA stops the lookup. |
+| [GeoIP destination blocking](#outbound-country-blocking) | The broker checks every resolved IP address against a local country database. One unknown or blocked destination stops the entire lookup. The default blocklist covers China, Iran, North Korea, Russia, Turkey, and Ukraine. |
+| [Cloud and local inference](#request-flows) | One mode covers planning, worker inference, and synthesis. The text client defaults to `--cloud` for the orchestrator. Send only public prompts to hosted Codex. Use `--local` for private prompts to keep inference in LM Studio. The broker and OPA run locally in both modes. |
 
-In both modes, the local broker checks public HTTPS lookups against OPA. You control which domains, paths and query strings each agent role can access through the [OPA source catalog](#opa-source-catalog).
+**Local inference still allows public lookups.** [General web search](#general-web-search) is enabled by default and sends search terms to DuckDuckGo. Keep sensitive data out of URLs and search terms in both modes. [Disable general web search](#disable-general-web-search) to limit lookups to specific providers.
 
-**General web search is enabled by default.** [Disable general web search](#disable-general-web-search) if you want lookups limited to the specific providers listed in the catalog. Even with local inference, searches send public keywords to DuckDuckGo.
+## Development and operational governance
 
-- Use [weighted source selection](#weighted-source-selection) to give workers a preferred order among sources that serve the same purpose.
-- Use the [outbound region lock](#outbound-country-blocking) to block brokered HTTPS requests by destination country. The bundled policy blocks China, North Korea, and Russia using a local GeoIP database.
+### Models and worker limits
+
+The [shared defaults](model_defaults.toml) let you choose a model for each role. The orchestrator runs up to **five workers in parallel** by default. Each assignment has a [180-second deadline](#set-the-worker-lifetime) that includes capability selection, startup, inference, and lookups.
+
+| Role | Responsibility | Cloud default | Local default |
+| --- | --- | --- | --- |
+| Planner | Answer directly or split the request into independent assignments. | `gpt-6.3-astra` | `openai/gpt-oss-20b` |
+| Worker | Complete one assignment using only its permitted lookups. | `gpt-6-luna` | `openai/gpt-oss-20b` |
+| Synthesizer | Combine the evidence and explain gaps without making new lookups. | `gpt-6.2-sol` | `openai/gpt-oss-20b` |
+
+Use [personal overrides](#configure-the-planner-workers-and-synthesizer) to select models by role or worker slot without changing the repository defaults. Choosing a model grants no extra lookup permissions. The [source catalog](#opa-source-catalog) controls which providers are available and [ranks them by weight](#weighted-source-selection).
+
+### Git privacy and development checks
+
+The [Git privacy checks](#git-privacy-checks) run offline. They limit publication to approved paths and scan for sensitive content. [Repository instructions](AGENTS.md) require local review for private material that automated scans can miss.
+
+- **After edits**, `preflight` checks unstaged changes, new non-ignored files, the full index, Git identities, and all three installed privacy hooks.
+- **Before staging**, `files` checks the explicit paths you plan to add. Review the exact staged diff locally before committing.
+- **At commit**, `pre-commit` checks the full index and Git identities. `commit-msg` scans the proposed message.
+- **Before push**, `pre-push` checks branch names and scans every commit reachable from the outgoing branches, including file snapshots, messages, and author and committer identities.
+
+[Install the Git hooks](#git-privacy-checks) in each clone. Optional [Codex development hooks](#codex-development-hooks) also check staging commands, run the privacy preflight after edits, and run tests for code, policy, or configuration changes.
 
 ## Table of contents
 
+- [Runtime security](#runtime-security)
+- [Development and operational governance](#development-and-operational-governance)
+  - [Models and worker limits](#models-and-worker-limits)
+  - [Git privacy and development checks](#git-privacy-and-development-checks)
 - [Workflow and architecture](#workflow-and-architecture)
   - [How the planner checks lookup access](#how-the-planner-checks-lookup-access)
   - [Signing key lifecycle](#signing-key-lifecycle)
@@ -54,7 +82,7 @@ In both modes, the local broker checks public HTTPS lookups against OPA. You con
     - [Disable general web search](#disable-general-web-search)
     - [Short-lived worker identities](#short-lived-worker-identities)
     - [Weighted source selection](#weighted-source-selection)
-    - [NYC safety example](#nyc-safety-example)
+    - [Amazon vs Google stock analysis](#amazon-vs-google-stock-analysis)
     - [Change and test a source permission](#change-and-test-a-source-permission)
     - [Outbound country blocking](#outbound-country-blocking)
       - [Set up GeoIP destination lookups](#set-up-geoip-destination-lookups)
@@ -65,7 +93,7 @@ In both modes, the local broker checks public HTTPS lookups against OPA. You con
 
 ## Workflow and architecture
 
-The client, orchestrator, workers, broker and OPA run locally. Each worker gets only the capabilities needed for its assignment. A request can include both research workers and text-only workers. See the [NYC safety example](#nyc-safety-example) for a plan that splits independent lookups across workers.
+The client, orchestrator, workers, broker and OPA run locally. Each worker gets only the capabilities needed for its assignment. A request can include both research workers and text-only workers. See the [Amazon vs Google stock analysis](#amazon-vs-google-stock-analysis) for a plan that splits independent lookups across workers.
 
 ### How the planner checks lookup access
 
@@ -323,7 +351,7 @@ agentMakita was built and tested on Windows with Windows Subsystem for Linux (WS
    ./restart_makita.sh
    ```
 
-   The default launch prompts for an OpenAI API key and runs the orchestrator in the foreground. For a key-free background launch, use `./restart_makita.sh --local` and pass `--local` to the text client. If you prefer manual foreground processes or lack a systemd user manager, [start the components individually](#start-the-components-individually). See [Restart agentMakita](#restart-agentmakita) for custom ports and existing services.
+   The default launch runs the orchestrator in the foreground. It checks the exported `CODEX_API_KEY` first, then `OPENAI_API_KEY`, and [prompts for a key](#set-the-codex-api-key) only if both are missing or blank. For a key-free background launch, use `./restart_makita.sh --local` and pass `--local` to the text client. If you prefer manual foreground processes or lack a systemd user manager, [start the components individually](#start-the-components-individually). See [Restart agentMakita](#restart-agentmakita) for custom ports and existing services.
 
 4. From a second terminal, send a public test prompt to the orchestrator. Add `--local` if you chose the background launch.
 
@@ -338,16 +366,16 @@ agentMakita was built and tested on Windows with Windows Subsystem for Linux (WS
 After setting up GeoIP, send a public request from a second terminal. The default client and launcher use port `8766`.
 
 ```bash
-python3 -B send_a2a.py --cloud 'What is the current weather in Seattle, Washington?'
+python3 -B send_a2a.py --cloud 'Compare Amazon (AMZN) and Google (GOOGL) by percentage change since the previous close. Use one quote worker per ticker, cite both sources and skip web search.'
 ```
 
 To run the same request with local inference, select `--local`.
 
 ```bash
-python3 -B send_a2a.py --local 'What is the current weather in Seattle, Washington?'
+python3 -B send_a2a.py --local 'Compare Amazon (AMZN) and Google (GOOGL) by percentage change since the previous close. Use one quote worker per ticker, cite both sources and skip web search.'
 ```
 
-If you set `MAKITA_PORT` for the restart script, use that value with `--port`. Public HTTPS lookups in both modes require OPA approval.
+If you set `MAKITA_PORT` for the restart script, use that value with `--port`. Public HTTPS lookups in both modes require OPA approval. The [stock comparison](#amazon-vs-google-stock-analysis) uses dedicated quote endpoints and works with [general web search disabled](#disable-general-web-search).
 
 To try [general web search](#general-web-search) with the bundled catalog, use public keywords and ask for citations.
 
@@ -374,6 +402,16 @@ python3 -B send_a2a.py --local 'Search the web for Python documentation. List th
 ## Shared defaults and personal overrides
 
 [model_defaults.toml](model_defaults.toml) ships with the repository. It sets the cloud and local models, the planner mode, the worker count and lifetime, and the ports for the orchestrator, standalone listener and OPA. Leave this file in place. Without a personal file, agentMakita reads these settings directly and creates no personal file. You still need the dependencies and access to the selected models.
+
+**Which file does the restart script use?** `./restart_makita.sh` and the Python entry points look for `~/.config/agentmakita/config.toml` first. If that file is absent, they use the Git-ignored `config.toml` beside `makita_config.py` in this checkout. Only one file supplies overrides. Passing `--config PATH` to a Python entry point selects that file explicitly.
+
+For example, to use Sol for cloud planning and keep all other defaults, put just this table in the selected file and restart the orchestrator. The running listener chooses the planner when it starts.
+
+```toml
+[orchestrator.planner]
+mode = "cloud"
+model = "gpt-6.2-sol"
+```
 
 To check the configuration from the repository root without starting a service or contacting a model provider, run the following commands.
 
@@ -429,7 +467,7 @@ To start with the [commented template](config.example.toml) instead, follow thes
 
 4. [Restart the affected listener](#restart-individual-listeners) to pick up the settings. A one-off command reads its settings each time. To use a different file, start the listener with `python3 -B orchestrator.py --config PATH`. This replaces the personal file for that process. Pass the same option to `send_a2a.py` and `smoke_a2a.py` so their port and response timeout match the listener. The client cannot change a running listener’s settings.
 
-To return to the shared defaults, comment out the overrides or move the personal file out of the way and restart affected listeners. Existing personal settings remain active until you do this. An explicit `--config PATH` must exist and still inherits the shared defaults.
+To return to the shared defaults, comment out the overrides in the selected file and restart affected listeners. An explicit `--config PATH` must exist and still inherits the shared defaults.
 
 Use the tables below in your personal file. The `[cloud]` and `[local]` model tables belong only in `model_defaults.toml`.
 
@@ -534,7 +572,7 @@ For cloud mode, open two terminals in the repository root on WSL or Linux with a
 source ./restart_makita.sh
 ```
 
-The script checks `CODEX_API_KEY` first, then `OPENAI_API_KEY`. If either contains a nonblank key, it skips the prompt. Otherwise, paste the key at the hidden prompt and press Enter. When sourced in Bash, the script exports a newly entered key as both variables. Later restarts in the same shell reuse the key. The exports last until you close that shell or run `unset CODEX_API_KEY OPENAI_API_KEY`. For a single launch, run `./restart_makita.sh`, which keeps a newly entered key scoped to that launch.
+The script checks `CODEX_API_KEY` first, then `OPENAI_API_KEY`. If either contains a nonblank key, it skips the prompt. If both are missing or blank, the script prompts with input hidden in a terminal and exits with an error in a noninteractive run. When sourced in Bash, the script exports a newly entered key as both variables. Later restarts in the same shell reuse the key. The exports last until you close that shell or run `unset CODEX_API_KEY OPENAI_API_KEY`. For a single launch, run `./restart_makita.sh`, which keeps a newly entered key scoped to that launch.
 
 After obtaining the key, the script checks LM Studio, OPA, and both agentMakita listeners and asks before restarting running components. If this checkout’s orchestrator already owns port `8766`, confirming the restart replaces it on the same port. This works for a foreground run and for the agentMakita user service. Leave Terminal 1 open while using the foreground orchestrator.
 
@@ -726,12 +764,13 @@ OPA denies a lookup unless an enabled source matches the request. The [Rego poli
 
 The catalog is the `makita_sources` object in [policies/sources.json](policies/sources.json). Each **source** has a unique ID and describes an allowed endpoint, its roles and the exact path and query patterns it accepts. A **capability** names the task a source can perform. For example, `yahoo_amzn_quote` and `cnbc_amzn_quote` are two sources for one capability, `stock_quote`. The [weights](#weighted-source-selection) put Yahoo first. Both sources allow only AMZN.
 
-The repository ships **12 source entries grouped into 11 capabilities**. These examples are active permissions when you load the bundled policy. Both cloud and local planners see the enabled worker capabilities from the running OPA instance. A worker also needs the capability in its signed assignment. Standalone and one-off runs use the `standalone` catalog. Planners and synthesizers cannot fetch URLs themselves.
+The repository ships **14 source entries grouped into 12 capabilities**. These examples are active permissions when you load the bundled policy. Both cloud and local planners see the enabled worker capabilities from the running OPA instance. A worker also needs the capability in its signed assignment. Standalone and one-off runs use the `standalone` catalog. Planners and synthesizers cannot fetch URLs themselves.
 
 | Capability | Permitted HTTPS GET |
 | --- | --- |
 | `general_web_search` | [DuckDuckGo Lite](https://duckduckgo.com/duckduckgo-help-pages/features/non-javascript) at `lite.duckduckgo.com/lite/?q={public_search_terms}`. Returns web results from beyond the providers below. [Disable this entry](#disable-general-web-search) to restrict lookups to those providers. |
 | `stock_quote` | Yahoo Finance, weight 100, at `query1.finance.yahoo.com/v8/finance/chart/AMZN?range=1d&interval=1d`. CNBC, weight 90, at `quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols=AMZN&requestMethod=itv&exthrs=1&output=json`. Both entries cover AMZN only. |
+| `googl_stock_quote` | Yahoo Finance, weight 100, at `query1.finance.yahoo.com/v8/finance/chart/GOOGL?range=1d&interval=1d`. CNBC, weight 90, at `quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols=GOOGL&requestMethod=itv&exthrs=1&output=json`. Both entries cover GOOGL only. |
 | `place_geocoding` | Open-Meteo at `geocoding-api.open-meteo.com/v1/search` with a URL-encoded public place name, `count=10`, and `language=en`. |
 | `weather_current_conditions` | Open-Meteo at `api.open-meteo.com/v1/forecast` with latitude, longitude, the configured temperature, humidity, weather code and wind speed fields, and `timezone=auto`. |
 | `weather_point_metadata` | National Weather Service at `api.weather.gov/points/{latitude},{longitude}`. The response supplies the daily and hourly forecast URLs. |
@@ -785,7 +824,7 @@ Look for `general_web_search` under `worker` for delegated requests and `standal
 2. Run `opa check --strict policies` from the repository root. For a catalog-only edit, reload OPA with `systemctl --user restart agentmakita-opa.service` or stop the foreground process and repeat [Start OPA](#start-opa).
 3. [Check both live catalogs](#check-whether-search-is-active) to confirm the change.
 
-With the other bundled entries unchanged, each list should contain ten capabilities including `stock_quote` and `place_geocoding`. Verify that `general_web_search` is absent from both. Once OPA loads the change it also denies new search requests from workers signed before the change. To restore search, set `enabled` to `true` and reload OPA. To disable all public lookups, set `makita_sources` to `{}` and reload OPA.
+With the other bundled entries unchanged, each list should contain 11 capabilities. Verify that `general_web_search` is absent and both `stock_quote` and `googl_stock_quote` are present. You can still run the [Amazon vs Google comparison](#amazon-vs-google-stock-analysis) in either inference mode. Once OPA loads the change it also denies new search requests from workers signed before the change. To restore search, set `enabled` to `true` and reload OPA. To disable all public lookups, set `makita_sources` to `{}` and reload OPA.
 
 #### Short-lived worker identities
 
@@ -811,30 +850,30 @@ python3 -B send_a2a.py 'Get the current weather for São Paulo, Brazil.'
 
 The worker resolves the public place name to coordinates, then fetches modeled current conditions in the same task. Coordinates supplied in the prompt skip geocoding. Include a state, province, or country to distinguish places with the same name. Both lookups require OPA authorization and pass through the destination-country checks. Measured station observations require a source that provides them. For a text-only deployment, set `makita_sources` to an empty object. [Open-Meteo geocoding](https://open-meteo.com/en/docs/geocoding-api) · [Open-Meteo current conditions](https://open-meteo.com/en/docs)
 
-#### NYC safety example
+#### Amazon vs Google stock analysis
 
-After updating the code and policies, [restart agentMakita and OPA](#restart-agentmakita) to load both. Then try a public request.
+**The two quote capabilities work even when [general web search is disabled](#disable-general-web-search).** This lets you scope each agent to a specific task. For a deployment dedicated to this comparison, enable only the four quote entries in [the catalog](policies/sources.json). After changing code and policies, [restart agentMakita and OPA](#restart-agentmakita) to load both.
+
+With at least two worker slots, try this request. Google refers to Alphabet Class A (`GOOGL`) here.
 
 ```bash
-python3 -B send_a2a.py 'Is it safe in New York City today?'
+python3 -B send_a2a.py 'Compare Amazon (AMZN) and Google (GOOGL) using one quote worker per ticker and no web search. Show the latest regular-session USD prices, timestamps, previous closes and sources. Which had the higher percentage change, and by how many percentage points? Flag missing data or mismatched sessions.'
 ```
 
-One possible plan uses four workers. The exact assignments depend on the model, the live catalog and the worker limit.
+The orchestrator asks the planner to split the lookups so both workers can run in parallel. Each worker independently confirms its capability before the orchestrator signs the assignment.
 
-| Task | Capabilities in the plan | What the result can establish |
+| Assignment | Signed capability | Permitted quotes |
 | --- | --- | --- |
-| Check recent city notices | `nyc_emergency_alerts_and_public_safety` | Recent official notices, their dates and affected areas. The feed only covers a short window. |
-| Check subway service | `nyc_subway_service_status` | Third-party route status and timestamp. Service changes alone do not establish a safety hazard. |
-| Check weather warnings | `place_geocoding`, `us_active_weather_alerts` | Active warnings for the selected point at lookup time. |
-| Estimate air quality | `place_geocoding`, `air_quality_current_estimates` | Modeled AQI and particulate levels at the selected point. Official air advisories require separate evidence. |
+| Amazon worker | `stock_quote` | AMZN only, from Yahoo Finance or CNBC |
+| Google worker | `googl_stock_quote` | GOOGL only, from Yahoo Finance or CNBC |
 
-Resolving the city name uses one of each coordinate-based worker's two lookups. Providing coordinates frees that lookup. Recent notices and subway status need no geocoding. The bundled sources cannot establish citywide safety or comprehensively verify incidents, events, other transit modes or local reporting. Missing results leave those questions open.
+With these assignments, OPA denies a worker access to the other ticker, a search engine or any other URL outside its two approved endpoints. Yahoo Finance ranks first and CNBC is the fallback. Both providers remain subject to [GeoIP checks](#outbound-country-blocking). Check the progress messages for the selected capabilities and the final broker diagnostics for successful lookups.
 
-Watch the progress messages for the selected capability names, an intentional text-only assignment, or a reason for skipping a task. A selection describes permission to request a lookup. Check the final diagnostics for the actual outcome of each broker action. If the new names are missing, [inspect the live OPA catalog](#change-and-test-a-source-permission).
+The synthesizer uses the workers’ evidence without making another request. For each stock, the percentage change is `100 × (regular-session price / previous close − 1)`. The difference between the two changes is measured in percentage points. Compare quotes from the same trading session, show both timestamps and cite the sources. If a provider omits the data needed for a comparison or the sessions differ, report the gap and leave the comparison open.
 
 #### Change and test a source permission
 
-1. Edit `makita_sources` in [policies/sources.json](policies/sources.json). For example, to allow a Yahoo quote for MSFT, copy `yahoo_amzn_quote` to a new entry named `yahoo_msft_quote`. In the copy, change `AMZN` to `MSFT` in both `path_pattern` and `path_template` and update the company and ticker in `notes`. Keep the exact host, anchored query pattern, roles, and `stock_quote` capability. This grants one additional ticker on one provider. To revoke it, remove the entry.
+1. Edit `makita_sources` in [policies/sources.json](policies/sources.json). For example, to allow a Yahoo quote for MSFT, copy `yahoo_amzn_quote` to a new entry named `yahoo_msft_quote`. In the copy, change `AMZN` to `MSFT` in both `path_pattern` and `path_template` and update the company and ticker in `notes`. Keep the exact host, anchored query pattern and roles. Set `capability` to `msft_stock_quote` so workers signed for `stock_quote` retain access to AMZN alone. To revoke it, remove the entry.
 
 2. From the repository root, validate the policy and evaluate a standalone request offline. The second command prints `true` for the existing AMZN entry. Change the ticker in the test path to `MSFT` to check the new permission, then change the role to `synthesizer` to confirm it returns `false`.
 
@@ -861,7 +900,7 @@ To change the authorization logic itself, edit [policies/makita.rego](policies/m
 
 #### Outbound country blocking
 
-The bundled OPA policy denies brokered HTTPS lookups if any resolved destination is in China (`CN`), North Korea (`KP`), or Russia (`RU`). Edit `makita_blocked_destination_countries` in [policies/sources.json](policies/sources.json) to change the list. The broker resolves the hostname once, looks up each public IPv4 and IPv6 address locally, and sends the resulting country codes to OPA as `destination_countries`. If OPA approves them all, the broker uses those same addresses for the connection and verifies TLS against the original hostname.
+The bundled OPA policy denies brokered HTTPS lookups if any resolved destination is in China (`CN`), Iran (`IR`), North Korea (`KP`), Russia (`RU`), Turkey (`TR`), or Ukraine (`UA`). Edit `makita_blocked_destination_countries` in [policies/sources.json](policies/sources.json) to change the list. The broker resolves the hostname once, looks up each public IPv4 and IPv6 address locally, and sends the resulting country codes to OPA as `destination_countries`. If OPA approves them all, the broker uses those same addresses for the connection and verifies TLS against the original hostname.
 
 The country lookup uses the IP address of the provider’s server. For weather, the city in the prompt is a separate input to the weather provider.
 

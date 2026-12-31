@@ -83,8 +83,8 @@ exit 0
         path.write_text('#!/bin/sh\necho "$(basename "$0") $*" >> "$ACTIONS"\n' + body + "\n")
         path.chmod(0o755)
 
-    def listener(self, script):
-        proc = subprocess.Popen([sys.executable, "-B", script, "--port", "0", "--existing"], cwd=self.repo,
+    def listener(self, script, *, python=sys.executable):
+        proc = subprocess.Popen([python, "-B", script, "--port", "0", "--existing"], cwd=self.repo,
                                 stdout=subprocess.PIPE, text=True)
         def cleanup():
             proc.terminate()
@@ -158,6 +158,24 @@ print("foreground exit")
         self.assertIsNotNone(old.poll())
         self.assertNotIn("stop -- agentmakita-orchestrator.service", actions)
 
+    def test_restart_after_python_upgrade(self):
+        python = self.repo / "python3"
+        shutil.copy(sys.executable, python)
+        old, port = self.listener("orchestrator.py", python=python)
+        python.unlink()
+        result, _ = self.restart(port)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn(f"orchestrator.py (PID {old.pid}, port {port})", result.stdout)
+        self.assertIsNotNone(old.poll())
+
+    def test_literal_deleted_suffix_does_not_match_python(self):
+        python = self.repo / "python3 (deleted)"
+        shutil.copy(sys.executable, python)
+        old, port = self.listener("orchestrator.py", python=python)
+        result, _ = self.restart(port)
+        self.assertIn("not this checkout", result.stdout)
+        self.assertIsNone(old.poll())
+
     def test_restart_inherits_custom_ports_without_environment_overrides(self):
         old, port = self.listener("orchestrator.py")
         config = self.repo / ".config" / "agentmakita" / "config.toml"
@@ -208,6 +226,7 @@ print("foreground exit")
                     self.assertEqual(result.returncode, 0, result.stdout)
                     self.assertIn("identity --check-opa 8181", actions)
                     if extra:
+                        self.assertNotIn("cmp:", result.stdout)
                         self.assertIn("restart -- agentmakita-opa.service", actions)
                         self.assertNotIn("systemd-run", actions)
                     else:

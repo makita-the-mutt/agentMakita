@@ -42,8 +42,13 @@ def identify(pid: int, script: Path) -> str:
         argv.pop(0)
     if argv and argv[0] == b"--":
         argv.pop(0)
+    # Linux appends " (deleted)" when an upgrade unlinks a running interpreter.
+    exe = proc / "exe"
+    interpreter = exe.readlink().name
+    if interpreter.endswith(" (deleted)") and exe.stat().st_nlink == 0:
+        interpreter = interpreter.removesuffix(" (deleted)")
     if (proc.stat().st_uid != os.getuid()
-            or not re.fullmatch(r"python3(?:\.\d+)?", (proc / "exe").readlink().name)
+            or not re.fullmatch(r"python3(?:\.\d+)?", interpreter)
             or not argv or not argv[0] or argv[0].startswith(b"-")
             or (proc / "cwd" / os.fsdecode(argv[0])).resolve() != script.resolve()
             or any(arg.split(b"=", 1)[0] == b"--worker-run-id" for arg in argv[1:])):

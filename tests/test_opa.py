@@ -241,6 +241,35 @@ class PolicyTests(unittest.TestCase):
         context = self.worker_policy(command, ["place_geocoding"])
         self.assertEqual(evaluate("worker")[:2], [False, False])
 
+    @unittest.skipUnless(shutil.which("opa"), "OPA CLI is unavailable")
+    def test_quote_workers_are_ticker_scoped_without_web_search(self):
+        query = ("[data.makita.worker_allow, data.makita.worker_allow_destinations, data.makita.sources] "
+                 "with data.makita_sources.duckduckgo_lite.enabled as false")
+        for cap, ticker, other in (("stock_quote", "AMZN", "GOOGL"), ("googl_stock_quote", "GOOGL", "AMZN")):
+            command = ["opa", "eval", "--data", "policies", "--stdin-input", "--format", "raw", query]
+            context = self.worker_policy(command, [cap])
+            urls = [
+                f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?range=1d&interval=1d",
+                "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol"
+                f"?symbols={ticker}&requestMethod=itv&exthrs=1&output=json",
+            ]
+            denied = [SEARCH_URL]
+            for url in urls:
+                denied.extend([url.replace(ticker, other), url.replace(ticker, "GOOG"), url + "&extra=1"])
+            for target in urls + denied:
+                with self.subTest(cap=cap, target=target):
+                    action = {
+                        **context, "resource": resource(target), "role": "worker", "method": "GET",
+                        "tool": "fetch_public_url_with_query", "destination_countries": ["US"],
+                        "expires_at_ns": time.time_ns() + 60 * SECOND,
+                    }
+                    result = subprocess.run(command, input=json.dumps(action), cwd=Path(__file__).resolve().parents[1],
+                                            check=True, text=True, capture_output=True)
+                    allowed, destinations, catalog = json.loads(result.stdout)
+                    self.assertEqual([allowed, destinations], [target in urls] * 2)
+                    self.assertNotIn("general_web_search", catalog)
+                    self.assertEqual([entry["url_template"] for entry in catalog[cap]], urls)
+
     # Check that only a JSON boolean true from OPA grants permission.
     @patch("opa_broker.HTTPConnection")
     def test_only_explicit_boolean_true_allows_execution(self, connect):
@@ -380,8 +409,9 @@ class PolicyTests(unittest.TestCase):
                    "data.makita.allow_destinations"]
         action.update(self.worker_policy(command))
         for countries, expected in [
-            (["US", "CA"], True), (["CN"], False), (["KP"], False),
-            (["US", "RU"], False), (["US", None], False), ([], False), ("US", False),
+            (["US", "CA"], True), (["CN"], False), (["IR"], False), (["KP"], False),
+            (["US", "RU"], False), (["US", "TR"], False), (["US", "UA"], False),
+            (["US", None], False), ([], False), ("US", False),
         ]:
             with self.subTest(countries=countries):
                 result = subprocess.run(command, input=json.dumps({**action, "destination_countries": countries}),
@@ -499,6 +529,19 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual("general_web_search" in prompt, enabled)
                 self.assertEqual("General web search is unavailable" in prompt, not enabled)
                 self.assertNotIn("duckduckgo.com", prompt)
+
+    @patch("orchestrator.source_catalog", return_value={"stock_quote": [{}], "googl_stock_quote": [{}]})
+    @patch("orchestrator._ask_codex", return_value=plan(answer="Direct response"))
+    @patch("orchestrator.ask_codex", return_value=plan(answer="Direct response"))
+    def test_planners_identify_quote_capabilities_without_search(self, local, hosted, catalog):
+        for cloud, planner in ((False, local), (True, hosted)):
+            orchestrate("Compare Amazon and Google stocks", model="local", workers=["local", "local"],
+                        progress=Mock(), cloud_model="planner", public_planning=cloud, cloud_api_key=FAKE_CODEX_KEY)
+            prompt = planner.call_args.args[0]
+            self.assertIn("stock_quote only for Amazon (AMZN)", prompt)
+            self.assertIn("googl_stock_quote only for Google parent Alphabet Class A (GOOGL)", prompt)
+            self.assertIn("one quote worker per ticker", prompt)
+            self.assertNotIn("general_web_search", prompt)
 
     @patch("orchestrator.worker_task")
     @patch("orchestrator.ask_codex")
@@ -648,8 +691,10 @@ mode = "cloud"
 [standalone.default]
 port = 9103
 """)
-            personal = Path(directory) / "config.toml"
+            personal = Path(directory) / "personal.toml"
+            checkout = Path(directory) / "config.toml"
             with patch("makita_config.MODEL_DEFAULTS_PATH", path), patch("makita_config.CONFIG_PATH", personal), \
+                    patch("makita_config.CHECKOUT_CONFIG_PATH", checkout), \
                     patch("sys.argv", ["orchestrator.py"]):
                 self.assertEqual(local_model(), "base")
                 orchestrator_main()
@@ -665,6 +710,14 @@ port = 9103
                 self.assertEqual(options["cloud_synthesis_model"], "cloud-summary")
                 self.assertEqual(options["cloud_workers"], ["cloud-work"] * 3)
 
+                checkout.write_text('[orchestrator.planner]\nmode = "cloud"\nmodel = "gpt-6.2-sol"\n')
+                orchestrator_main()
+                serve.call_args.args[1]("test")
+                options = run.call_args.kwargs
+                self.assertEqual(options["cloud_model"], "gpt-6.2-sol")
+                self.assertEqual(options["cloud_synthesis_model"], "cloud-summary")
+                self.assertEqual(options["cloud_workers"], ["cloud-work"] * 3)
+
                 os.environ["MAKITA_LOCAL_MODEL"] = "env"
                 personal.write_text('[orchestrator]\nsynthesizer = "saved"\n')
                 orchestrator_main()
@@ -673,6 +726,7 @@ port = 9103
                 self.assertEqual(options["model"], "saved")
                 self.assertEqual(options["planner_model"], "saved")
                 self.assertEqual(options["workers"], ["env"] * 3)
+                self.assertEqual(options["cloud_model"], "cloud-plan")
                 self.assertEqual(options["cloud_workers"], ["cloud-work"] * 3)
 
     def test_worker_timeout_requires_positive_integer(self):
@@ -685,7 +739,8 @@ port = 9103
         args = argparse.Namespace(config=None)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.toml"
-            with patch("makita_config.CONFIG_PATH", path):
+            with patch("makita_config.CONFIG_PATH", path), \
+                    patch("makita_config.CHECKOUT_CONFIG_PATH", path.with_name("checkout.toml")):
                 defaults = load_config(parser, args)
                 self.assertFalse(path.exists())
                 self.assertEqual(defaults["orchestrator"]["max_workers"], 5)
@@ -713,12 +768,20 @@ model = "local-agent"
                 self.assertEqual(shared_defaults()["orchestrator"], defaults["orchestrator"])
 
     def test_config_cli_ports_with_and_without_personal_file(self):
-        script = Path(__file__).resolve().parents[1] / "makita_config.py"
+        repo = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as directory:
+            checkout = Path(directory) / "checkout"
+            checkout.mkdir()
+            script = checkout / "makita_config.py"
+            shutil.copy(repo / "makita_config.py", script)
+            shutil.copy(repo / "model_defaults.toml", checkout)
+            (Path(directory) / "config.toml").write_text("invalid TOML")
             path = Path(directory) / ".config" / "agentmakita" / "config.toml"
             command = ["python3", "-B", str(script), "--ports"]
             options = dict(cwd=directory, env=dict(os.environ, HOME=directory), capture_output=True, text=True)
             self.assertEqual(subprocess.run(command, check=True, **options).stdout.strip(), "8766 8765 8181")
+            (checkout / "config.toml").write_text("[orchestrator]\nport = 9104\n")
+            self.assertEqual(subprocess.run(command, check=True, **options).stdout.strip(), "9104 8765 8181")
             missing = subprocess.run([*command, "--config", str(path)], **options)
             self.assertNotEqual(missing.returncode, 0)
             self.assertIn("does not exist", missing.stderr)

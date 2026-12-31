@@ -214,9 +214,17 @@ def agent_card(port: int) -> dict:
 
 def search_guidance(catalog: dict) -> str:
     """Keep planning and independent capability selection aligned with the live catalog."""
+    quotes = ""
+    if "stock_quote" in catalog:
+        quotes += "Use stock_quote only for Amazon (AMZN) quotes. "
+    if "googl_stock_quote" in catalog:
+        quotes += "Use googl_stock_quote only for Google parent Alphabet Class A (GOOGL) quotes. "
+    if quotes:
+        quotes += ("For these quotes and comparisons, use only the corresponding quote capabilities. "
+                   "Request regular-session prices, timestamps and previous closes for comparisons. ")
     if "general_web_search" not in catalog:
-        return "General web search is unavailable. "
-    return (
+        return quotes + "General web search is unavailable. "
+    return quotes + (
         "Prefer specific capabilities for tasks they cover. Use general_web_search for explicit "
         "web searches or public research without a suitable specific capability. Use only public "
         "keywords. Search provides snippets and links, never permission to open arbitrary URLs. "
