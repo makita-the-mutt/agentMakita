@@ -26,7 +26,7 @@ from makita_config import (
     CODEX_KEY_ENV, MODEL_HELP, add_config_argument, add_opa_argument, configured_model, load_config,
     local_environment, local_model, opa_port, shared_defaults,
 )
-from opa_broker import ACTION_SECONDS, ActionError, PolicySession, perform_action, source_catalog
+from opa_broker import ACTION_SECONDS, ActionError, ListingCheck, PolicySession, perform_action, source_catalog
 
 VERSION = "1.0"
 RPC_PATH = "/a2a"
@@ -215,10 +215,23 @@ def agent_card(port: int) -> dict:
 def search_guidance(catalog: dict) -> str:
     """Keep planning and independent capability selection aligned with the live catalog."""
     quotes = ""
-    if "stock_quote" in catalog:
+    if "stock_symbol_lookup" in catalog:
         quotes = (
-            "Use only stock_quote for stock prices and quote comparisons across all tickers. "
-            "Use the supplied ticker or infer it from an unambiguous company name. "
+            "Use stock_symbol_lookup for company names, ticker discovery and listing checks, even for "
+            "companies you believe are private. Never infer listing status from memory or a missing match. "
+        )
+        if "stock_quote" in catalog:
+            quotes += (
+                "A price by company name needs both stock_symbol_lookup and stock_quote in that order. "
+                "A price for an explicitly supplied ticker needs only stock_quote. "
+            )
+    if "stock_quote" in catalog:
+        if "stock_symbol_lookup" not in catalog:
+            quotes += (
+                "Use only stock_quote for stock prices and quote comparisons with explicit tickers. "
+                "If no ticker was supplied, ask for one. Listing verification is unavailable. "
+            )
+        quotes += (
             "Ask for clarification if the listing is unclear. Use one uppercase ticker per GET. "
             "Request regular-session prices, timestamps, currencies and previous closes for comparisons. "
         )
@@ -340,6 +353,7 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
     }
     diagnostics = []
     results = {}
+    listing = ListingCheck() if policy.identity and "stock_symbol_lookup" in policy.identity.caps else None
     invocation_id = policy.identity.invocation_id if policy.identity else str(uuid4())
     if text_only:
         response_format = (
@@ -398,18 +412,31 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
             except (KeyError, ValueError, RecursionError):
                 raise RpcError(-32603, f"{name} did not return a valid OPA response.") from None
             if not url:
+                if listing is not None and not listing.matches:
+                    if listing.matches is None and remaining:
+                        guidance += "Use the symbol lookup endpoint before answering. Do not guess listing status.\n"
+                        continue
+                    source = f" No usable equity match from {listing.source}." if listing.source else ""
+                    return InferenceReply("Listing unverified. Ask for the ticker and exchange." + source, diagnostics)
                 answer = json.dumps(parsed) if schema else parsed["answer"]
                 if not answer.strip():
                     if results and remaining:
                         continue
                     raise RpcError(-32603, f"{name} returned an empty OPA response.")
+                if listing is not None:
+                    evidence = json.dumps(listing.matches, ensure_ascii=False)
+                    if listing.quote_source:
+                        answer = f"Quote response from {listing.quote_source}\n{answer}"
+                    elif "stock_quote" in policy.identity.caps:
+                        answer = "No quote retrieved. Confirm the issuer, ticker and exchange before comparing prices."
+                    answer = f"Equity candidates from {listing.source}: {evidence}\n{answer}"
                 return InferenceReply(answer, diagnostics)
             if not remaining:
                 raise RpcError(-32603, f"{name} exceeded the limit of two OPA lookup attempts.")
             if url not in results:
                 if deadline - monotonic() <= ACTION_SECONDS:
                     raise RpcError(-32603, "The OPA inference deadline leaves too little time for another lookup.")
-                results[url], note = perform_action(url, policy, invocation_id)
+                results[url], note = perform_action(url, policy, invocation_id, listing=listing)
                 diagnostics.append(note)
     except RpcError as error:
         if diagnostics:

@@ -274,6 +274,57 @@ def search_results(html: str) -> str:
     return json.dumps({"search_results": parser.results[:10]}, ensure_ascii=False)
 
 
+def stock_symbols(text: str) -> list[dict]:
+    """Keep only bounded equity identifiers, issuer names and exchange labels."""
+    try:
+        payload = json.loads(text)
+        quotes = payload.get("quotes") if isinstance(payload, dict) else None
+    except (ValueError, RecursionError):
+        quotes = None
+    if not isinstance(quotes, list):
+        raise ActionError("Yahoo Finance returned an invalid symbol lookup response.")
+    matches = []
+    for entry in quotes[:10]:
+        if not isinstance(entry, dict) or entry.get("quoteType") != "EQUITY":
+            continue
+        symbol = entry.get("symbol")
+        name = entry.get("longname") or entry.get("shortname")
+        exchange = entry.get("exchDisp") or entry.get("exchange")
+        if not all(isinstance(value, str) and value.strip() for value in (symbol, name, exchange)):
+            continue
+        if not re.fullmatch(r"[A-Z0-9]{1,10}([.-][A-Z0-9]{1,4}){0,2}", symbol):
+            continue
+        # Some leveraged funds also appear under EQUITY in the provider's results.
+        if re.search(r"\b(?:ETF|ETN)\b", name, re.IGNORECASE):
+            continue
+        matches.append({"symbol": symbol, "name": name[:160], "exchange": exchange[:60]})
+    return matches
+
+
+def symbol_endpoint(target: dict) -> bool:
+    return target["host"] == "query1.finance.yahoo.com" and target["path"] == "/v1/finance/search"
+
+
+@dataclass
+class ListingCheck:
+    """Keep a worker's symbol evidence across its two independently authorized GETs."""
+    source: str = ""
+    matches: list[dict] | None = None
+    quote_source: str = ""
+
+    def check_order(self, target: dict) -> None:
+        if symbol_endpoint(target):
+            return
+        if target["host"] == "query1.finance.yahoo.com" and target["path"].startswith("/v8/finance/chart/"):
+            symbol = target["path"].rsplit("/", 1)[-1]
+        elif target["host"] == "quote.cnbc.com":
+            symbol = parse_qs(target.get("query", "")).get("symbols", [""])[0]
+        else:
+            return
+        if not any(match["symbol"] == symbol for match in self.matches or []):
+            raise ActionError("Resolve the company first and quote only a returned equity symbol.")
+
+
 # Fetch a bounded text or JSON response from a vetted address and verify TLS for the original host.
 def fetch(target: dict, addresses: list) -> str:
     host = target["host"]
@@ -312,6 +363,8 @@ def fetch(target: dict, addresses: list) -> str:
         text = data.decode("utf-8", errors="replace")
         if host == "lite.duckduckgo.com" and target["path"] == "/lite/":
             return search_results(text)
+        if symbol_endpoint(target):
+            return json.dumps({"equities": stock_symbols(text)}, ensure_ascii=False)
         return text
     except (OSError, HTTPException):
         raise ActionError("Public HTTPS connection, TLS verification, or response read failed.") from None
@@ -338,7 +391,8 @@ def execute(port: int, action: dict) -> dict:
 
 
 # Run one uniquely identified lookup in a time-limited subprocess and return its output and diagnostic.
-def perform_action(url: str, session: PolicySession, invocation_id: str) -> tuple[str, str]:
+def perform_action(url: str, session: PolicySession, invocation_id: str,
+                   listing: ListingCheck | None = None) -> tuple[str, str]:
     action_id = str(uuid4())
     started = time.monotonic()
     try:
@@ -349,6 +403,8 @@ def perform_action(url: str, session: PolicySession, invocation_id: str) -> tupl
             if not session.identity.caps:
                 raise ActionError("No lookup capabilities were granted to this worker.")
         target = resource(url)
+        if listing is not None:
+            listing.check_order(target)
         # Use a distinct tool ID so policies predating query support reject these requests.
         action = {
             "action_id": action_id, "run_id": session.run_id, "invocation_id": invocation_id,
@@ -376,6 +432,12 @@ def perform_action(url: str, session: PolicySession, invocation_id: str) -> tupl
         result = {"status": "blocked or failed", "text": "The OPA action could not run."}
     label = f"OPA action {action_id}"
     if result["status"] == "succeeded":
+        if listing is not None:
+            if symbol_endpoint(target):
+                listing.source = url
+                listing.matches = json.loads(result["text"])["equities"]
+            elif target["host"] in ("query1.finance.yahoo.com", "quote.cnbc.com"):
+                listing.quote_source = url
         return f"{label} returned from {url}:\n{result['text']}", f"{label}: public HTTPS GET succeeded."
     note = f"{label}: {result['text']}"
     if result["status"] == "denied":

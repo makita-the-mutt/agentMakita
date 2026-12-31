@@ -26,7 +26,7 @@ from a2a_server import (
 from makita_config import add_opa_argument, load_config, local_model, opa_port, shared_defaults, validate
 from opa_broker import (
     ActionError, PolicySession, authorize, destination_countries, execute, fetch, perform_action,
-    public_address, resolve_public, resource,
+    public_address, resolve_public, resource, stock_symbols,
 )
 from orchestrator import PLAN_SCHEMA, main as orchestrator_main, orchestrate, orchestrator_card, worker_task
 from run_agent import main as one_off_main
@@ -36,6 +36,7 @@ FAKE_CODEX_KEY = "-".join(("test", "codex"))
 FAKE_OPENAI_KEY = "-".join(("test", "openai"))
 
 SEARCH_URL = "https://lite.duckduckgo.com/lite/?q=python+documentation"
+SYMBOL_URL = "https://query1.finance.yahoo.com/v1/finance/search?q=Anthropic&quotesCount=10&newsCount=0&listsCount=0"
 GEOCODE_URL = "https://geocoding-api.open-meteo.com/v1/search?name=S%C3%A3o%20Paulo%2C%20Brazil&count=10&language=en"
 CURRENT_URL = (
     "https://api.open-meteo.com/v1/forecast?latitude=-23.5475&longitude=-46.63611"
@@ -282,11 +283,90 @@ class PolicyTests(unittest.TestCase):
         check(templates[0].format(ticker="AAPL/META"), False)
         check(templates[1].format(ticker="AAPL%2CMETA"), False)
         check(SEARCH_URL, False)
+        check(SYMBOL_URL, False)
+
+        command = base.copy()
+        context = self.worker_policy(command, ["stock_symbol_lookup"])
+        check(SYMBOL_URL, True)
+        check(SYMBOL_URL.replace("Anthropic", "Amazon+Inc"), True, role="standalone")
+        for invalid in (SYMBOL_URL + "&other=1", SYMBOL_URL.replace("newsCount=0", "newsCount=1"),
+                        SYMBOL_URL.replace("Anthropic", "A" * 81), SEARCH_URL, templates[0].format(ticker="ANT")):
+            check(invalid, False)
+
+        command = base.copy()
+        context = self.worker_policy(command, ["stock_symbol_lookup", "stock_quote"])
+        check(SYMBOL_URL, True)
+        check(templates[0].format(ticker="ANT"), True)
+        check(SEARCH_URL, False)
 
         command = base.copy()
         context = self.worker_policy(command, ["place_geocoding"])
         for template in templates:
             check(template.format(ticker="AAPL"), False)
+
+    def test_symbol_results_are_bounded_equity_candidates(self):
+        equity = {"quoteType": "EQUITY", "symbol": "ANT", "longname": "Anthropic, PBC", "exchange": "NMS"}
+        data = {"quotes": [equity, dict(equity, quoteType="FUTURE"), dict(equity, symbol="BAD?"),
+                           dict(equity, longname="Daily Leveraged ETF"), dict(equity, exchange=None),
+                           dict(equity, symbol="ANT.T", exchange="JPX")], "news": ["irrelevant"]}
+        self.assertEqual(stock_symbols(json.dumps(data)), [
+            {"symbol": "ANT", "name": "Anthropic, PBC", "exchange": "NMS"},
+            {"symbol": "ANT.T", "name": "Anthropic, PBC", "exchange": "JPX"},
+        ])
+        for invalid in ("{}", "bad response", '{"quotes":{}}'):
+            with self.assertRaises(ActionError):
+                stock_symbols(invalid)
+
+    @patch("opa_broker.subprocess.run")
+    @patch("a2a_server._ask_codex")
+    def test_worker_requires_symbol_evidence_before_quote(self, infer, runner):
+        def response(url="", answer=""):
+            return InferenceReply(json.dumps({"fetch_url": url, "answer": answer}))
+
+        def success(data):
+            return Mock(stdout=json.dumps({"status": "succeeded", "text": json.dumps(data)}))
+
+        catalog = {"stock_symbol_lookup": [{}], "stock_quote": [{}]}
+        match = {"symbol": "ANT", "name": "Anthropic, PBC", "exchange": "NMS"}
+        for ticker, matches, count in (("ANT", [match], 2), ("META", [match], 1), ("ANT", [], 1)):
+            with self.subTest(ticker=ticker, matches=matches):
+                runner.reset_mock()
+                identity, _ = self.worker_fixture(caps=list(catalog))
+                self.assertTrue(identity.claim_task("test"))
+                session = PolicySession(8181, "run", "worker", identity)
+                url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?range=1d&interval=1d"
+                infer.side_effect = [response(SYMBOL_URL), response(url), response(answer="worker summary")]
+                runner.side_effect = [success({"equities": matches}), success({"price": 1})]
+                reply = ask_codex("test", policy=session, catalog=catalog)
+                self.assertEqual(runner.call_count, count)
+                self.assertIn(SYMBOL_URL, reply.text)
+                self.assertIn("Anthropic, PBC" if matches else "Listing unverified", reply.text)
+                if not matches:
+                    self.assertNotIn("worker summary", reply.text)
+                if count == 1:
+                    self.assertIn("returned equity symbol", reply.diagnostics[-1])
+                    self.assertNotIn("worker summary", reply.text)
+                else:
+                    self.assertIn(url, reply.text)
+                    self.assertIn("worker summary", reply.text)
+
+    @patch("opa_broker.subprocess.run")
+    @patch("a2a_server._ask_codex")
+    def test_ambiguous_listing_leaves_quote_unverified(self, infer, runner):
+        catalog = {"stock_symbol_lookup": [{}], "stock_quote": [{}]}
+        identity, _ = self.worker_fixture(caps=list(catalog))
+        self.assertTrue(identity.claim_task("test"))
+        matches = [{"symbol": symbol, "name": "Alphabet", "exchange": "NMS"} for symbol in ("GOOG", "GOOGL")]
+        runner.return_value.stdout = json.dumps({"status": "succeeded", "text": json.dumps({"equities": matches})})
+        infer.side_effect = [
+            InferenceReply(json.dumps({"fetch_url": SYMBOL_URL.replace("Anthropic", "Alphabet"), "answer": ""})),
+            InferenceReply(json.dumps({"fetch_url": "", "answer": "Pick a class."})),
+        ]
+        reply = ask_codex("test", policy=PolicySession(8181, "run", "worker", identity), catalog=catalog)
+        runner.assert_called_once()
+        self.assertIn("No quote retrieved", reply.text)
+        self.assertIn('"GOOG"', reply.text)
+        self.assertIn('"GOOGL"', reply.text)
 
     # Check that only a JSON boolean true from OPA grants permission.
     @patch("opa_broker.HTTPConnection")
@@ -564,6 +644,51 @@ class PolicyTests(unittest.TestCase):
                 self.assertEqual("general_web_search" in prompt, enabled)
                 self.assertEqual("General web search is unavailable" in prompt, not enabled)
                 self.assertNotIn("duckduckgo.com", prompt)
+
+    @patch("orchestrator.source_catalog", return_value={"stock_quote": [{}], "stock_symbol_lookup": [{}]})
+    @patch("orchestrator.worker_task", return_value={"worker": "test", "reply": "ANT listing evidence"})
+    @patch("orchestrator._ask_codex")
+    @patch("orchestrator.ask_codex")
+    def test_three_company_plan_verifies_unknown_listing_without_web_search(self, local, hosted, worker, catalog):
+        stale = plan(answer="Anthropic is privately held.")
+        repaired = InferenceReply(json.dumps({"answer": "", "tasks": [], "stocks": [
+            {"company": company, "ticker": ticker, "listing": "", "quote": True}
+            for company, ticker in (("Amazon", "AMZN"), ("Google", "GOOGL"), ("Anthropic", "ANT"))
+        ]}))
+        for cloud in (False, True):
+            worker.reset_mock()
+            hosted.side_effect = [stale, repaired]
+            local.side_effect = ([] if cloud else [stale, repaired]) + [InferenceReply("summary")]
+            reply = orchestrate("Compare Amazon (AMZN), Google (GOOGL) and Anthropic stock", model="local",
+                                workers=["local"] * 3, progress=Mock(), cloud_model="planner",
+                                public_planning=cloud, cloud_api_key=FAKE_CODEX_KEY)
+            self.assertEqual(reply.text, "summary")
+            grants = {call.args[1].split()[1].rstrip("."): call.kwargs["capabilities"]
+                      for call in worker.call_args_list}
+            self.assertEqual(grants, {"Amazon": ["stock_quote"], "Google": ["stock_quote"],
+                                      "Anthropic": ["stock_symbol_lookup", "stock_quote"]})
+            synthesis = local.call_args.args[0]
+            self.assertIn("ANT listing evidence", synthesis)
+            self.assertIn("Prioritize retrieved evidence", synthesis)
+            self.assertNotIn("privately held", synthesis + str(reply.diagnostics))
+
+    @patch("orchestrator.source_catalog", return_value={"stock_symbol_lookup": [{}]})
+    @patch("orchestrator.ask_codex", return_value=plan(answer="Anthropic is privately held."))
+    def test_repeated_private_claim_remains_unverified(self, infer, catalog):
+        reply = orchestrate("Is Anthropic public?", model="local", workers=["local"], progress=Mock())
+        self.assertEqual(infer.call_count, 2)
+        self.assertIn("unverified", reply.text)
+        self.assertNotIn("privately held", reply.text)
+
+    @patch("orchestrator.source_catalog", return_value={"stock_quote": [{}]})
+    @patch("orchestrator.worker_task")
+    @patch("orchestrator.ask_codex")
+    def test_missing_symbol_capability_cannot_turn_a_guessed_ticker_into_a_quote(self, infer, worker, catalog):
+        stock = {"company": "Anthropic", "ticker": "ANT", "listing": "", "quote": True}
+        infer.return_value = InferenceReply(json.dumps({"answer": "", "tasks": [], "stocks": [stock]}))
+        reply = orchestrate("Check Anthropic stock", model="local", workers=["local"], progress=Mock())
+        worker.assert_not_called()
+        self.assertIn("Supply a ticker", reply.text)
 
     @patch("orchestrator.source_catalog", return_value={"stock_quote": [{}]})
     @patch("orchestrator._ask_codex", return_value=plan(answer="Direct response"))
