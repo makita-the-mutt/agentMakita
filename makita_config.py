@@ -80,7 +80,7 @@ def shared_defaults() -> dict:
                 models[name] = value.strip()
         validate({key: value for key, value in defaults.items() if key not in modes})
         for field in ("a2a.opa_port", "orchestrator.port", "orchestrator.max_workers",
-                      "orchestrator.planner.mode", "standalone.default.port"):
+                      "orchestrator.worker_timeout_seconds", "orchestrator.planner.mode", "standalone.default.port"):
             value = defaults
             for key in field.split("."):
                 if key not in value:
@@ -104,8 +104,9 @@ def backend(value: object, name: str, *extra: str, with_mode: bool = True) -> No
             raise ValueError(f"{name}.{field} must be a non-empty string")
     if "port" in settings and (type(settings["port"]) is not int or not 0 <= settings["port"] <= 65535):
         raise ValueError(f"{name}.port must be an integer from 0 through 65535")
-    if "max_workers" in settings and (type(settings["max_workers"]) is not int or settings["max_workers"] < 1):
-        raise ValueError(f"{name}.max_workers must be a positive integer")
+    for field in ("max_workers", "worker_timeout_seconds"):
+        if field in settings and (type(settings[field]) is not int or settings[field] < 1):
+            raise ValueError(f"{name}.{field} must be a positive integer")
 
 
 # Check the structure and values of every supported agentMakita configuration section.
@@ -117,8 +118,8 @@ def validate(config: dict) -> None:
     if "opa_port" in a2a and (type(port) is not int or not 1 <= port <= 65535):
         raise ValueError("a2a.opa_port must be an integer from 1 through 65535")
     orchestrator = config.get("orchestrator", {})
-    backend(orchestrator, "orchestrator", "port", "max_workers", "planner", "synthesizer", "cloud_synthesizer",
-            "cloud_model")
+    backend(orchestrator, "orchestrator", "port", "max_workers", "worker_timeout_seconds", "planner",
+            "synthesizer", "cloud_synthesizer", "cloud_model")
     backend(orchestrator.get("planner", {}), "orchestrator.planner")
     workers = table(config.get("workers", {}), "workers", {"defaults", "slots"})
     backend(workers.get("defaults", {}), "workers.defaults", "cloud_model")

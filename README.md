@@ -23,6 +23,7 @@ In both modes, the local broker checks public HTTPS lookups against OPA. You con
 - [Workflow and architecture](#workflow-and-architecture)
   - [How the planner checks lookup access](#how-the-planner-checks-lookup-access)
   - [How a worker gets its identity](#how-a-worker-gets-its-identity)
+  - [Worker identity lifecycle and trust boundaries](#worker-identity-lifecycle-and-trust-boundaries)
   - [How OPA authorizes a lookup](#how-opa-authorizes-a-lookup)
   - [Request flows](#request-flows)
 - [Getting started](#getting-started)
@@ -30,6 +31,7 @@ In both modes, the local broker checks public HTTPS lookups against OPA. You con
   - [Dependencies](#dependencies)
 - [Shared defaults and personal overrides](#shared-defaults-and-personal-overrides)
   - [Set up your personal config.toml](#set-up-your-personal-configtoml)
+  - [Set the worker lifetime](#set-the-worker-lifetime)
   - [Model IDs and defaults](#model-ids-and-defaults)
   - [If a model is unavailable](#if-a-model-is-unavailable)
   - [Configure the planner, workers and synthesizer](#configure-the-planner-workers-and-synthesizer)
@@ -95,7 +97,7 @@ client["Text client reads the orchestrator Agent Card"] --> mode{"Request mode?"
 
 The mode stays the same through delegation and synthesis. The client refuses cloud requests on a local-only orchestrator before sending the prompt. An unmarked A2A request uses local inference throughout. An empty or unavailable catalog still permits text tasks. The orchestrator reports which condition it encountered and skips research that needs missing capabilities.
 
-Research tasks must name one or two distinct capabilities from the catalog. Text tasks must have an empty list. Both planning attempts share a 180-second deadline. If the revision times out or returns a malformed plan, the orchestrator keeps the supported assignments from the first plan. The broker enforces the two-request limit even when a single capability has multiple sources.
+Research tasks must name one or two distinct capabilities from the catalog. Text tasks must have an empty list. Both planning attempts share a 180-second deadline, separate from the [worker lifetime](#set-the-worker-lifetime). If the revision times out or returns a malformed plan, the orchestrator keeps the supported assignments from the first plan. The broker enforces the two-request limit even when a single capability has multiple sources.
 
 ### How a worker gets its identity
 
@@ -119,6 +121,7 @@ sequenceDiagram
     participant S as Synthesizer
 
     Note over O,S: Cloud uses hosted Codex for both models. Local uses LM Studio.
+    O->>O: Set this assignment's deadline<br/>Default lifetime 180 seconds
     alt Research task
         O->>P: Refresh worker catalog
         P-->>O: Available sources
@@ -133,8 +136,10 @@ sequenceDiagram
         O->>O: Sign a short-lived JWT
         Note over O,W: Worker role, run and invocation IDs,<br/>task hash, capabilities and deadline
         O->>W: Start with JWT and public key via pipe
-        O->>W: A2A task with bearer JWT
-        W->>W: Verify signature, deadline and task hash<br/>Admit the task once
+        W->>W: Verify signature, issuer, audience,<br/>role, IDs and deadline
+        W-->>O: Report loopback port after verification
+        O->>W: Send A2A task with bearer JWT
+        W->>W: Match bearer token, then check unused status,<br/>deadline and task hash. Admit once.
         alt Signed lookup capabilities
             W->>P: Read worker catalog
             P-->>W: Sources grouped by capability
@@ -152,7 +157,7 @@ sequenceDiagram
         end
         M-->>W: Findings
         W-->>O: Findings and diagnostics over A2A
-        O->>O: Stop worker
+        O->>O: Stop worker on completion, failure or timeout
     end
     Note over O,S: After all assignments finish, keep raw diagnostics local
     O->>S: Original prompt, tasks, replies and gaps
@@ -160,7 +165,42 @@ sequenceDiagram
     O-->>C: Final answer and diagnostics
 ```
 
-Each worker's 180-second budget includes capability selection. The orchestrator skips a research assignment if the signing key is missing, the catalog loses a required capability, or the worker model fails to confirm the planned set. Progress explains the reason. A text task gets an empty capability list. The signing key stays with the orchestrator and the JWT stays out of model prompts. Final synthesis uses the original request, worker results and reported gaps. Direct answers skip worker creation and synthesis.
+The orchestrator skips a research assignment if the signing key is missing, the catalog loses a required capability, or the worker model fails to confirm the planned set. A text task gets an empty capability list. Final synthesis uses the original request, worker results and reported gaps. Direct answers skip worker creation and synthesis.
+
+### Worker identity lifecycle and trust boundaries
+
+The **orchestrator** issues one signed identity per accepted assignment using [worker_identity.py](worker_identity.py). Workers, the broker and OPA run locally in both modes. The worker trusts the public key delivered through its startup pipe. OPA independently checks the token against the public key loaded when OPA starts.
+
+```mermaid
+flowchart TD
+    subgraph host["Local machine · trusted processes"]
+        keys["Key setup · worker_identity.py<br/>Create or reuse a P-256 key pair"]
+        keys -->|"Private signing.pem"| issuer["Orchestrator<br/>Set deadline, confirm capabilities<br/>and sign a one-task JWT"]
+        issuer -->|"Startup pipe · JWT and public key"| boot["Worker verifies signature and claims<br/>before opening its loopback listener"]
+        boot -->|"Port ready"| admit["Worker checks the A2A bearer token,<br/>deadline and task hash. Admit once."]
+        issuer -->|"Loopback A2A · task and bearer JWT"| admit
+        admit -->|"Signed lookup scope only"| broker["Broker receives URL, JWT and IDs<br/>Up to two actions per worker"]
+        keys -->|"Public verification.json"| opa["OPA rechecks the JWT and scope<br/>before DNS and before connection"]
+        broker <-->|"Local policy input and decisions"| opa
+        admit -->|"Completion, failure or timeout"| stop["Orchestrator stops the worker<br/>Replay state ends on exit<br/>JWT expires at the signed deadline"]
+        admit <-->|"Local mode · model inputs and replies"| local["LM Studio"]
+    end
+    subgraph external["External services · no worker JWT or signing key"]
+        cloud["Hosted Codex"]
+        site["Approved public source"]
+    end
+    admit <-->|"Cloud mode · public task, guidance,<br/>lookup results and model replies"| cloud
+    broker <-->|"Both checks allow · HTTPS GET and data"| site
+
+    classDef identity fill:#e8f0ff,stroke:#37599b,color:#142c55
+    classDef outside fill:#fff4dc,stroke:#a26414,color:#613c0c
+    class issuer,boot,admit,opa identity
+    class cloud,site outside
+```
+
+An invalid or expired startup identity prevents the worker from opening a port. A wrong bearer token, altered task or replay fails before inference. A denied lookup stops at the broker. Text-only workers skip the broker entirely. If the persistent signing key is missing, the orchestrator can sign a text-only task with a temporary key.
+
+The [worker lifetime](#set-the-worker-lifetime) starts **before capability selection**. Signing the JWT, starting the worker and making a lookup all use the same deadline. Stopping the process closes its listener and clears its replay state. The signed token expires at its deadline and has no separate revocation step. See [short-lived worker identities](#short-lived-worker-identities) for the exact claims and logging precautions.
 
 ### How OPA authorizes a lookup
 
@@ -205,7 +245,7 @@ The worker rejects repeated task submissions and duplicate action IDs in memory.
 | 1 | Terminal → Text client | You enter or pipe in a prompt. |
 | 2 | Text client ↔ Orchestrator | The client checks the Agent Card and marks cloud requests. Local requests omit the marker. |
 | 3 | Orchestrator ↔ OPA and planner | Read the worker catalog, use the selected mode’s planner to plan up to `max_workers` assignments and validate each one. The planner can revise once. A direct answer goes to step 8. |
-| 4 | Orchestrator → Workers | Confirm research capabilities with the worker model. Sign a one-task identity for each accepted assignment and launch its worker. Report skipped work. |
+| 4 | Orchestrator ↔ Workers | Set each deadline, confirm research capabilities and sign each accepted assignment. A worker verifies its identity before reporting its port. The orchestrator then sends the task, which the worker admits once. |
 | 5 | Workers ↔ Codex | Workers with signed capabilities can propose URLs for the local broker. Text-only workers answer from supplied information. |
 | 6 | Workers → Orchestrator | Workers return findings and diagnostics over A2A. The orchestrator stops each worker as it finishes. |
 | 7 | Orchestrator ↔ Synthesizer | The cloud or local synthesizer combines the prompt, worker results and gaps. Lookups are disabled. |
@@ -285,7 +325,7 @@ If you set `MAKITA_PORT` for the restart script, use that value with `--port`. P
 
 ## Shared defaults and personal overrides
 
-[model_defaults.toml](model_defaults.toml) ships with the repository. It sets the cloud and local models, the planner mode, the worker limit, and the ports for the orchestrator, standalone listener and OPA. Leave this file in place. Without a personal file, agentMakita reads these settings directly and creates no personal file. You still need the dependencies and access to the selected models.
+[model_defaults.toml](model_defaults.toml) ships with the repository. It sets the cloud and local models, the planner mode, the worker count and lifetime, and the ports for the orchestrator, standalone listener and OPA. Leave this file in place. Without a personal file, agentMakita reads these settings directly and creates no personal file. You still need the dependencies and access to the selected models.
 
 To check the configuration from the repository root without starting a service or contacting a model provider, run the following commands.
 
@@ -339,7 +379,7 @@ To start with the [commented template](config.example.toml) instead, follow thes
    python3 -B makita_config.py --config "$HOME/.config/agentmakita/config.toml"
    ```
 
-4. [Restart the affected listener](#restart-individual-listeners) to pick up the settings. A one-off command reads its settings each time. To use a different file, start the listener with `python3 -B orchestrator.py --config PATH`. This replaces the personal file for that process. Pass the same option to the client if it needs a custom port. The client cannot change a running listener’s models.
+4. [Restart the affected listener](#restart-individual-listeners) to pick up the settings. A one-off command reads its settings each time. To use a different file, start the listener with `python3 -B orchestrator.py --config PATH`. This replaces the personal file for that process. Pass the same option to `send_a2a.py` and `smoke_a2a.py` so their port and response timeout match the listener. The client cannot change a running listener’s settings.
 
 To return to the shared defaults, comment out the overrides or move the personal file out of the way and restart affected listeners. Existing personal settings remain active until you do this. An explicit `--config PATH` must exist and still inherits the shared defaults.
 
@@ -348,7 +388,7 @@ Use the tables below in your personal file. The `[cloud]` and `[local]` model ta
 | Table | Settings |
 | --- | --- |
 | `[a2a]` | `opa_port` sets the loopback OPA port for all agentMakita entry points. The default is `8181`. |
-| `[orchestrator]` | `port` defaults to `8766` and `max_workers` defaults to `5`. Use `synthesizer` for local synthesis and `cloud_synthesizer` for hosted synthesis. |
+| `[orchestrator]` | `port` defaults to `8766`, `max_workers` to `5` and [`worker_timeout_seconds`](#set-the-worker-lifetime) to `180`. Use `synthesizer` for local synthesis and `cloud_synthesizer` for hosted synthesis. |
 | `[orchestrator.planner]` | Set `mode = "cloud"` with `model` to choose a hosted planner. A local-mode or legacy model-only table configures a local-only listener. |
 | `[workers.defaults]` | `model` selects the default local worker model. `cloud_model` selects the default hosted worker model. |
 | `[workers.slots."2"]` | Override `model` for local requests or `cloud_model` for cloud requests in the second slot. Use any positive slot number within `max_workers`. |
@@ -358,6 +398,19 @@ Use the tables below in your personal file. The `[cloud]` and `[local]` model ta
 The shared `mode = "local"` entries under `[orchestrator]`, `[workers.defaults]` and `[standalone.default]` describe the local backends. Leave them set to `local`. The `[orchestrator.planner]` mode controls whether the listener accepts cloud requests. Its default is `cloud`, which also permits `--local` requests.
 
 Older files may contain `[a2a]` settings named `access_mode`, `web_search` or `shell_network_domains`. agentMakita ignores these fields. [OPA policy](policies/makita.rego) controls lookup permissions.
+
+### Set the worker lifetime
+
+Each delegated worker gets **180 seconds by default** in both cloud and local mode. The shared value lives in [model_defaults.toml](model_defaults.toml). To allow five minutes per assignment, add or update this setting in the existing `[orchestrator]` table of `~/.config/agentmakita/config.toml` and [restart the orchestrator](#restart-individual-listeners).
+
+```toml
+[orchestrator]
+worker_timeout_seconds = 300
+```
+
+Use a positive whole number of seconds. Remove the override to inherit the shared value again. Each parallel assignment has its own clock. If capability selection and startup take 20 seconds, a 300-second assignment has 280 seconds left for inference and lookups. The [signed identity](#worker-identity-lifecycle-and-trust-boundaries) carries that original deadline. The worker cannot renew it.
+
+Startup still has a 10-second limit. A worker needs more than 12 seconds remaining to start a lookup, and each lookup gets at most 12 seconds. Very short lifetimes can prevent research. The planner, synthesizer and standalone listener keep their separate 180-second inference limits.
 
 ### Model IDs and defaults
 
@@ -644,7 +697,7 @@ The broker supports public HTTPS GET on port 443 and returns up to 64 KiB of tex
 
 #### Short-lived worker identities
 
-Before launching each worker, the orchestrator signs an ES256 JWT with subject `agentmakita:worker:<run_id>:<invocation_id>`, role `worker`, both IDs, a SHA-256 digest of the task text and the selected capabilities (`caps`). The 180-second worker budget starts before capability selection. The signed `expires_at_ns` enforces the exact deadline even though JWT `exp` rounds up to seconds. Each lookup has at most 12 seconds and must finish within that budget. OPA verifies the signature, issuer, audience, scope and deadline at both authorization stages.
+Before launching each worker, the orchestrator signs an ES256 JWT with subject `agentmakita:worker:<run_id>:<invocation_id>`, role `worker`, both IDs, a SHA-256 digest of the task text and the selected capabilities (`caps`). Workers on the same request share a run ID and each receives a fresh invocation ID. The [configured worker lifetime](#set-the-worker-lifetime) determines the exact deadline in `expires_at_ns` even though JWT `exp` rounds up to seconds. OPA verifies the signature, issuer, audience, scope and deadline at both authorization stages.
 
 The worker receives its JWT and public key through a startup pipe. The JWT also travels in the loopback A2A authorization header, broker stdin and local OPA input (`worker_token`). Keep OPA input logging and tracing disabled or redact this field. The JWT stays out of model prompts, command arguments, environment variables and progress messages.
 

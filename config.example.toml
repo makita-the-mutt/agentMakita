@@ -11,6 +11,7 @@
 [orchestrator]
 # port = 8766
 # max_workers = 5
+# worker_timeout_seconds = 180  # Positive integer. Shared by cloud and local workers.
 # synthesizer = "<LM Studio model ID>"
 # cloud_synthesizer = "<hosted synthesis model ID>"
 

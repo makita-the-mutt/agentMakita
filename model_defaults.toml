@@ -16,6 +16,7 @@ opa_port = 8181
 [orchestrator]
 port = 8766
 max_workers = 5
+worker_timeout_seconds = 180  # Per assignment, including capability selection, startup and lookups.
 mode = "local"  # Backend for local synthesis. Cloud requests use [cloud].
 
 [orchestrator.planner]

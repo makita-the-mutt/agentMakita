@@ -1,6 +1,7 @@
 """Offline worker identity and policy checks using disposable keys and synthetic tasks."""
 
 from concurrent.futures import ThreadPoolExecutor
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 import jwt
 
 from a2a_client import A2AClientError, reply_text, send_message
-from a2a_server import InferenceReply, RpcError, select_capabilities
+from a2a_server import InferenceReply, RpcError, ask_codex, main as server_main, select_capabilities
 from opa_broker import ActionError, PolicySession, authorize, perform_action, resource
 from orchestrator import worker_task
 from worker_identity import SECOND, WorkerIdentity, check_opa, issue_token, prepare_keys, public_pem, signing_key
@@ -40,6 +41,45 @@ class IdentityTests(unittest.TestCase):
         self.deadline = time.time_ns() + 90 * SECOND
         self.token = issue_token(self.key, self.run_id, TASK, [CAP], self.deadline)
         self.identity = WorkerIdentity.verify(self.token, public_pem(self.key), self.run_id)
+
+    @patch("a2a_server.serve")
+    def test_untrusted_startup_identity_never_opens_listener(self, serve):
+        other_key = ec.generate_private_key(ec.SECP256R1())
+        context = json.dumps({"token": self.token, "public_key": public_pem(other_key)})
+        args = ["a2a_server.py", "--no-config", "--port", "0", "--worker-run-id", self.run_id]
+        with patch("sys.argv", args), patch("sys.stdin", StringIO(context)), patch("sys.stderr", StringIO()) as err:
+            with self.assertRaises(SystemExit):
+                server_main()
+            self.assertIn("invalid or expired worker identity", err.getvalue())
+        serve.assert_not_called()
+
+    @patch("orchestrator.issue_token")
+    @patch("orchestrator.select_capabilities", return_value=[CAP])
+    @patch("orchestrator.source_catalog", return_value={CAP: [{}]})
+    @patch("orchestrator.time")
+    def test_expiry_during_selection_prevents_issuance(self, clock, catalog, select, issue):
+        clock.monotonic.side_effect = [100, 105]
+        clock.time_ns.return_value = time.time_ns()
+        with patch("orchestrator.signing_key", return_value=self.key):
+            result = worker_task("test", TASK, Mock(), model="fixture", capabilities=[CAP],
+                                 policy=PolicySession(1, self.run_id, "worker"), worker_timeout_seconds=5)
+        self.assertEqual(select.call_args.args[3], 105)
+        self.assertIn("deadline expired during capability selection", result["error"])
+        issue.assert_not_called()
+
+    @patch("a2a_server._ask_codex", return_value=InferenceReply('{"answer":"done"}'))
+    def test_worker_inference_uses_remaining_signed_lifetime(self, infer):
+        deadline = time.time_ns() + 300 * SECOND
+        token = issue_token(self.key, self.run_id, TASK, [], deadline)
+        identity = WorkerIdentity.verify(token, public_pem(self.key), self.run_id)
+        self.assertTrue(identity.claim_task(TASK))
+        policy = PolicySession(8181, self.run_id, "worker", identity)
+        with patch("a2a_server.monotonic", return_value=10):
+            for remaining, timeout, expected in ((260, None, 260), (30, None, 30), (30, 90, 30), (30, 5, 5)):
+                with self.subTest(remaining=remaining, timeout=timeout), \
+                        patch("time.time_ns", return_value=deadline - remaining * SECOND):
+                    ask_codex(TASK, policy=policy, timeout=timeout)
+                    self.assertEqual(infer.call_args.kwargs["timeout"], expected)
 
     def test_private_key_stays_owner_only_and_public_document_is_stable(self):
         path = self.directory / "signing.pem"
@@ -253,6 +293,10 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(
         def exercise_worker(port, task, timeout, *, worker_token):
             identity = WorkerIdentity.verify(worker_token, public_pem(self.key), self.run_id)
             self.assertEqual(identity.caps, (CAP,))
+            self.assertLessEqual(started + 300 * SECOND, identity.expires_at_ns)
+            self.assertLessEqual(identity.expires_at_ns, time.time_ns() + 300 * SECOND)
+            self.assertGreater(timeout, 180)
+            self.assertLessEqual(timeout, select.call_args.kwargs["timeout"])
             with self.assertRaisesRegex(A2AClientError, "403"):
                 send_message(port, task, timeout, worker_token="wrong")
             with self.assertRaisesRegex(A2AClientError, "invalid"):
@@ -267,7 +311,9 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(
                 patch("orchestrator.source_catalog", return_value={CAP: []}), \
                 patch("orchestrator._ask_codex", return_value=InferenceReply(json.dumps({"needed": [CAP]}))) as select:
             progress = Mock()
+            started = time.time_ns()
             result = worker_task("test", TASK, progress, model="fixture", capabilities=[CAP],
+                                 worker_timeout_seconds=300,
                                  policy=PolicySession(port, self.run_id, "worker"))
         progress.assert_any_call(f"test selected lookup capabilities: {CAP}.")
         self.assertEqual(result.get("reply"), "fixture reply", result.get("error"))

@@ -427,9 +427,10 @@ class PolicyTests(unittest.TestCase):
         worker.return_value = {"worker": "worker", "reply": "evidence"}
         reply = orchestrate("local request", model="base", planner_model="separate-local",
                             cloud_model="hosted", workers=["slot-one", "slot-two"], progress=lambda _: None,
-                            cloud_synthesis_model="hosted-summary",
+                            cloud_synthesis_model="hosted-summary", worker_timeout_seconds=75,
                             cloud_workers=["cloud-one", "cloud-two"], cloud_api_key=FAKE_CODEX_KEY)
         self.assertEqual(reply.text, "local reply")
+        self.assertEqual([call.kwargs["worker_timeout_seconds"] for call in worker.call_args_list], [75, 75])
         self.assertIsNone(local.call_args.kwargs["hosted_api_key"])
         self.assertEqual([call.kwargs["model"] for call in local.call_args_list], ["separate-local", "base"])
         self.assertCountEqual([(call.args[1], call.kwargs["model"], call.kwargs["api_key"])
@@ -510,8 +511,9 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(infer.call_count, 3)
         worker.assert_not_called()
 
+    @patch("send_a2a.load_config", return_value={"orchestrator": {"worker_timeout_seconds": 900}})
     @patch("a2a_client.HTTPConnection")
-    def test_text_client_planner_selection(self, connection):
+    def test_text_client_planner_selection(self, connection, config):
         http = connection.return_value
         card = Mock(status=200)
         card.read.return_value = json.dumps(orchestrator_card(8766, public_planning=True)).encode()
@@ -533,6 +535,7 @@ class PolicyTests(unittest.TestCase):
                     args = ["send_a2a.py", "--port", "8766", *flags, *output, "public example"]
                     with patch("sys.argv", args), redirect_stdout(StringIO()):
                         self.assertEqual(send_main(), 0)
+                    self.assertGreater(connection.call_args.kwargs["timeout"], 900)
                     request = json.loads(http.request.call_args.args[2])
                     self.assertEqual(request["params"].get("metadata", {}), expected_metadata)
 
@@ -558,6 +561,7 @@ opa_port = 9101
 [orchestrator]
 port = 9102
 max_workers = 3
+worker_timeout_seconds = 240
 [orchestrator.planner]
 mode = "cloud"
 [standalone.default]
@@ -572,6 +576,7 @@ port = 9103
                 options = run.call_args.kwargs
                 self.assertEqual(serve.call_args.args[0], 9102)
                 self.assertEqual(options["policy_port"], 9101)
+                self.assertEqual(options["worker_timeout_seconds"], 240)
                 self.assertEqual(options["model"], "base")
                 self.assertEqual(options["planner_model"], "local-plan")
                 self.assertEqual(options["workers"], ["local-work"] * 3)
@@ -589,6 +594,11 @@ port = 9103
                 self.assertEqual(options["workers"], ["env"] * 3)
                 self.assertEqual(options["cloud_workers"], ["cloud-work"] * 3)
 
+    def test_worker_timeout_requires_positive_integer(self):
+        for value in (0, -1, True, 1.5, "60"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "orchestrator.worker_timeout_seconds"):
+                validate({"orchestrator": {"worker_timeout_seconds": value}})
+
     def test_optional_settings_inherit_by_field_and_do_not_mutate_defaults(self):
         parser = argparse.ArgumentParser()
         args = argparse.Namespace(config=None)
@@ -598,11 +608,13 @@ port = 9103
                 defaults = load_config(parser, args)
                 self.assertFalse(path.exists())
                 self.assertEqual(defaults["orchestrator"]["max_workers"], 5)
+                self.assertEqual(defaults["orchestrator"]["worker_timeout_seconds"], 180)
                 self.assertEqual(defaults["orchestrator"]["planner"]["mode"], "cloud")
                 self.assertEqual(defaults["standalone"]["default"]["port"], 8765)
                 path.write_text("""
 [orchestrator]
 max_workers = 2
+worker_timeout_seconds = 60
 [orchestrator.planner]
 model = "private-local-planner"
 [standalone.default]
@@ -610,6 +622,7 @@ model = "local-agent"
 """)
                 custom = load_config(parser, args)
                 self.assertEqual(custom["orchestrator"]["max_workers"], 2)
+                self.assertEqual(custom["orchestrator"]["worker_timeout_seconds"], 60)
                 self.assertEqual(custom["orchestrator"]["port"], 8766)
                 self.assertEqual(custom["orchestrator"]["planner"]["mode"], "local")
                 self.assertEqual(custom["standalone"]["default"]["port"], 8765)
@@ -964,6 +977,7 @@ model = "local-agent"
 synthesizer = "local"
 cloud_synthesizer = "hosted-summary"
 max_workers = 2
+worker_timeout_seconds = 300
 [orchestrator.planner]
 mode = "cloud"
 model = "hosted"
@@ -990,6 +1004,7 @@ cloud_model = "hosted-second"
         dispatch("SendMessage", params, answer, public_planning=options["public_planning"])
         options["stream"]("public request", Mock(), public_planning=True)
         self.assertEqual([call.kwargs["model"] for call in hosted.call_args_list], ["hosted"] * 2)
+        self.assertEqual([call.kwargs["worker_timeout_seconds"] for call in worker.call_args_list], [300] * 4)
         self.assertEqual([call.kwargs["api_key"] for call in hosted.call_args_list], [FAKE_CODEX_KEY] * 2)
         self.assertCountEqual([(call.args[1], call.kwargs["model"], call.kwargs["api_key"])
                                for call in worker.call_args_list],

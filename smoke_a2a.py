@@ -8,7 +8,7 @@ import sys
 
 from a2a_client import A2AClientError, check_local_listener, reply_text, stream_message
 from makita_config import add_config_argument, load_config
-from orchestrator import REQUEST_TIMEOUT
+from orchestrator import request_timeout
 
 
 # Send two arithmetic tasks with known results and no need for external data.
@@ -63,15 +63,17 @@ def main():
     add_config_argument(parser)
     parser.add_argument("--port", type=int, choices=range(1, 65536), metavar="PORT")
     args = parser.parse_args()
+    settings = load_config(parser, args)["orchestrator"]
     if args.port is None:
-        args.port = load_config(parser, args)["orchestrator"]["port"]
+        args.port = settings["port"]
+    timeout = request_timeout(settings["worker_timeout_seconds"])
     try:
         check_local_listener(args.port)
     except A2AClientError:
         print("Could not verify a local agentMakita listener on the requested port.", file=sys.stderr)
         return 1
     try:
-        with closing(stream_message(args.port, PROMPT, REQUEST_TIMEOUT)) as events:
+        with closing(stream_message(args.port, PROMPT, timeout)) as events:
             failure = check_smoke(events)
     except (A2AClientError, OSError, ValueError, KeyError, TypeError):
         failure = "Could not verify the orchestrator's A2A stream or worker ports."

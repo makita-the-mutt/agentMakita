@@ -11,7 +11,7 @@ from unicodedata import category
 from a2a_client import A2AClientError, check_local_listener, reply_text, send_message, stream_message
 from a2a_server import MAX_BODY
 from makita_config import add_config_argument, load_config
-from orchestrator import REQUEST_TIMEOUT
+from orchestrator import request_timeout
 
 
 # Escape control and formatting characters while preserving newlines and tabs.
@@ -23,8 +23,8 @@ def terminal_text(text: str) -> str:
 
 
 # Print streamed progress and return the final reply, with a fallback for listeners without streaming.
-def show_stream(port: int, prompt: str, *, public_planning: bool) -> str:
-    with closing(stream_message(port, prompt, REQUEST_TIMEOUT, public_planning=public_planning)) as messages:
+def show_stream(port: int, prompt: str, timeout: int, *, public_planning: bool) -> str:
+    with closing(stream_message(port, prompt, timeout, public_planning=public_planning)) as messages:
         for event in messages:
             if event.get("error", {}).get("code") == -32004:
                 break
@@ -42,7 +42,7 @@ def show_stream(port: int, prompt: str, *, public_planning: bool) -> str:
             print(terminal_text(text), file=sys.stderr, flush=True)
         else:
             raise A2AClientError("The A2A stream ended without a final answer.")
-    return reply_text(send_message(port, prompt, REQUEST_TIMEOUT, public_planning=public_planning))
+    return reply_text(send_message(port, prompt, timeout, public_planning=public_planning))
 
 
 # Read the message and display options, check the local listener, and send the A2A request.
@@ -67,20 +67,20 @@ def main() -> int:
     prompt = sys.stdin.read(MAX_BODY + 1) if args.text in (None, "-") else args.text
     if not prompt.strip():
         parser.error("Provide a non-empty message.")
-    port = args.port
-    if port is None:
-        port = load_config(parser, args)["orchestrator"]["port"]
+    settings = load_config(parser, args)["orchestrator"]
+    port = settings["port"] if args.port is None else args.port
+    timeout = request_timeout(settings["worker_timeout_seconds"])
 
     try:
         public_planning = check_local_listener(port, public_planning=args.cloud)
         if args.json:
-            reply = send_message(port, prompt, REQUEST_TIMEOUT, public_planning=public_planning)
+            reply = send_message(port, prompt, timeout, public_planning=public_planning)
             print(json.dumps(reply, indent=2, ensure_ascii=False))
             return int("error" in reply)
         if args.no_progress:
-            answer = reply_text(send_message(port, prompt, REQUEST_TIMEOUT, public_planning=public_planning))
+            answer = reply_text(send_message(port, prompt, timeout, public_planning=public_planning))
         else:
-            answer = show_stream(port, prompt, public_planning=public_planning)
+            answer = show_stream(port, prompt, timeout, public_planning=public_planning)
         print(terminal_text(answer))
     except KeyboardInterrupt:
         print("\nRequest cancelled.", file=sys.stderr)

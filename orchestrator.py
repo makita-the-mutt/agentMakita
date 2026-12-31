@@ -34,9 +34,7 @@ from worker_identity import SECOND, issue_token, public_pem, signing_key
 
 AGENT_DIR = Path(__file__).resolve().parent
 STARTUP_TIMEOUT = 10
-WORKER_TIMEOUT = INFERENCE_TIMEOUT + 10
 STOP_TIMEOUT = 3
-REQUEST_TIMEOUT = 2 * INFERENCE_TIMEOUT + STARTUP_TIMEOUT + WORKER_TIMEOUT + STOP_TIMEOUT + 15
 PLAN_SCHEMA = {
     "type": "object",
     "properties": {
@@ -57,6 +55,11 @@ PLAN_SCHEMA = {
 }
 
 
+def request_timeout(worker_timeout_seconds: int) -> int:
+    """Allow for planning, one parallel worker batch, synthesis and transport overhead."""
+    return 2 * INFERENCE_TIMEOUT + STARTUP_TIMEOUT + worker_timeout_seconds + STOP_TIMEOUT + 25
+
+
 # Customize the standard Agent Card to advertise orchestration and streaming.
 def orchestrator_card(port: int, *, public_planning: bool = False) -> dict:
     card = agent_card(port)
@@ -75,12 +78,15 @@ def orchestrator_card(port: int, *, public_planning: bool = False) -> dict:
 
 # Start a temporary local worker, send one A2A task, and shut down the worker afterward.
 def worker_task(name: str, task: str, progress: Callable[[str], None], *, model: str,
-                policy: PolicySession, capabilities: list[str], api_key: str | None = None) -> dict:
+                policy: PolicySession, capabilities: list[str], api_key: str | None = None,
+                worker_timeout_seconds: int | None = None) -> dict:
+    if worker_timeout_seconds is None:
+        worker_timeout_seconds = shared_defaults()["orchestrator"]["worker_timeout_seconds"]
     try:
         command = [sys.executable, "-B", str(AGENT_DIR / "a2a_server.py"), "--no-config", "--port", "0", "--print-port",
                    f"--model={model}", "--opa-port", str(policy.port), "--worker-run-id", policy.run_id]
-        deadline = time.monotonic() + INFERENCE_TIMEOUT
-        expires_at_ns = time.time_ns() + INFERENCE_TIMEOUT * SECOND
+        deadline = time.monotonic() + worker_timeout_seconds
+        expires_at_ns = time.time_ns() + worker_timeout_seconds * SECOND
         try:
             key = signing_key()
         except FileNotFoundError:
@@ -125,6 +131,8 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, model:
                 with selectors.DefaultSelector() as ready:
                     ready.register(process.stdout, selectors.EVENT_READ)
                     if not ready.select(min(STARTUP_TIMEOUT, deadline - time.monotonic())):
+                        if time.monotonic() >= deadline:
+                            raise A2AClientError("Worker deadline expired during startup.")
                         raise A2AClientError(f"Worker startup timed out after {STARTUP_TIMEOUT} seconds.")
                     line = process.stdout.readline()
                     if not line:
@@ -217,7 +225,7 @@ def task_problem(item: dict, catalog: dict) -> str:
 def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callable[[str], None],
                 policy_port: int | None = None, planner_model: str | None = None,
                 cloud_model: str | None = None, cloud_workers: list[str] | None = None,
-                cloud_synthesis_model: str | None = None,
+                cloud_synthesis_model: str | None = None, worker_timeout_seconds: int | None = None,
                 public_planning: bool = False, cloud_api_key: str | None = None) -> InferenceReply:
     run_id = str(uuid4())
     synthesis_model = model
@@ -354,6 +362,7 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
     progress(f"Starting {len(assignments)} agentMakita worker(s).")
     with ThreadPoolExecutor(max_workers=len(assignments)) as pool:
         work = [pool.submit(worker_task, name, item["task"], progress,
+                            worker_timeout_seconds=worker_timeout_seconds,
                             capabilities=item["capabilities"],
                             model=worker_model,
                             api_key=cloud_api_key if public_planning else None,
@@ -455,6 +464,7 @@ def main() -> None:
         if cloud_planning:
             cloud_workers.append(slot_settings.get("cloud_model", cloud_default).strip())
     run = partial(orchestrate, model=synthesizer, workers=workers, policy_port=opa_port(parser, args, config),
+                  worker_timeout_seconds=settings["worker_timeout_seconds"],
                   planner_model=planner_model,
                   cloud_model=cloud_model, cloud_workers=cloud_workers if cloud_planning else None,
                   cloud_synthesis_model=cloud_synthesizer.strip() if cloud_planning else None,

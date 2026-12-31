@@ -287,12 +287,16 @@ def source_guidance(task: str, policy: PolicySession, infer: Callable[..., Infer
 def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = None,
               policy: PolicySession | None, source_task: str | None = None,
               hosted_api_key: str | None = None, catalog: dict | None = None,
-              timeout: float = INFERENCE_TIMEOUT, model_role: str | None = None) -> InferenceReply:
+              timeout: float | None = None, model_role: str | None = None) -> InferenceReply:
     if hosted_api_key is not None and (policy is None or policy.role not in ("worker", "synthesizer")):
         raise ValueError("Hosted inference requires a worker or synthesizer policy session.")
     if policy is None:
         return _ask_codex(prompt, schema, model=model, local_only=True, role="one_off")
-    budget = min(timeout, policy.identity.remaining()) if policy.identity else timeout
+    if policy.identity:
+        lifetime = policy.identity.remaining()
+        budget = lifetime if timeout is None else min(timeout, lifetime)
+    else:
+        budget = INFERENCE_TIMEOUT if timeout is None else timeout
     deadline = monotonic() + budget
     infer = partial(_ask_codex, model=model, api_key=hosted_api_key, role=model_role or policy.role)
     name = "Cloud Codex" if hosted_api_key is not None else "Local Codex"
