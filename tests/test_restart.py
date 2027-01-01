@@ -37,18 +37,23 @@ class RestartTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.repo = Path(directory.name)
-        for name in ("restart_makita.sh", "restart_listener.py", "makita_config.py", "model_defaults.toml"):
+        for name in ("restart_makita.sh", "restart_listener.py", "makita_config.py", "model_defaults.toml",
+                     "a2a_server.py", "git_privacy.py", "opa_broker.py"):
             shutil.copy(REPO / name, self.repo / name)
         (self.repo / "orchestrator.py").write_text(LISTENER)
         (self.repo / "worker_identity.py").write_text("""\
 import os, sys
 from pathlib import Path
-with open(os.environ["ACTIONS"], "a") as output:
-    print("identity", *sys.argv[1:], file=output)
-if len(sys.argv) == 1:
-    print(Path.cwd() / "verification.json")
-elif Path("reject").exists():
-    sys.exit(1)
+SECOND = 1_000_000_000
+class WorkerIdentity:
+    pass
+if __name__ == "__main__":
+    with open(os.environ["ACTIONS"], "a") as output:
+        print("identity", *sys.argv[1:], file=output)
+    if len(sys.argv) == 1:
+        print(Path.cwd() / "verification.json")
+    elif Path("reject").exists():
+        sys.exit(1)
 """)
         self.bin = self.repo / "bin"
         self.bin.mkdir()
@@ -99,7 +104,7 @@ esac
         self.addCleanup(cleanup)
         return proc, proc.stdout.readline().strip()
 
-    def restart(self, port, *options, answer="y", managed_pid=0, sourced=False):
+    def restart(self, port, *options, answer="y\ny", managed_pid=0, sourced=False):
         actions = self.repo / "actions"
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
@@ -122,6 +127,36 @@ esac
         for name in ("CODEX_API_KEY", "BRAVE_API_KEY"):
             self.assertFalse(env[name] in result.stdout, "Restart exposed a key")
         return result, actions.read_text() if actions.exists() else ""
+
+    def test_memory_requires_confirmation_then_reuses_key(self):
+        key = self.repo / ".local/share/agentmakita/memory/encryption.key"
+        old, port = self.listener("orchestrator.py")
+        cancelled, actions = self.restart(port, answer="n", sourced=True)
+        self.assertNotEqual(cancelled.returncode, 0)
+        self.assertIn("Create a memory encryption key", cancelled.stdout)
+        self.assertFalse(key.exists())
+        self.assertEqual(actions, "")
+        self.assertIsNone(old.poll())
+        result, _ = self.restart(port, "--local", answer="yes\nn")
+        self.assertIn("Restart cancelled", result.stdout)
+        self.assertIsNone(old.poll())
+        self.assertEqual(key.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+        original = key.read_bytes()
+        self.assertEqual(len(original), 32)
+        result, _ = self.restart(port, answer="y")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("Create a memory encryption key", result.stdout)
+        self.assertTrue(key.read_bytes() == original)
+
+    def test_memory_opt_out_skips_setup(self):
+        for config in ("[memory]\nencryption = false", "[orchestrator]\npersistent_memory = false"):
+            (self.repo / "config.toml").write_text(config)
+            _, port = self.listener("orchestrator.py")
+            result, _ = self.restart(port, answer="y")
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertNotIn("Create a memory encryption key", result.stdout)
+            self.assertFalse((self.repo / ".local/share/agentmakita/memory").exists())
 
     def test_default_skips_debug_commands_logs_and_catalog(self):
         _, port = self.listener("orchestrator.py")
@@ -190,7 +225,7 @@ print("foreground exit")
 
     def test_replaces_foreground_on_same_port_after_confirmation(self):
         old, port = self.listener("orchestrator.py")
-        cancelled, actions = self.restart(port, answer="n")
+        cancelled, actions = self.restart(port, answer="y\nn")
         self.assertIn("Restart cancelled", cancelled.stdout)
         self.assertNotIn("identity", actions)
         self.assertNotIn("server stop", actions)

@@ -4,60 +4,41 @@
 
 > **Disclaimer** — This is my personal exploratory work and is not associated with my employer.
 
-**agentMakita runs independent agents in parallel and limits what each one can do.** A local [orchestrator](#workflow-and-architecture) uses Codex to plan the work, dispatches assignments over Agent2Agent (A2A), and combines the results into one answer.
+**agentMakita orchestrates parallel Codex agents using multiple security frameworks for defense in depth.** A local [orchestrator](#workflow-and-architecture) plans the work, dispatches assignments over Agent2Agent (A2A), and combines the results into one answer. Signed identities limit each worker to one assignment. Open Policy Agent (OPA) governs outbound access, encryption protects saved conversations, and Git privacy checks help prevent accidental disclosure during development.
 
-## Runtime security
+## Security at a glance
 
-| Control | What agentMakita enforces |
+| Control | How it protects your data |
 | --- | --- |
 | [Short-lived worker identities](#short-lived-worker-identities) | The orchestrator signs a token for one assignment, binding it to the task text, run, worker invocation, permitted capabilities, and deadline. The worker accepts the task once and tracks a distinct action ID for each lookup, up to two per assignment. |
-| [Open Policy Agent (OPA) policies](#opa-authorization) | The broker requires approval before DNS resolution and again before connecting. OPA verifies the worker token and checks that the role and capability permit an HTTPS GET for that host, path, and query in the [source catalog](#opa-source-catalog). A denial or unavailable OPA stops the lookup. |
-| [GeoIP and search filtering](#outbound-country-blocking) | The broker stops a lookup if any destination IP has an unknown or blocked country. It blocks searches that name blocked country domains before contacting Brave Search and filters returned links and snippets. The default blocklist covers China, Iran, North Korea, Russia, Turkey, and Ukraine. |
-| [Cloud and local inference](#request-flows) | One mode covers planning, worker inference, and synthesis. The text client defaults to `--cloud` for the orchestrator. Send only public prompts to hosted Codex. Use `--local` for private prompts to keep inference in LM Studio. The broker and OPA run locally in both modes. |
+| [Open Policy Agent (OPA) policies](#open-policy-agent-opa-policies) | The broker requires approval before DNS resolution and again before connecting. OPA verifies the worker token and checks that the role and capability permit an HTTPS GET for that host, path, and query in the [source catalog](#opa-source-catalog). A denial or unavailable OPA stops the lookup. |
+| [GeoIP and search filtering](#geoip-and-search-filtering) | The broker stops a lookup if any destination IP has an unknown or blocked country. It blocks searches that name blocked country domains before contacting Brave Search and filters returned links and snippets. The default blocklist covers China, Iran, North Korea, Russia, Turkey, and Ukraine. |
+| [Cloud and local inference](#cloud-and-local-inference) | One mode covers planning, worker inference, and synthesis. The text client defaults to `--cloud` for the orchestrator. Send only public prompts to hosted Codex. Use `--local` for private prompts to keep inference in LM Studio. The broker and OPA run locally in both modes. |
+| [Memory encryption](#memory-encryption) | **AES-256-GCM encryption is on by default** for local and cloud conversations saved on disk. The restart script asks before creating a dedicated key and reuses it on later starts. The orchestrator rejects snapshots that fail authentication. |
+| [Conversation history](#conversation-history) | By default, the text client resumes one conversation per mode and orchestrator port. Set `persistent_memory = false` to disable it. Cloud turns can send previous public context to hosted Codex. Local history stays separate. Use `--no-memory` for an isolated turn. |
+| [Git privacy checks](#git-privacy-checks) | During development, offline checks limit which files can be committed and scan for sensitive content in files, commit messages, identities and branch names. Local review covers what automated rules can miss. |
 
 **Local inference still allows public lookups.** [General web search](#general-web-search) is enabled in the bundled policy and requires a separate Brave Search API key. Brave receives public search terms even in local mode. Keep sensitive data out of URLs and search terms in both modes. [Disable general web search](#disable-general-web-search) to limit lookups to specific providers.
 
-## Development and operational governance
-
-### Models and worker limits
-
-The [shared defaults](model_defaults.toml) let you choose a model for each role. The orchestrator runs up to **five workers in parallel** by default. Each assignment has a [180-second deadline](#set-the-worker-lifetime) that includes capability selection, startup, inference, and lookups.
-
-| Role | Responsibility | Cloud default | Local default |
-| --- | --- | --- | --- |
-| Planner | Answer directly or split the request into independent assignments. | `gpt-6.3-astra` | `openai/gpt-oss-20b` |
-| Worker | Complete one assignment using only its permitted lookups. | `gpt-6-luna` | `openai/gpt-oss-20b` |
-| Synthesizer | Combine the evidence and explain gaps without making new lookups. | `gpt-6.2-sol` | `openai/gpt-oss-20b` |
-
-Use [personal overrides](#configure-the-planner-workers-and-synthesizer) to select models by role or worker slot without changing the repository defaults. Choosing a model grants no extra lookup permissions. The [source catalog](#opa-source-catalog) controls which providers are available and [ranks them by weight](#weighted-source-selection).
-
-### Git privacy and development checks
-
-The [Git privacy checks](#git-privacy-checks) run offline. They limit publication to approved paths and scan for sensitive content. [Repository instructions](AGENTS.md) require local review for private material that automated scans can miss.
-
-- **After edits**, `preflight` checks unstaged changes, new non-ignored files, the full index, Git identities, and all three installed privacy hooks.
-- **Before staging**, `files` checks the explicit paths you plan to add. Review the exact staged diff locally before committing.
-- **At commit**, `pre-commit` checks the full index and Git identities. `commit-msg` scans the proposed message.
-- **Before push**, `pre-push` checks branch names and scans every commit reachable from the outgoing branches, including file snapshots, messages, and author and committer identities.
-
-[Install the Git hooks](#git-privacy-checks) in each clone. Optional [Codex development hooks](#codex-development-hooks) also check staging commands, run the privacy preflight after edits, run relevant tests and prompt for [README and diagram review](#readme-and-diagram-review).
-
 ## Table of contents
 
-- [Runtime security](#runtime-security)
-- [Development and operational governance](#development-and-operational-governance)
-  - [Models and worker limits](#models-and-worker-limits)
-  - [Git privacy and development checks](#git-privacy-and-development-checks)
-- [Workflow and architecture](#workflow-and-architecture)
-  - [How the planner checks lookup access](#how-the-planner-checks-lookup-access)
-  - [Signing key lifecycle](#signing-key-lifecycle)
-  - [How a worker gets its identity](#how-a-worker-gets-its-identity)
-  - [Worker identity lifecycle and trust boundaries](#worker-identity-lifecycle-and-trust-boundaries)
-  - [How OPA authorizes a lookup](#how-opa-authorizes-a-lookup)
-  - [Request flows](#request-flows)
 - [Getting started](#getting-started)
   - [Try a public lookup](#try-a-public-lookup)
   - [Dependencies](#dependencies)
+- [Workflow and architecture](#workflow-and-architecture)
+  - [How the planner checks lookup access](#how-the-planner-checks-lookup-access)
+  - [Request flows](#request-flows)
+  - [Models and worker limits](#models-and-worker-limits)
+- [Security](#security)
+  - [Short-lived worker identities](#short-lived-worker-identities)
+  - [Open Policy Agent (OPA) policies](#open-policy-agent-opa-policies)
+  - [GeoIP and search filtering](#geoip-and-search-filtering)
+  - [Cloud and local inference](#cloud-and-local-inference)
+  - [Memory encryption](#memory-encryption)
+  - [Conversation history](#conversation-history)
+  - [Git privacy checks](#git-privacy-checks)
+    - [Install and run the privacy checks](#install-and-run-the-privacy-checks)
+    - [Codex during privacy review](#codex-during-privacy-review)
 - [Shared defaults and personal overrides](#shared-defaults-and-personal-overrides)
   - [Set up your personal config.toml](#set-up-your-personal-configtoml)
   - [Set the HTTPS response limit](#set-the-https-response-limit)
@@ -71,6 +52,7 @@ The [Git privacy checks](#git-privacy-checks) run offline. They limit publicatio
   - [Restart agentMakita](#restart-agentmakita)
     - [Restart individual listeners](#restart-individual-listeners)
 - [A2A client and standalone agent](#a2a-client-and-standalone-agent)
+  - [Persistent conversations](#persistent-conversations)
 - [Run a one-off task](#run-a-one-off-task)
   - [Device location](#device-location)
 - [Permissions and sensitive data](#permissions-and-sensitive-data)
@@ -79,266 +61,14 @@ The [Git privacy checks](#git-privacy-checks) run offline. They limit publicatio
     - [General web search](#general-web-search)
     - [Check whether search is active](#check-whether-search-is-active)
     - [Disable general web search](#disable-general-web-search)
-    - [Short-lived worker identities](#short-lived-worker-identities)
     - [Weighted source selection](#weighted-source-selection)
     - [Worked example — Amazon vs Google stock analysis](#amazon-vs-google-stock-analysis)
     - [Change and test a source permission](#change-and-test-a-source-permission)
     - [Outbound country blocking](#outbound-country-blocking)
       - [Set up GeoIP destination lookups](#set-up-geoip-destination-lookups)
-- [Git privacy checks](#git-privacy-checks)
-  - [Codex during privacy review](#codex-during-privacy-review)
 - [Codex development hooks](#codex-development-hooks)
   - [README and diagram review](#readme-and-diagram-review)
 - [Local A2A smoke test](#local-a2a-smoke-test)
-
-## Workflow and architecture
-
-The client, orchestrator, workers, broker and OPA run locally. Each worker gets only the capabilities needed for its assignment. A request can include both research workers and text-only workers. The [Amazon vs Google example](#amazon-vs-google-stock-analysis) shows how the orchestrator splits independent lookups across workers.
-
-### How the planner checks lookup access
-
-The orchestrator reads the **worker** catalog from local OPA before planning. Hosted Codex receives the public request and available capability names. With `--local`, LM Studio receives the request, the same names and relevant source guidance. Both planners describe each task with `task`, `requires_lookup` and `capabilities`. The planner can also report unsupported parts of the request in `answer`.
-
-```mermaid
-flowchart TD
-client["Text client reads the orchestrator Agent Card"] --> mode{"Request mode?"}
-    mode -->|"--cloud (default)"| available{"Cloud advertised?"}
-    available -->|No| reject["Stop before sending the prompt"]
-    available -->|Yes| marked["Send A2A request with cloud metadata"]
-    mode -->|"--local"| plain["Send unmarked A2A request"]
-    marked --> enabled{"Cloud configured and key present?"}
-    enabled -->|No| fail["Reject cloud request"]
-    enabled -->|Yes| catalog["Read enabled worker capabilities from local OPA"]
-    plain --> catalog
-    catalog -->|Cloud| hosted["Cloud planner via hosted Codex<br/>Public prompt and capability names"]
-    catalog -->|Local| local["Local planner via LM Studio<br/>Prompt, names and selected guidance"]
-
-    hosted --> plan{"Plan contains tasks?"}
-    local --> plan
-    plan -->|No| direct["Return the planner's answer"]
-    plan -->|Yes| check{"All tasks fit the catalog,<br/>lookup budget and worker limit?"}
-    check -->|No| retry{"First plan and a<br/>nonempty catalog?"}
-    retry -->|Yes| revise["Ask the same planner to revise once<br/>Include the plan and validation errors"]
-    revise -->|New plan| plan
-    revise -->|Revision failed| skip
-    retry -->|No| skip["Skip invalid tasks and report gaps"]
-    skip --> valid{"Any supported tasks?"}
-    valid -->|No| gap["Return limitations and diagnostics"]
-    valid -->|Yes| delegate["Prepare supported tasks in parallel"]
-    check -->|Yes| delegate
-    delegate -->|Cloud| cw["Cloud worker model per slot"] --> cs["Cloud synthesizer"]
-    delegate -->|Local| lw["Local worker model per slot"] --> ls["Local synthesizer"]
-```
-
-The mode stays the same through delegation and synthesis. The client refuses cloud requests on a local-only orchestrator before sending the prompt. An unmarked A2A request uses local inference throughout. An empty or unavailable catalog still permits text tasks. The orchestrator reports which condition it encountered and skips research that needs missing capabilities.
-
-Research tasks must name one or two distinct capabilities from the catalog. Text tasks must have an empty list. Both planning attempts share a 180-second deadline, separate from the [worker lifetime](#set-the-worker-lifetime). If the revision times out or returns a malformed plan, the orchestrator keeps the supported assignments from the first plan. The broker enforces the two-request limit even when a single capability has multiple sources.
-
-### Signing key lifecycle
-
-The orchestrator reuses the same **P-256 signing key** across restarts in both local and cloud modes. The key has no automatic expiry or rotation. Each worker gets a fresh JWT that expires at its [worker deadline](#set-the-worker-lifetime).
-
-The restart script runs [worker_identity.py](worker_identity.py) as the orchestrator user. For manual setup, run `python3 -B worker_identity.py` as that user. The helper keeps both files outside the repository in `~/.local/share/agentmakita/identity/`. It creates the directory with mode `0700`.
-
-```mermaid
-flowchart TD
-    setup{"Which files are present?"}
-    setup -->|"Neither"| generate["Generate a P-256 key<br/>Save signing.pem with mode 0600"]
-    setup -->|"signing.pem exists"| validate["Check directory and key ownership,<br/>owner-only access and P-256 key"]
-    setup -->|"Only verification.json"| fail["Stop setup<br/>Preserve existing files"]
-    validate -->|"Invalid"| fail
-    validate -->|"Valid"| publicFile{"Does verification.json<br/>match the signing key?"}
-    publicFile -->|"Malformed or mismatched"| fail
-    publicFile -->|"Missing"| write["Derive the public key<br/>Write verification.json"]
-    generate --> write
-    publicFile -->|"Yes, reuse both files"| path["Print the verification.json path"]
-    write --> path
-    path --> check{"Does OPA pass the trust check<br/>with the public key?"}
-    check -->|"No"| blocked["Stop restart before<br/>starting agent listeners"]
-    check -->|"Yes"| ready["Orchestrator signs worker JWTs<br/>OPA verifies them for lookups"]
-    ready -.->|"Manual rotation"| rotate["Stop the orchestrator and OPA<br/>Set both files aside securely<br/>Repeat setup with neither file present"]
-
-    classDef deny fill:#ffefed,stroke:#b74236,color:#76231a
-    classDef success fill:#e4f6ed,stroke:#257a51,color:#16472f
-    class fail,blocked deny
-    class ready success
-```
-
-**Recovery.** If only `verification.json` is missing, rerun the helper to rebuild it from `signing.pem`. If the private key is missing and the public file remains, restore the matching private key or rotate the pair. The public file cannot reconstruct the private key.
-
-**Manual rotation.** After stopping both services and moving the old pair out of the identity directory, [start OPA](#start-opa) with the newly generated `verification.json`. Verify that OPA trusts the new signer before restarting the orchestrator. Keep `signing.pem` private throughout.
-
-### How a worker gets its identity
-
-All A2A traffic travels over loopback. The sequence shows one supported assignment. Other assignments run in parallel. The orchestrator selects the slot's cloud or local worker model according to the request mode. It uses that model for capability selection before starting the worker process with the same model.
-
-```mermaid
----
-config:
-  sequence:
-    mirrorActors: false
-    actorMargin: 24
-    messageMargin: 18
----
-sequenceDiagram
-    participant C as A2A client
-    participant O as Orchestrator
-    participant P as Local OPA
-    participant M as Worker model
-    participant W as Worker
-    participant B as Local broker
-    participant S as Synthesizer
-
-    Note over O,S: Cloud uses hosted Codex for both models. Local uses LM Studio.
-    O->>O: Set this assignment's deadline<br/>Default lifetime 180 seconds
-    alt Research task
-        O->>P: Refresh worker catalog
-        P-->>O: Available sources
-        O->>M: Task and capability names
-        M-->>O: Independently selected names
-        O->>O: Require the same set as the plan
-        O-->>C: Stream selected names or failure
-    else Text task
-        O-->>C: Stream reason for text-only assignment
-    end
-    opt Assignment passed checks
-        O->>O: Sign a short-lived JWT
-        Note over O,W: Worker role, run and invocation IDs,<br/>task hash, capabilities and deadline
-        O->>W: Send JWT, public key and HTTPS response limit via startup pipe
-        W->>W: Verify signature, issuer, audience,<br/>role, IDs and deadline
-        W-->>O: Report loopback port after verification
-        O->>W: Send A2A task with bearer JWT
-        W->>W: Match bearer token, then check unused status,<br/>deadline and task hash. Admit once.
-        alt Signed lookup capabilities
-            W->>P: Read worker catalog
-            P-->>W: Sources grouped by capability
-            W->>M: Task and selected source guidance
-            loop Up to two lookup attempts
-                M-->>W: Proposed public URL
-                W->>B: URL, JWT, action ID and response limit
-                B->>P: Check URL, then destinations
-                P-->>B: Authorization decisions
-                B-->>W: Public data or failure
-                W->>M: Brokered result or failure
-            end
-        else Empty capabilities
-            W->>M: Task with answer-only format
-        end
-        M-->>W: Findings
-        W-->>O: Findings and diagnostics over A2A
-        O->>O: Stop worker on completion, failure or timeout
-    end
-    Note over O,S: After all assignments finish, keep raw diagnostics local
-    O->>S: Original prompt, tasks, replies and gaps
-    S-->>O: Combined answer without lookups
-    O-->>C: Final answer and diagnostics
-```
-
-The orchestrator skips a research assignment if the signing key is missing, the catalog loses a required capability, or the worker model fails to confirm the planned set. A text task gets an empty capability list. Final synthesis uses the original request, worker results and reported gaps. Direct answers skip worker creation and synthesis.
-
-### Worker identity lifecycle and trust boundaries
-
-The **orchestrator** issues one signed identity per accepted assignment using [worker_identity.py](worker_identity.py). Workers, the broker and OPA run locally in both modes. The worker trusts the public key delivered through its startup pipe. OPA independently checks the token against the public key loaded when OPA starts.
-
-```mermaid
-flowchart TD
-    subgraph host["Local machine · trusted processes"]
-        keys["Key setup · worker_identity.py<br/>Create or reuse a P-256 key pair"]
-        keys -->|"Private signing.pem"| issuer["Orchestrator<br/>Set deadline, confirm capabilities<br/>and sign a one-task JWT"]
-        issuer -->|"Startup pipe · JWT, public key and HTTPS response limit"| boot["Worker verifies signature and claims<br/>before opening its loopback listener"]
-        boot -->|"Port ready"| admit["Worker checks the A2A bearer token,<br/>deadline and task hash. Admit once."]
-        issuer -->|"Loopback A2A · task and bearer JWT"| admit
-        admit -->|"Signed lookup scope only"| broker["Broker receives URL, JWT, IDs and response limit<br/>Up to two actions per worker"]
-        keys -->|"Public verification.json"| opa["OPA rechecks the JWT and scope<br/>before DNS and before connection"]
-        broker <-->|"Local policy input and decisions"| opa
-        admit -->|"Completion, failure or timeout"| stop["Orchestrator stops the worker<br/>Replay state ends on exit<br/>JWT expires at the signed deadline"]
-        admit <-->|"Local mode · model inputs and replies"| local["LM Studio"]
-    end
-    subgraph external["External services · no worker JWT or signing key"]
-        cloud["Hosted Codex"]
-        site["Approved public source"]
-        brave["Web query API<br/>(Brave is bundled)"]
-    end
-    admit <-->|"Cloud mode · public task, guidance,<br/>lookup results and model replies"| cloud
-    broker <-->|"Other approved HTTPS requests and data"| site
-    broker <-->|"Approved search · provider credentials<br/>Public terms and results"| brave
-
-    classDef identity fill:#e8f0ff,stroke:#37599b,color:#142c55
-    classDef outside fill:#fff4dc,stroke:#a26414,color:#613c0c
-    class issuer,boot,admit,opa identity
-    class cloud,site,brave outside
-```
-
-An invalid or expired startup identity prevents the worker from opening a port. A wrong bearer token, altered task or replay fails before inference. A denied lookup stops at the broker. Text-only workers skip the broker entirely. If the persistent signing key is missing, the orchestrator can sign a text-only task with a temporary key.
-
-The [worker lifetime](#set-the-worker-lifetime) starts **before capability selection**. Signing the JWT, starting the worker and making a lookup all use the same deadline. Stopping the process closes its listener and clears its replay state. The signed token expires at its deadline and has no separate revocation step. See [short-lived worker identities](#short-lived-worker-identities) for the exact claims and logging precautions.
-
-### How OPA authorizes a lookup
-
-The local broker checks each proposed URL against [the Rego policy](policies/makita.rego) and [source catalog](policies/sources.json). Each attempt has up to 12 seconds and must finish before the worker identity expires. A denial, timeout, or missing decision stops the lookup. See [Reading an OPA denial](#reading-an-opa-denial) for the two points where OPA can stop a request and [When OPA filters search results](#when-opa-filters-search-results) for what happens after a search succeeds.
-
-```mermaid
----
-config:
-  flowchart:
-    wrappingWidth: 390
-    rankSpacing: 32
----
-flowchart TD
-    role{"Which role in cloud or local mode?"} -->|Text-only worker or synthesizer| answer["Answer from supplied evidence<br/>No URL field or broker call"]
-    role -->|Worker with signed capabilities| worker["Model may propose a public URL"]
-    worker -->|Answer without a URL| done["Return findings to the orchestrator"]
-    worker -->|URL proposed| action["Check deadline and record a fresh action ID<br/>At most two attempts per invocation"]
-    action -->|Expired or over limit| blocked
-    action -->|"JWT, IDs, URL and deadline"| first["1. OPA before DNS<br/>worker_allow<br/>Verify JWT with the configured public key<br/>Check role, IDs, expiry and signed capability<br/>Match catalog source or enabled any-domain rule<br/>Reject explicitly blocked domains"]
-    first -->|Allow Brave Search endpoint| terms["Broker checks decoded search terms<br/>against the live OPA country list"]
-    terms -->|Blocked domain or unavailable list| blocked
-    terms -->|Permitted| dns
-    first -->|Allow other HTTPS URL| dns["Broker resolves public IP addresses<br/>and maps each to a country using local GeoIP"]
-    dns -->|Resolution or GeoIP failure| blocked
-    dns -->|Resolved addresses| second["2. OPA before connection<br/>worker_allow_destinations<br/>Repeat the identity and URL checks<br/>Require every country to be known and allowed"]
-    second -->|Allow Brave Search| key{"Local Brave key available?"}
-    key -->|No| blocked
-    key -->|Yes, add Brave header| fetch
-    second -->|Allow other HTTPS URL| fetch["Broker sends HTTPS GET to an approved IP<br/>The JWT stays local"]
-    first -->|Deny| blocked["Stop and report failure<br/>No HTTPS request"]
-    second -->|Deny| blocked
-    fetch --> checks{"Expected status and content type?<br/>Body within the configured limit?<br/>Default 1024 KiB"}
-    checks -->|No| error["Report failure without response body"]
-    checks -->|Yes, other provider| result["Return public data to the worker"]
-    checks -->|Yes, Brave Search| response{"HTTP 200 and valid web search JSON?"}
-    response -->|No| error
-    response -->|Yes| snippets["Filter results using the OPA country blocklist<br/>Return remaining titles, links and snippets<br/>Do not follow result links"]
-
-    classDef policy fill:#e8f0ff,stroke:#37599b,color:#142c55,stroke-width:2px
-    classDef deny fill:#ffefed,stroke:#b74236,color:#76231a
-    classDef success fill:#e4f6ed,stroke:#257a51,color:#16472f
-    class first,terms,second policy
-    class blocked,error deny
-    class result,snippets,answer success
-```
-
-The worker rejects repeated task submissions and duplicate action IDs in memory. OPA checks each request independently. The standalone listener and one-off command use the same two policy stages under the `standalone` role without a worker JWT.
-
-### Request flows
-
-| Step | From → To | What happens |
-| --- | --- | --- |
-| 1 | Terminal → Text client | You enter or pipe in a prompt. |
-| 2 | Text client ↔ Orchestrator | The client checks the Agent Card and marks cloud requests. Local requests omit the marker. |
-| 3 | Orchestrator ↔ OPA and planner | Read the worker catalog, use the selected mode’s planner to plan up to `max_workers` assignments and validate each one. The planner can revise once. A direct answer goes to step 8. |
-| 4 | Orchestrator ↔ Workers | Set each deadline, confirm research capabilities and sign each accepted assignment. A worker verifies its identity before reporting its port. The orchestrator then sends the task, which the worker admits once. |
-| 5 | Workers ↔ Codex | Workers with signed capabilities can propose URLs for the local broker. Text-only workers answer from supplied information. |
-| 6 | Workers → Orchestrator | Workers return findings and diagnostics over A2A. The orchestrator stops each worker as it finishes. |
-| 7 | Orchestrator ↔ Synthesizer | The cloud or local synthesizer combines the prompt, worker results and gaps. Lookups are disabled. |
-| 8 | Orchestrator → Text client → Terminal | The default client streams progress, including replanning, capability selections, skipped tasks and findings. The final response carries the answer and diagnostics. |
-
-| Other path | From → To | What happens |
-| --- | --- | --- |
-| Standalone A2A | Text client ↔ Standalone agent ↔ Codex | The standalone listener uses one local model without delegation. |
-| One-off | Terminal ↔ One-off launcher ↔ Codex | The launcher uses one local model and exits. |
-| Local inference | Codex ↔ [LM Studio](https://lmstudio.ai/) | Codex calls the configured local model. |
-| Cloud inference | Codex ↔ OpenAI | The orchestrator and worker processes run locally. The planner, workers and synthesizer use hosted models. |
 
 ## Getting started
 
@@ -359,13 +89,13 @@ agentMakita was built and tested on Windows with Windows Subsystem for Linux (WS
 
    For general web research, [configure a Brave Search API key](#general-web-search) before launching. Text tasks and dedicated providers such as stock quotes work without it.
 
-3. From the repository root, run the [restart script](restart_makita.sh) if your Linux or WSL environment has a systemd user manager and access to `lms` or `lms.exe`. It starts stopped components and asks for confirmation before restarting running ones. With the shared defaults it manages the LM Studio API on port `1234`, OPA on `8181`, the orchestrator on `8766`, and the standalone listener on `8765`.
+3. From the repository root, run the [restart script](restart_makita.sh) if your Linux or WSL environment has a systemd user manager and access to `lms` or `lms.exe`. On first use, confirm creation of the [memory encryption key](#memory-encryption). The script starts stopped components and asks for confirmation before restarting running ones. With the shared defaults it manages the LM Studio API on port `1234`, OPA on `8181`, the orchestrator on `8766`, and the standalone listener on `8765`.
 
    ```bash
    ./restart_makita.sh
    ```
 
-   The default launch runs the orchestrator in the foreground. It checks the exported `CODEX_API_KEY` first, then `OPENAI_API_KEY`, and [prompts for a key](#set-the-codex-api-key) only if both are missing or blank. For a background launch without an OpenAI key, use `./restart_makita.sh --local` and pass `--local` to the text client. If you prefer manual foreground processes or lack a systemd user manager, [start the components individually](#start-the-components-individually). See [Restart agentMakita](#restart-agentmakita) for custom ports and existing services.
+   The default launch runs the orchestrator in the foreground. After memory setup it checks the exported `CODEX_API_KEY` first, then `OPENAI_API_KEY`, and [prompts for a key](#set-the-codex-api-key) only if both are missing or blank. For a background launch without an OpenAI key, use `./restart_makita.sh --local` and pass `--local` to the text client. If you prefer manual foreground processes or lack a systemd user manager, [start the components individually](#start-the-components-individually). See [Restart agentMakita](#restart-agentmakita) for custom ports and existing services.
 
 4. From a second terminal, send a public test prompt to the orchestrator. Add `--local` if you chose the background launch.
 
@@ -402,8 +132,8 @@ python3 -B send_a2a.py --local 'Search the web for Python documentation. List th
 | Dependency | Used for |
 | --- | --- |
 | Python 3.11+ with SSL and `tomllib` | The CLI, orchestrator, A2A client and listeners, broker, and tests. A2A uses the Python standard library. [Python downloads](https://www.python.org/downloads/) |
-| `PyJWT[crypto]>=2` | Signs and verifies delegated worker identities. The installer offers `python3-jwt` and `python3-cryptography` for system Python or the PyJWT crypto extra in a virtual environment. |
-| Codex CLI | Cloud and local inference through `codex exec`. The standalone CLI installation is sufficient for this workflow. [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) |
+| `PyJWT[crypto]>=2` | Signs and verifies delegated worker identities. The included `cryptography` dependency also provides AES-GCM for conversation storage. The installer offers `python3-jwt` and `python3-cryptography` for system Python or the PyJWT crypto extra in a virtual environment. |
+| Codex CLI | Cloud and local inference through `codex exec`. Persistent conversations use [Codex session resume](https://developers.openai.com/codex/noninteractive/#resume-a-non-interactive-session), tested with CLI 0.180.0. The standalone CLI installation is sufficient for this workflow. [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) |
 | LM Studio desktop or the headless llmster runtime | The local Responses API at `127.0.0.1:1234`. Use a downloaded model that supports structured JSON through that API. agentMakita defaults to `openai/gpt-oss-20b`. Choose a model that fits your hardware and storage. [Codex integration](https://lmstudio.ai/docs/integrations/codex) · [Headless setup](https://lmstudio.ai/docs/developer/core/headless) |
 | Open Policy Agent 1.x | Evaluates the bundled Rego policies for source selection and authorizing brokered requests. It listens on `127.0.0.1:8181` by default. [OPA installation](https://www.openpolicyagent.org/docs#running-opa) |
 | `maxminddb` and a Country MMDB file | Local GeoIP destination-country lookups for the OPA policy. Install `maxminddb` in the Python environment you use to run agentMakita. The installer can use the APT package for system Python or pip in an active virtual environment. It offers DB-IP Country Lite, distributed under CC BY 4.0. [Manual GeoIP setup](#set-up-geoip-destination-lookups) · [IP geolocation by DB-IP](https://db-ip.com/) |
@@ -413,6 +143,440 @@ python3 -B send_a2a.py --local 'Search the web for Python documentation. List th
 | Git | Clone the repository and use the privacy and Codex development hooks. [Git downloads](https://git-scm.com/downloads) |
 | systemd user manager, `lms` or `lms.exe`, curl, and GNU coreutils | Optional background service and restart workflow. The restart script uses `systemctl`, `systemd-run`, and `timeout`. The `-debug` flag also requires `journalctl`. Use the foreground commands if the systemd user manager is unavailable. |
 | Windows PowerShell (`powershell.exe`) via WSL interop, Windows .NET Framework `System.Device`, and Windows Location services | Optional one-off device location. These come from the Windows host. The installer checks for PowerShell on `PATH`. [Device location](#device-location) |
+
+## Workflow and architecture
+
+The client, orchestrator, workers, broker and OPA run locally. Each worker gets only the capabilities needed for its assignment. A request can include both research workers and text-only workers. The [Amazon vs Google example](#amazon-vs-google-stock-analysis) shows how the orchestrator splits independent lookups across workers.
+
+```mermaid
+---
+config:
+  flowchart:
+    wrappingWidth: 280
+    rankSpacing: 32
+    nodeSpacing: 28
+    padding: 10
+---
+flowchart TD
+    client["Discover the A2A Agent Card"] --> route{"Mode available?"}
+    route -->|No| refuse["Stop before sending the prompt"]
+    route -->|Yes| load["Send prompt and optional chat ID<br/>Load saved context if enabled"]
+    load --> plan["Read the OPA catalog<br/>Plan in cloud or local mode"]
+    plan --> choice{"Planner output?"}
+    choice -->|Direct answer| finish
+    choice -->|Tasks| check["Validate tasks and note gaps<br/>Allow one revision"]
+    check -->|None supported| gaps["Explain the gaps"] --> finish
+    check -->|Supported work| launch["Dispatch signed tasks in parallel<br/>Up to five workers by default"]
+    launch -->|Text only| text["Use supplied context"]
+    launch -->|Research| research["Use the local broker<br/>OPA checks before DNS<br/>and before connecting"]
+    text --> collect["Collect findings and failures<br/>Stop each worker"]
+    research -->|Evidence or denial| collect
+    collect --> combine["Synthesize without lookups"]
+    combine --> finish["Save the turn if enabled<br/>Encrypt by default"]
+    finish --> reply["Return answer and diagnostics"]
+
+    classDef stop fill:#ffefed,stroke:#b74236,color:#76231a
+    classDef result fill:#e4f6ed,stroke:#257a51,color:#16472f
+    class refuse stop
+    class reply result
+```
+
+### How the planner checks lookup access
+
+After validating the route, the orchestrator checks for a [saved conversation](#persistent-conversations) if memory is enabled and a chat ID is supplied. It then reads the **worker** catalog from local OPA before planning. Hosted Codex receives the public request and available capability names. With `--local`, LM Studio receives the request, the same names and relevant source guidance. Both planners describe each task with `task`, `requires_lookup` and `capabilities`. The planner can also report unsupported parts of the request in `answer`.
+
+The mode stays the same through delegation and synthesis. The client refuses cloud requests on a local-only orchestrator before sending the prompt. An A2A request without cloud metadata uses local inference throughout. An empty or unavailable catalog still permits text tasks. The orchestrator reports which condition it encountered and skips research that needs missing capabilities.
+
+Research tasks must name one or two distinct capabilities from the catalog. Text tasks must have an empty list. If a plan fails validation and the catalog is nonempty, the planner gets one revision with the validation errors. All planning calls for one request share a 180-second deadline, separate from the [worker lifetime](#set-the-worker-lifetime). If the revision times out or returns a malformed plan, the orchestrator keeps the supported assignments from the first plan. The broker enforces the two-request limit even when a single capability has multiple sources.
+
+### Request flows
+
+| Step | From → To | What happens |
+| --- | --- | --- |
+| 1 | Terminal → Text client | You enter or pipe in a prompt. |
+| 2 | Text client ↔ Orchestrator | The client checks the Agent Card and marks cloud requests. Local requests omit the cloud marker. The client includes a chat ID only when both sides enable memory and the request allows it. |
+| 3 | Orchestrator ↔ OPA and planner | Load any saved conversation for this mode and ID, read the worker catalog, use the selected mode’s planner to plan up to `max_workers` assignments and validate each one. The planner can revise once. A direct answer goes to step 8. |
+| 4 | Orchestrator ↔ Workers | Set each deadline, confirm research capabilities and sign each accepted assignment. A worker verifies its identity before reporting its port. The orchestrator then sends the task, which the worker admits once. |
+| 5 | Workers ↔ Codex | Workers with signed capabilities can propose URLs for the local broker. Text-only workers answer from supplied information. |
+| 6 | Workers → Orchestrator | Workers return findings and diagnostics over A2A. The orchestrator stops each worker as it finishes. |
+| 7 | Orchestrator ↔ Synthesizer | The cloud or local synthesizer combines the prompt, the previous exchange if available, worker results and gaps. Lookups are disabled. |
+| 8 | Orchestrator → Text client → Terminal | The default client streams progress. After a successful turn the orchestrator saves the chat if enabled (encrypted by default) and returns the answer and diagnostics. |
+
+| Other path | From → To | What happens |
+| --- | --- | --- |
+| Standalone A2A | Text client ↔ Standalone agent ↔ Codex | The standalone listener uses one local model without delegation. |
+| One-off | Terminal ↔ One-off launcher ↔ Codex | The launcher uses one local model and exits. |
+| Local inference | Codex ↔ [LM Studio](https://lmstudio.ai/) | Codex calls the configured local model. |
+| Cloud inference | Codex ↔ OpenAI | The orchestrator and worker processes run locally. The planner, workers and synthesizer use hosted models. |
+
+### Models and worker limits
+
+The [shared defaults](model_defaults.toml) let you choose a model for each role. The orchestrator runs up to **five workers in parallel** by default. Each assignment has a [180-second deadline](#set-the-worker-lifetime) that includes capability selection, startup, inference, and lookups.
+
+| Role | Responsibility | Cloud default | Local default |
+| --- | --- | --- | --- |
+| Planner | Answer directly or split the request into independent assignments. | `gpt-6.3-astra` | `openai/gpt-oss-20b` |
+| Worker | Complete one assignment using only its permitted lookups. | `gpt-6-luna` | `openai/gpt-oss-20b` |
+| Synthesizer | Combine the evidence and explain gaps without making new lookups. | `gpt-6.2-sol` | `openai/gpt-oss-20b` |
+
+Use [personal overrides](#configure-the-planner-workers-and-synthesizer) to select models by role or worker slot without changing the repository defaults. Choosing a model grants no extra lookup permissions. The [source catalog](#opa-source-catalog) controls which providers are available and [ranks them by weight](#weighted-source-selection).
+
+## Security
+
+Each control applies at a different point in the workflow. The first four govern a running request. The next two govern what survives between requests. Git privacy checks protect the repository during development.
+
+### Short-lived worker identities
+
+The orchestrator reuses a signing key across restarts and issues a new signed token for each assignment. A worker verifies the token before opening a loopback port and accepts its assigned task only once.
+
+```mermaid
+---
+config:
+  flowchart:
+    wrappingWidth: 280
+    rankSpacing: 32
+    nodeSpacing: 28
+    padding: 10
+---
+flowchart TD
+    setup("Signing files at restart?") -->|Neither exists| create["Generate a P-256 signing.pem<br/>Derive verification.json"]
+    setup -->|Private key present| validate["Validate key pair and file access<br/>Rebuild missing public file"]
+    setup -->|Public file only| stop["Stop restart and recover the key pair"]
+    validate -->|Invalid| stop
+    validate -->|Valid| trust
+    create --> trust{"OPA trusts key?"}
+    trust -->|No| stop
+    trust -->|Yes| clock["Start each assignment deadline<br/>180 seconds by default"]
+    clock -->|Research| match("Worker model confirms grants<br/>against a fresh catalog?")
+    match -->|No| skip["Skip assignment and report the gap"]
+    match -->|Yes| sign
+    clock -->|Text only, no capabilities| sign["Sign one JWT per task<br/>Pipe JWT and public key to worker"]
+    sign --> startup("Worker verifies identity and expiry?")
+    startup -->|No| fail["Reject before opening a port"]
+    startup -->|Yes| bind["Open loopback port and receive A2A task"]
+    bind --> admit("Token and task hash match?<br/>Unused and within deadline?")
+    admit -->|No| reject["Reject submission before inference"]
+    admit -->|Yes| run["Admit once and run the task<br/>Only signed capabilities permit lookups"]
+    run -->|Completion, failure or timeout| close["Stop worker and clear replay state<br/>JWT expires at its deadline"]
+
+    classDef deny fill:#ffefed,stroke:#b74236,color:#76231a
+    class stop,skip,fail,reject deny
+```
+
+#### Signing key lifecycle
+
+The orchestrator reuses the same **P-256 signing key** across restarts in both local and cloud modes. The key has no automatic expiry or rotation. Each worker gets a fresh JWT that expires at its [worker deadline](#set-the-worker-lifetime).
+
+The restart script runs [worker_identity.py](worker_identity.py) as the orchestrator user. For manual setup, run `python3 -B worker_identity.py` as that user. The helper keeps both files outside the repository in `~/.local/share/agentmakita/identity/`. It creates the directory with mode `0700`.
+
+**Recovery.** If only `verification.json` is missing, rerun the helper to rebuild it from `signing.pem`. If the private key is missing and the public file remains, restore the matching private key or rotate the pair. The public file cannot reconstruct the private key.
+
+**Manual rotation.** After stopping both services and moving the old pair out of the identity directory, [start OPA](#start-opa) with the newly generated `verification.json`. Verify that OPA trusts the new signer before restarting the orchestrator. Keep `signing.pem` private throughout.
+
+#### Worker identity lifecycle and trust boundaries
+
+Before launching each worker, the orchestrator signs an ES256 JWT with subject `agentmakita:worker:<run_id>:<invocation_id>`, role `worker`, both IDs, a SHA-256 digest of the task text and the selected capabilities (`caps`). Workers on the same request share a run ID and each receives a fresh invocation ID. The [configured worker lifetime](#set-the-worker-lifetime) determines the exact deadline in `expires_at_ns` even though JWT `exp` rounds up to seconds. OPA verifies the signature, issuer, audience, scope and deadline at both authorization stages.
+
+The worker receives its JWT, public key and HTTPS response limit through a startup pipe. The JWT also travels in the loopback A2A authorization header, broker stdin and local OPA input (`worker_token`). Keep OPA input logging and tracing disabled or redact this field. The JWT stays out of model prompts, command arguments, environment variables and progress messages.
+
+The orchestrator uses the same worker model for capability selection and execution. It skips research if the signing key is missing, a capability disappears or the model fails to confirm the planned set. If launched without the persistent signing key, the orchestrator can sign text-only tasks with a temporary key.
+
+The [worker lifetime](#set-the-worker-lifetime) starts before capability selection. The worker verifies the signature, issuer, audience, role, IDs and deadline before reporting its port. It tracks one task and up to two distinct lookup action IDs in memory. OPA independently verifies each lookup against the public key it loaded at startup. Stopping the worker clears its replay state. The JWT expires at its deadline without a separate revocation step.
+
+Local processes running as the same user remain trusted. Run `python3 -B -m unittest discover -s tests -p test_identity.py` to exercise the flow with disposable keys.
+
+### Open Policy Agent (OPA) policies
+
+The local broker checks each proposed URL against [the Rego policy](policies/makita.rego) and [source catalog](policies/sources.json). Each attempt has up to 12 seconds and must finish before the worker identity expires. A denial, timeout, or missing decision stops the lookup. See [Reading an OPA denial](#reading-an-opa-denial) for the two points where OPA can stop a request and [When OPA filters search results](#when-opa-filters-search-results) for what happens after a search succeeds.
+
+```mermaid
+---
+config:
+  flowchart:
+    wrappingWidth: 280
+    rankSpacing: 32
+    nodeSpacing: 28
+    padding: 10
+---
+flowchart TD
+    proposal["Worker proposes a public URL"] --> budget("Signed access and time left?<br/>Fresh action ID within two tries?")
+    budget -->|No| deny["Stop and report failure<br/>No request to the provider"]
+    budget -->|Yes| first("OPA before DNS<br/>Does worker_allow approve the<br/>JWT, capability, GET and URL?")
+    first -->|No or unavailable| deny
+    first -->|Yes| resolve["Screen Brave terms when applicable<br/>Resolve public IPs and map countries locally"]
+    resolve -->|Failed or blocked| deny
+    resolve -->|Addresses and countries| second("OPA before connection<br/>Does worker_allow_destinations<br/>approve the identity, URL and<br/>every destination?")
+    second -->|No or unavailable| deny
+    second -->|Yes| fetch["Send HTTPS GET to an approved IP<br/>Verify TLS against the original hostname"]
+    fetch --> check("Expected status, type and size?")
+    check -->|No| error["Withhold body and report failure"]
+    check -->|Other provider| data["Return public data to the worker"]
+    check -->|Brave Search| filter["Validate JSON and filter citations<br/>Return allowed results or report why none remain"]
+    data --> decide["Worker answers or proposes a second URL<br/>Each attempt needs both decisions"]
+    filter --> decide
+
+    classDef policy fill:#e8f0ff,stroke:#37599b,color:#142c55
+    classDef blocked fill:#ffefed,stroke:#b74236,color:#76231a
+    class first,second policy
+    class deny,error blocked
+```
+
+The first decision checks the role, capability, host, path, query and domain blocklist against the [active policy](#opa-authorization). The second repeats the identity and URL checks. The broker keeps the JWT local and adds the Brave API key only to an approved Brave request. A missing Brave key stops that request. The [response limit](#set-the-https-response-limit) defaults to 1024 KiB.
+
+Text-only workers and the synthesizer have no lookup access. The standalone listener and one-off command use the same two policy stages under the `standalone` role without a worker JWT.
+
+### GeoIP and search filtering
+
+A provider's server address and the domains in its search results are different inputs. The broker uses a local GeoIP database for server addresses. For Brave Search it also checks domain names in both the query and the returned text.
+
+```mermaid
+---
+config:
+  flowchart:
+    wrappingWidth: 280
+    rankSpacing: 32
+    nodeSpacing: 28
+    padding: 10
+---
+flowchart TD
+    start["OPA approves the URL before DNS"] --> kind{"Brave Search?"}
+    kind -->|Yes| query("Live country list available and<br/>decoded query free of blocked domains?")
+    query -->|No| deny["Stop before contacting the provider"]
+    kind -->|No| dns
+    query -->|Yes| dns["Resolve the provider once<br/>Map every public IPv4 and IPv6 address locally"]
+    dns --> check("OPA approves the request again<br/>and every country is known and allowed?")
+    check -->|No or lookup failure| deny
+    check -->|Yes| fetch["Connect using the approved addresses<br/>Validate the HTTPS response"]
+    fetch -->|Other provider| pass["Return validated data"]
+    fetch -->|Empty search| empty["Report no web results"]
+    fetch -->|Search results| screen["Refresh list and unwrap links<br/>Drop blocked domains in URLs,<br/>titles or snippets"]
+    screen -->|Policy unavailable| withhold["Withhold results"]
+    screen -->|All usable results blocked| blocked["Report a policy block and counts"]
+    screen -->|Some or all allowed| allow["Return up to ten citations and report exclusions<br/>Never follow the links"]
+
+    classDef stop fill:#ffefed,stroke:#b74236,color:#76231a
+    class deny,withhold,blocked stop
+```
+
+See [outbound country blocking](#outbound-country-blocking) for the country list, filter limits and GeoIP setup. [Search diagnostics](#when-opa-filters-search-results) distinguish an empty response from a policy block.
+
+### Cloud and local inference
+
+The text client selects one inference mode for the whole orchestrated turn. Use `--local` on **every private turn**. The local broker can still send public terms to external providers in either mode.
+
+```mermaid
+---
+config:
+  sequence:
+    mirrorActors: false
+    actorMargin: 20
+    messageMargin: 20
+    width: 135
+---
+sequenceDiagram
+    participant C as Text client
+    participant O as Local orchestrator
+    participant W as Local worker
+    participant M as Selected models
+    participant B as Local broker and OPA
+    C->>O: Discover the Agent Card<br/>before sending prompt
+    O-->>C: Modes and memory support
+    alt Cloud requested but unavailable
+        C->>C: Keep prompt local
+    else Supported mode
+        alt Cloud by default
+            C->>O: Public prompt<br/>with cloud marker
+            O->>O: Check cloud access<br/>and API key
+            O->>M: Hosted Codex receives public context<br/>and capability names
+        else Explicit local mode
+            C->>O: Prompt without<br/>cloud marker
+            O->>M: LM Studio receives local context,<br/>capability names and source guidance
+        end
+        M-->>O: Direct answer or plan
+        opt Supported assignments in parallel
+            O-->>C: Stream progress by default
+            O->>M: For research, confirm task capabilities<br/>with the selected worker model
+            O->>W: Signed task over<br/>loopback A2A
+            W->>M: Task and permitted<br/>source guidance
+            opt Public lookup proposed
+                M-->>W: Public URL
+                W->>B: Local broker checks OPA before DNS<br/>and again before connecting
+                B-->>W: Public data or failure
+                W->>M: Lookup outcome
+            end
+            M-->>W: Findings
+            W-->>O: Findings and<br/>local diagnostics
+            O->>O: Stop workers
+            O->>M: Synthesize from prompt, prior exchange,<br/>tasks, replies and gaps
+            M-->>O: Combined answer without lookups
+        end
+        O->>O: Save locally if enabled
+        O-->>C: Final answer<br/>and diagnostics
+    end
+```
+
+Raw diagnostics stay local. A cloud turn can send saved **cloud** context to hosted Codex. Local and cloud conversations stay separate. See [request flows](#request-flows) for standalone and one-off paths and [model settings](#configure-the-planner-workers-and-synthesizer) for per-role overrides.
+
+### Memory encryption
+
+**AES-256-GCM protects saved conversations by default.** [Restart](#restart-agentmakita) checks the memory key before asking for a provider key or managing services. This key is separate from the worker signing PEM.
+
+```mermaid
+---
+config:
+  flowchart:
+    wrappingWidth: 280
+    rankSpacing: 32
+    nodeSpacing: 28
+    padding: 10
+---
+flowchart TD
+    start("Persistence and encryption enabled?")
+    start -->|No| skip["Skip key setup<br/>Use stateless turns or separate plaintext files"]
+    start -->|Yes| key("Check the memory key")
+    key -->|Invalid or missing with encrypted chats| stop["Stop restart<br/>Restore the original key if needed"]
+    key -->|Missing, no encrypted chats| ask("User confirms in a terminal?")
+    ask -->|No| stop
+    ask -->|Yes| create["Generate a random 256-bit key<br/>Save with owner-only access"]
+    create --> legacy
+    key -->|Valid, reuse| legacy("Plaintext chats to migrate?")
+    legacy -->|Yes| migrate["Confirm import and ID conflicts<br/>Encrypt and verify each chat<br/>before removing its original"]
+    migrate -->|Declined or failed| stop
+    migrate -->|Complete| read
+    legacy -->|No| read["Authenticate the saved snapshot<br/>for this mode, port and chat ID"]
+    read -->|Invalid, even on reset| reject["Reject the turn and preserve the saved chat"]
+    read -->|Valid or first turn| turn["Run in a private temporary Codex home"]
+    turn -->|Successful answer| seal["Encrypt with a fresh nonce<br/>Reread the key and verify"]
+    seal -->|Verification failed| reject
+    seal -->|Verified| save["Atomically replace the encrypted snapshot<br/>Reuse the key on future starts"]
+
+    classDef deny fill:#ffefed,stroke:#b74236,color:#76231a
+    class stop,reject deny
+```
+
+Back up the key separately from the chats. Anyone with both can read saved data. A replacement key cannot recover old snapshots. [Persistent conversations](#persistent-conversations) covers file locations, permissions, migration and opting out of encryption.
+
+### Conversation history
+
+By default, the text client keeps one active chat per user, inference mode and orchestrator port across terminals and restarts. Earlier messages provide context only. The orchestrator checks current policy again for each request.
+
+```mermaid
+---
+config:
+  flowchart:
+    wrappingWidth: 280
+    rankSpacing: 32
+    nodeSpacing: 28
+    padding: 10
+---
+flowchart TD
+    start("Both sides enable memory<br/>and this turn allows it?")
+    start -->|No or --no-memory| once["Run without reading or saving chat history"]
+    start -->|Yes| id["Read or create a chat ID by<br/>mode and port for A2A metadata"]
+    id --> load("Check the selected snapshot")
+    load -->|Unreadable or invalid| stop["Report failure and preserve the previous chat"]
+    load -->|First turn or --new-chat| fresh["Start with the current prompt only"]
+    load -->|Resume| resume["Resume the exact planner thread<br/>Include the last exchange"]
+    resume --> local("Local plan proposes a public lookup?")
+    local -->|Yes| replan["Replan locally from the<br/>current prompt alone"] --> work
+    local -->|No| work
+    fresh --> work["Answer directly or delegate<br/>to fresh workers and synthesize"]
+    work -->|Turn fails| stop
+    work -->|Answer ready| save["Save planner thread and exchange<br/>Encrypt by default"]
+    save --> next["Reuse this ID on the next turn<br/>in the same mode and port"]
+
+    classDef deny fill:#ffefed,stroke:#b74236,color:#76231a
+    class stop deny
+```
+
+`--new-chat` requires memory on both sides. It replaces the current chat only after a successful turn. `--no-memory` leaves the existing chat untouched. Protect the ID because anyone with the ID and access to the listener can resume the chat. See [persistent conversations](#persistent-conversations) for examples and configuration.
+
+### Git privacy checks
+
+**Development security starts before staging.** The offline [privacy guard](git_privacy.py) restricts publication to reviewed paths and checks for sensitive material from the working tree through outgoing history. [Repository instructions](AGENTS.md) require a local review for private data that automated rules can miss.
+
+```mermaid
+---
+config:
+  flowchart:
+    wrappingWidth: 280
+    rankSpacing: 32
+    nodeSpacing: 28
+    padding: 10
+---
+flowchart TD
+    clone["Review and install the three<br/>Git hooks in each clone"] --> edit["Edit files locally"]
+    edit --> pre("Does preflight pass for edits,<br/>new files, index, identities<br/>and installed hooks?")
+    pre -->|No| hold["Stop and review locally<br/>Correct the cause of the finding"]
+    pre -->|Yes| files("Does every proposed path pass<br/>local review and the files scan?")
+    files -->|No| hold
+    files -->|Yes| stage["Stage only reviewed paths<br/>Inspect staged diff and message"]
+    stage -->|Concern| hold
+    stage -->|Ready to commit| index("pre-commit<br/>Full index and Git identities pass?")
+    index -->|No| hold
+    index -->|Yes| message("commit-msg<br/>Proposed message passes?")
+    message -->|No| hold
+    message -->|Yes| commit["Create the local commit<br/>Review history and intended destination"]
+    commit --> push("pre-push<br/>Branch names, reachable snapshots,<br/>messages and identities pass?")
+    push -->|No| hold
+    push -->|Yes| allow["Allow Git to proceed with the push"]
+    hold --> retry["Recheck affected files and history locally<br/>Repeat checks before retrying"]
+
+    classDef deny fill:#ffefed,stroke:#b74236,color:#76231a
+    classDef success fill:#e4f6ed,stroke:#257a51,color:#16472f
+    class hold deny
+    class allow success
+```
+
+Run `preflight` and `files` explicitly before staging. The three installed Git hooks run automatically at commit and push time. Optional [Codex development hooks](#codex-development-hooks) also check staging commands, run preflight after edits, run relevant tests and prompt for [README and diagram review](#readme-and-diagram-review).
+
+#### Install and run the privacy checks
+
+Install the privacy hooks once per clone, using a GitHub-provided noreply address and a public handle for the repository's Git identity.
+
+```bash
+git config --local user.name '<public GitHub handle>'
+git config --local user.email '<GitHub noreply address>'
+python3 -B git_privacy.py install
+```
+
+The installer copies the guard into Git's local hooks directory. It refuses to overwrite a different hook or install alongside a custom hook path. When updating the guard, review any existing hooks before replacing them with the new version. Keep these hooks enabled in every clone that can push.
+
+Run the offline preflight after edits, even before staging anything. [AGENTS.md](AGENTS.md) directs Codex to run it before finishing an edit, including when the optional development hooks are disabled.
+
+```bash
+python3 -B git_privacy.py preflight
+```
+
+The check scans unstaged edits, new non-ignored files, the full Git index and the Git author and committer identities. It also verifies that `pre-commit`, `commit-msg` and `pre-push` are executable copies of the current [git_privacy.py](git_privacy.py). It leaves files, hooks and staging unchanged.
+
+- **Unlisted path** — Review new files locally with `git status --short --untracked-files=all`. Keep private files out of Git. Add only individually reviewed public paths to `PUBLIC_PATHS`.
+- **Missing hook** — Run `python3 -B git_privacy.py install` after reviewing the guard.
+- **Different hook** — Updating the allowlist in the checkout leaves the installed copies unchanged. Compare each copy in Git's hooks directory with the previous trusted guard locally. Preserve customized hooks. Once you have reviewed the changes, replace only confirmed old copies with the reviewed guard, keep them executable and rerun the preflight.
+
+The commit hook scans the index, including previously tracked and force-staged files. The commit message hook checks the message, and the push hook scans every commit reachable from each outgoing branch, including older snapshots and author and committer metadata. These checks run offline and report rule names without showing matched values. The allowed paths are listed in [git_privacy.py](git_privacy.py). Review a new path before adding it to the list.
+
+Before staging, review the files locally for personal or confidential material and scan them with `python3 -B git_privacy.py files README.md`, substituting the exact paths you intend to stage. Git writes content into its local object database as soon as you stage it. Stage files by explicit path, then review the exact staged diff, commit message, and destination before pushing. In a trusted terminal using local inference, run `git diff --cached --no-ext-diff --no-textconv`, `python3 -B git_privacy.py index`, and `python3 -B git_privacy.py history`. Automated patterns can miss confidential prose, identifiers, and encoded or unfamiliar secrets. Keep all such material outside the checkout. Git hooks run on this clone and can be bypassed by other clients. Use GitHub's repository push protection if it is available for the repository. [GitHub push protection](https://docs.github.com/en/code-security/concepts/secret-security/push-protection)
+
+#### Codex during privacy review
+
+Keep this configuration in the ignored `.codex/config.toml` for a trusted checkout. Launch Codex from this checkout using the local [LM Studio](https://lmstudio.ai/) model. Do GitHub pushes separately from your own terminal.
+
+```toml
+sandbox_mode = "workspace-write"
+approval_policy = "never"
+web_search = "disabled"
+
+[sandbox_workspace_write]
+network_access = false
+
+[shell_environment_policy]
+inherit = "core"
+ignore_default_excludes = false
+exclude = ["*PASSWORD*", "*PASSWD*", "*CREDENTIAL*", "CODEX_API_KEY", "OPENAI_API_KEY", "BRAVE_SEARCH_API_KEY", "SSH_AUTH_SOCK"]
+```
+
+These defaults restrict Codex shell commands and inherited shell variables. The model endpoint has its own connection, so use local inference for privacy review. Codex applies the project file in trusted checkouts and CLI overrides take precedence. [Codex configuration](https://developers.openai.com/codex/config-basic)
 
 ## Shared defaults and personal overrides
 
@@ -489,7 +653,8 @@ Use the tables below in your personal file. The `[cloud]` and `[local]` model ta
 | Table | Settings |
 | --- | --- |
 | `[a2a]` | `opa_port` sets the loopback OPA port for all agentMakita entry points. The default is `8181`. [`max_https_response_kib`](#set-the-https-response-limit) defaults to `1024`. |
-| `[orchestrator]` | `port` defaults to `8766`, `max_workers` to `5` and [`worker_timeout_seconds`](#set-the-worker-lifetime) to `180`. Use `synthesizer` for local synthesis and `cloud_synthesizer` for hosted synthesis. |
+| `[memory]` | [`encryption`](#persistent-conversations) defaults to `true` for local and cloud chat snapshots. |
+| `[orchestrator]` | `port` defaults to `8766`, `max_workers` to `5` and [`worker_timeout_seconds`](#set-the-worker-lifetime) to `180`. [`persistent_memory`](#persistent-conversations) defaults to `true`. Use `synthesizer` for local synthesis and `cloud_synthesizer` for hosted synthesis. |
 | `[orchestrator.planner]` | Set `mode = "cloud"` with `model` to choose a hosted planner. A local-mode or legacy model-only table configures a local-only listener. |
 | `[workers.defaults]` | `model` selects the default local worker model. `cloud_model` selects the default hosted worker model. |
 | `[workers.slots."2"]` | Override `model` for local requests or `cloud_model` for cloud requests in the second slot. Use any positive slot number within `max_workers`. |
@@ -620,7 +785,7 @@ The listener you reached started without a key. Check that the client port match
 
 #### Manual foreground launch
 
-For a manual foreground launch, start LM Studio and OPA first, then run this Bash block. Paste the key only when the hidden prompt appears and press Enter.
+For a manual foreground launch, start LM Studio and OPA and run `python3 -B a2a_server.py --prepare-memory` before this Bash block. Paste the key only when the hidden prompt appears and press Enter.
 
 ```bash
 (
@@ -644,7 +809,7 @@ python3 -B send_a2a.py 'Summarize the benefits of keeping a checklist.'
 
 If the foreground launch reports `Address already in use`, another process owns the orchestrator port. If an agentMakita listener is already serving cloud planning, try the client command above. If you need a separate instance, add `--port 8767` to both the `orchestrator.py` launch and the `send_a2a.py` command.
 
-The text client defaults to `--cloud` for the orchestrator. Use `--local` for sensitive or unreviewed text. The hosted planner receives the public prompt and worker capability names. A revision also includes the previous plan and validation errors. Hosted workers receive their task, selected public source descriptions and brokered results for that task. Keep source catalog entries suitable for public use. The cloud synthesizer receives the public prompt, assigned tasks, worker replies and evidence gaps. The orchestrator keeps raw worker errors and diagnostics local and sends a generic notice for failed workers. The cloud planner can answer directly when the request skips delegation. Public HTTPS lookups still require OPA authorization.
+The text client defaults to `--cloud` for the orchestrator. Use `--local` for sensitive or unreviewed text. The hosted planner receives the public prompt, worker capability names and any resumed cloud context. A revision also includes the previous plan and validation errors. Hosted workers receive their task, selected public source descriptions and brokered results for that task. Keep source catalog entries suitable for public use. The cloud synthesizer receives the public prompt, previous public exchange if available, assigned tasks, worker replies and evidence gaps. The orchestrator keeps raw worker errors and diagnostics local and sends a generic notice for failed workers. The cloud planner can answer directly when the request skips delegation. Public HTTPS lookups still require OPA authorization.
 
 ## Run the agentMakita orchestrator
 
@@ -694,7 +859,7 @@ The restart script runs this check automatically before restarting agent listene
 
 #### Start agentMakita
 
-From the repository root, run `python3 -B orchestrator.py` in its own terminal with your saved settings. To also start the standalone listener, run `python3 -B a2a_server.py` in another terminal. Press `Ctrl+C` in the corresponding terminal to stop a foreground process.
+For manual startup, run `python3 -B a2a_server.py --prepare-memory` from the repository root to check the key and migrate any plaintext chats. Use the same `--config PATH` as the orchestrator if you select a custom file. Then run `python3 -B orchestrator.py` in its own terminal with your saved settings. To also start the standalone listener, run `python3 -B a2a_server.py` in another terminal. Press `Ctrl+C` in the corresponding terminal to stop a foreground process.
 
 On Linux with a systemd user manager, you can start a local-only orchestrator in the background and check its status with the following commands.
 
@@ -715,7 +880,9 @@ On Linux with a systemd user manager, run [the restart script](restart_makita.sh
 ./restart_makita.sh
 ```
 
-The script lists the running components it would restart and asks for confirmation. Enter `y` or `yes` to proceed. Pressing Enter, declining, or running without an interactive terminal when a restart needs confirmation cancels before any component is started or stopped. When all target components are stopped, the script starts them without asking.
+Both launch modes first check the [memory encryption key](#persistent-conversations) when persistent memory and encryption are enabled. Initial key creation and migration each require a separate confirmation in an interactive terminal. A refusal stops startup. Memory setup completes before provider prompts or service changes.
+
+The script then lists the running components it would restart and asks for confirmation. Enter `y` or `yes` to proceed. Pressing Enter, declining, or running without an interactive terminal when a restart needs confirmation cancels before any component is started or stopped. When all target components are stopped, the script starts them without asking.
 
 The script starts the LM Studio API on port `1234` using `lms.exe` or `lms`, restarting it if the API is already responding. It starts stopped OPA and agentMakita services, restarts running ones, and prints which action it takes for each component. It checks the local endpoints as they come up. The next request starts fresh orchestrator workers automatically.
 
@@ -736,7 +903,7 @@ With `--local`, the script stops following logs and returns once startup finishe
 
 The restart script reads the same shared defaults and optional personal overrides as the listeners. `OPA_PORT`, `MAKITA_PORT` and `MAKITA_STANDALONE_PORT` override the configured ports for that launch. If you manage OPA or a listener separately, make sure its startup command uses the matching port. By default, the script manages OPA as `agentmakita-opa.service` and starts it with the repository policies if the unit is absent. Set `OPA_UNIT` if you already run OPA under a different systemd user unit. If OPA is running in a terminal, stop that instance before running the script. Set `LM_STUDIO_CLI` to select a specific CLI executable, or run `./restart_makita.sh --help` for the list of overrides.
 
-The default foreground launch, `./restart_makita.sh --cloud`, uses port `8766`. To use port `8767`, run `MAKITA_PORT=8767 ./restart_makita.sh --cloud` and pass `--port 8767` to the client. Use `./restart_makita.sh --local` to manage the background orchestrator service without a key prompt. See [Set the Codex API key](#set-the-codex-api-key) for the key prompt and client command.
+The default foreground launch, `./restart_makita.sh --cloud`, uses port `8766`. To use port `8767`, run `MAKITA_PORT=8767 ./restart_makita.sh --cloud` and pass `--port 8767` to the client. Use `./restart_makita.sh --local` to manage the background orchestrator service without an OpenAI key prompt. See [Set the Codex API key](#set-the-codex-api-key) for the key prompt and client command.
 
 #### Restart individual listeners
 
@@ -762,6 +929,53 @@ A2A listeners bind to `127.0.0.1` and accept connections from local processes wi
 The text client accepts either `--cloud` or `--local`. For compatibility, the cloud request still carries `"metadata": {"urn:agentmakita:public-planning": true}`. A custom A2A client that omits this field uses local models for all roles.
 
 To run the standalone agent, start `python3 -B a2a_server.py` and send a prompt with `python3 -B send_a2a.py --port 8765 "Summarize this task."` It uses `SendMessage` with one local model. The client detects the standalone Agent Card and defaults to local inference there. Explicit `--cloud` requests are rejected.
+
+### Persistent conversations
+
+`send_a2a.py` resumes the last successful conversation by default on an updated orchestrator. Each user has one active CLI chat per port and mode, shared across terminals and listener restarts. **Repeat `--local` on every private prompt.** Omitting it selects the separate cloud conversation on the orchestrator.
+
+To disable memory for both modes, set the following in the existing `[orchestrator]` table of `~/.config/agentmakita/config.toml` and [restart the orchestrator](#restart-individual-listeners).
+
+```toml
+[orchestrator]
+persistent_memory = false
+```
+
+The client skips reading and saving history if either side disables memory. A disabled listener also rejects chat metadata from custom clients. Saved files stay in place. Set `persistent_memory = true` or remove the override and restart to resume the saved chats. `--new-chat` requires memory on both sides.
+
+With the default settings, try these prompts.
+
+```bash
+python3 -B send_a2a.py --local --new-chat "Draft a three-sentence invitation to a picnic."
+python3 -B send_a2a.py --local "Shorten that to one sentence."
+python3 -B send_a2a.py --local --no-memory "What is 12 times 9?"
+python3 -B send_a2a.py --local "Translate the invitation into Spanish."
+```
+
+- `--no-memory` skips both reading and saving the chat. This also works with `--json` and `--no-progress`.
+- `--new-chat` starts without prior context and replaces the saved conversation once an answer is ready. If planning or synthesis fails, the previous conversation survives.
+- A local plan that proposes public lookups from saved context triggers a fresh plan using the current prompt alone. Repeat any public lookup terms needed for the follow-up. The local synthesizer can still use the previous exchange.
+
+The planner uses `codex exec resume` with the exact saved thread ID in a temporary Codex home. The orchestrator also supplies the last prompt and final answer to the planner and synthesizer so follow-ups can refer to an answer assembled from worker results. Workers get their assignments and run in fresh sessions. Automatic [Codex Memories](https://developers.openai.com/codex/memories/) stay disabled. Older turns can be compacted as context fills up.
+
+**Encryption is on by default.** During the first `./restart_makita.sh` or `./restart_makita.sh --local`, enter `y` or `yes` to create a random 256-bit key at `~/.local/share/agentmakita/memory/encryption.key`. Later starts reuse it. Keep a secure backup separate from the snapshots. This key is independent of the worker signing PEM. If encrypted chats exist and the key is missing, startup stops so you can restore the original. A replacement cannot recover the chats.
+
+The orchestrator encrypts the Codex session, prompts, plans and replies together using AES-256-GCM with a fresh nonce per save. Each `.enc` file is bound to the mode, port and chat ID. A failed authentication blocks reading or replacing that chat, even with `--new-chat`. The key directory and each `local-PORT` or `cloud-PORT` directory under `~/.local/state/agentmakita/chats/` require mode `0700`. The key, snapshots and plaintext `client` ID require mode `0600` and must belong to the current user.
+
+**Upgrading plaintext chats.** Pause chat activity during migration. Setup asks before converting existing `.json` snapshots across all ports and modes. It decrypts and verifies each new file before removing the original. If interrupted, rerun setup. Older backups can still contain plaintext.
+
+**To keep memory but turn off encryption**, add this override to your personal config and restart.
+
+```toml
+[memory]
+encryption = false
+```
+
+This uses separate plaintext snapshots and leaves encrypted files untouched. Re-enabling encryption prompts for migration. If the same ID has two different histories, setup asks to save the plaintext history encrypted under a new random ID and keeps the existing encrypted chat active.
+
+**What remains visible.** Processes with access to the key and snapshots can read saved conversations. The planner uses a private temporary directory for decrypted data, preferring `/dev/shm` on Linux. Cloud turns still send resumed public context to hosted Codex. Keep chat IDs, snapshots and keys private and out of Git. Snapshots grow with use. A changed Codex session format may require `--new-chat` or `--no-memory`.
+
+When memory is enabled, the Agent Card advertises `urn:agentmakita:chat`. Custom clients can set that key in `params.metadata` to `{"id": "<32 lowercase hex characters>", "new": false}`. Generate a random ID per conversation and keep it private. Anyone who can reach the listener and knows the ID can resume that conversation. Omitting the key keeps the request stateless. Standalone listeners, one-off commands and older orchestrators remain stateless. [Restart the orchestrator](#restart-individual-listeners) after upgrading to enable memory.
 
 ## Run a one-off task
 
@@ -799,7 +1013,7 @@ Keep credentials, private logs, personal data, and confidential material out of 
 
 OPA checks each brokered request before DNS resolution and again with the resolved destination countries before connecting. By default, `makita_allow_any_domain` in [policies/sources.json](policies/sources.json) is `true`: an authorized `general_web_search` worker or standalone request can fetch a public HTTPS URL on any host. Exact catalog entries continue to authorize their own endpoints and capabilities. The any-domain rule still requires HTTPS GET, a valid worker capability where applicable, a public destination, an unblocked domain and an allowed GeoIP country. It does not make the browser follow search result links.
 
-`makita_blocked_domains` is a domain blocklist. An entry such as `example.com` blocks both that exact host and every subdomain such as `shop.example.com`, for catalog and any-domain requests. Keep it as an array of domain names; a missing or malformed list fails closed. `makita_blocked_destination_countries` is checked independently against every resolved IP address. A request is denied if any destination country is unknown or listed. The [lookup diagram](#how-opa-authorizes-a-lookup) and the catalog below describe the bundled rules.
+`makita_blocked_domains` is a domain blocklist. An entry such as `example.com` blocks both that exact host and every subdomain such as `shop.example.com`, for catalog and any-domain requests. Keep it as an array of domain names; a missing or malformed list fails closed. `makita_blocked_destination_countries` is checked independently against every resolved IP address. A request is denied if any destination country is unknown or listed. The [lookup diagram](#open-policy-agent-opa-policies) and the catalog below describe the bundled rules.
 
 To turn off access to unlisted hosts, set `makita_allow_any_domain` to `false` and reload OPA. Requests then need an enabled, matching entry under `makita_sources`. The Brave API is a separate catalog entry: leaving `makita_sources.brave_search.enabled` true still permits Brave search while the any-domain rule is off. To disable general web search completely, turn off both settings as described in [Disable general web search](#disable-general-web-search). These policy switches apply in local and cloud inference, including standalone and one-off runs.
 
@@ -958,14 +1172,6 @@ Expect a URL starting with `https://api.search.brave.com/res/v1/web/search` unde
 
 With the other bundled entries unchanged, verify that `general_web_search` is absent and both `stock_symbol_lookup` and `stock_quote` are present in each live catalog. You can still run the [Amazon vs Google comparison](#amazon-vs-google-stock-analysis) in either inference mode. Once OPA loads the change it also denies new search requests from workers signed before the change. To restore general web search, set `makita_allow_any_domain` and the Brave source `enabled` value to `true`, then reload OPA. To disable all public lookups, set `makita_allow_any_domain` to `false`, set `makita_sources` to `{}`, and reload OPA.
 
-#### Short-lived worker identities
-
-Before launching each worker, the orchestrator signs an ES256 JWT with subject `agentmakita:worker:<run_id>:<invocation_id>`, role `worker`, both IDs, a SHA-256 digest of the task text and the selected capabilities (`caps`). Workers on the same request share a run ID and each receives a fresh invocation ID. The [configured worker lifetime](#set-the-worker-lifetime) determines the exact deadline in `expires_at_ns` even though JWT `exp` rounds up to seconds. OPA verifies the signature, issuer, audience, scope and deadline at both authorization stages.
-
-The worker receives its JWT, public key and HTTPS response limit through a startup pipe. The JWT also travels in the loopback A2A authorization header, broker stdin and local OPA input (`worker_token`). Keep OPA input logging and tracing disabled or redact this field. The JWT stays out of model prompts, command arguments, environment variables and progress messages.
-
-Each worker admits its assigned task once and tracks up to two distinct action IDs in memory for that invocation. The orchestrator terminates the worker on completion. Replay tracking covers the worker process. OPA decisions are stateless, and local processes running as the same user remain trusted. Run `python3 -B -m unittest discover -s tests -p test_identity.py` to exercise the flow with disposable keys.
-
 #### Weighted source selection
 
 Under `makita_sources`, give each source a unique ID and set its lowercase `host`, anchored `path_pattern` (a regular expression), and allowed `roles`. Set its `capability` and a `path_template` with named placeholders to guide URL construction. Optional `notes` can explain prerequisites, such as getting a forecast URL from point metadata. Set a numeric `weight` to rank sources for the same capability. A source with weight `100` appears before one with weight `50`. Omitted weights default to zero, and ties are sorted by source ID.
@@ -1091,54 +1297,6 @@ The broker neither resolves nor visits result links. A site on a generic domain 
 A missing reader, an unreadable or invalid database, or an address with no known country blocks the lookup. If you see `GeoIP reader unavailable`, check the import with the same Python interpreter that launches the agent. If you see `GeoIP database unavailable or invalid`, check that the configured path points to the extracted MMDB file.
 
 This policy applies to HTTPS connections made by the broker. IP geolocation reflects the resolved endpoint and can be inaccurate, particularly when a proxy or VPN is involved. Keep the local database current. [MaxMind geolocation accuracy](https://support.maxmind.com/knowledge-base/articles/maxmind-geolocation-accuracy)
-
-## Git privacy checks
-
-Install the privacy hooks once per clone, using a GitHub-provided noreply address and a public handle for the repository's Git identity.
-
-```bash
-git config --local user.name '<public GitHub handle>'
-git config --local user.email '<GitHub noreply address>'
-python3 -B git_privacy.py install
-```
-
-The installer copies the guard into Git's local hooks directory. It refuses to overwrite a different hook or install alongside a custom hook path. When updating the guard, review any existing hooks before replacing them with the new version. Keep these hooks enabled in every clone that can push.
-
-Run the offline preflight after edits, even before staging anything. [AGENTS.md](AGENTS.md) directs Codex to run it before finishing an edit, including when the optional development hooks are disabled.
-
-```bash
-python3 -B git_privacy.py preflight
-```
-
-The check scans unstaged edits, new non-ignored files, the full Git index and the Git author and committer identities. It also verifies that `pre-commit`, `commit-msg` and `pre-push` are executable copies of the current [git_privacy.py](git_privacy.py). It leaves files, hooks and staging unchanged.
-
-- **Unlisted path** — Review new files locally with `git status --short --untracked-files=all`. Keep private files out of Git. Add only individually reviewed public paths to `PUBLIC_PATHS`.
-- **Missing hook** — Run `python3 -B git_privacy.py install` after reviewing the guard.
-- **Different hook** — Updating the allowlist in the checkout leaves the installed copies unchanged. Compare each copy in Git's hooks directory with the previous trusted guard locally. Preserve customized hooks. Once you have reviewed the changes, replace only confirmed old copies with the reviewed guard, keep them executable and rerun the preflight.
-
-The commit hook scans the index, including previously tracked and force-staged files. The commit message hook checks the message, and the push hook scans every commit reachable from each outgoing branch, including older snapshots and author and committer metadata. These checks run offline and report rule names without showing matched values. The allowed paths are listed in [git_privacy.py](git_privacy.py). Review a new path before adding it to the list.
-
-Before staging, review the files locally for personal or confidential material and scan them with `python3 -B git_privacy.py files README.md`, substituting the exact paths you intend to stage. Git writes content into its local object database as soon as you stage it. Stage files by explicit path, then review the exact staged diff, commit message, and destination before pushing. In a trusted terminal using local inference, run `git diff --cached --no-ext-diff --no-textconv`, `python3 -B git_privacy.py index`, and `python3 -B git_privacy.py history`. Automated patterns can miss confidential prose, identifiers, and encoded or unfamiliar secrets. Keep all such material outside the checkout. Git hooks run on this clone and can be bypassed by other clients. Use GitHub's repository push protection if it is available for the repository. [GitHub push protection](https://docs.github.com/en/code-security/concepts/secret-security/push-protection)
-
-### Codex during privacy review
-
-Keep this configuration in the ignored `.codex/config.toml` for a trusted checkout. Launch Codex from this checkout using the local [LM Studio](https://lmstudio.ai/) model. Do GitHub pushes separately from your own terminal.
-
-```toml
-sandbox_mode = "workspace-write"
-approval_policy = "never"
-web_search = "disabled"
-
-[sandbox_workspace_write]
-network_access = false
-
-[shell_environment_policy]
-inherit = "core"
-ignore_default_excludes = false
-exclude = ["*PASSWORD*", "*PASSWD*", "*CREDENTIAL*", "CODEX_API_KEY", "OPENAI_API_KEY", "BRAVE_SEARCH_API_KEY", "SSH_AUTH_SOCK"]
-```
-
-These defaults restrict Codex shell commands and inherited shell variables. The model endpoint has its own connection, so use local inference for privacy review. Codex applies the project file in trusted checkouts and CLI overrides take precedence. [Codex configuration](https://developers.openai.com/codex/config-basic)
 
 ## Codex development hooks
 

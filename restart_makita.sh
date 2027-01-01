@@ -7,6 +7,7 @@ Usage: ./restart_makita.sh [--local | --cloud] [-debug]
        source ./restart_makita.sh [--local | --cloud] [-debug]
 Start stopped components and restart running ones: LM Studio API, OPA, and both agentMakita user services.
 List running components and ask for confirmation before restarting them.
+Check the memory key first. Creating a key or importing plaintext chats requires confirmation.
 Prepare worker keys, upgrade the legacy transient OPA service, and verify worker identities with OPA.
 -debug prints service commands, streams LM Studio and service logs, and lists OPA capabilities and sources by agent role.
 --cloud (default) runs the cloud orchestrator in the foreground on the configured port.
@@ -91,6 +92,12 @@ if [[ ${BASH_SOURCE[0]} != "$0" ]]; then
             unset -f restart_makita_cloud_key
             "$BASH" -- "${BASH_SOURCE[0]}" "$@"
         else
+            # Sourced cloud launches collect provider credentials in this shell before re-exec.
+            if ! (export -n CODEX_API_KEY OPENAI_API_KEY BRAVE_API_KEY BRAVE_SEARCH_API_KEY
+                  python3 -B "$(dirname -- "${BASH_SOURCE[0]}")/a2a_server.py" --prepare-memory); then
+                unset -f restart_makita_cloud_key
+                return 1
+            fi
             restart_makita_cloud_key "${BASH_SOURCE[0]}" "$@"
         fi
     }
@@ -105,6 +112,8 @@ public_planning=true
 orchestrator_port=
 # Keep API keys out of the environment used to restart local components.
 export -n CODEX_API_KEY OPENAI_API_KEY BRAVE_API_KEY BRAVE_SEARCH_API_KEY
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+python3 -B "$repo/a2a_server.py" --prepare-memory
 if [[ $mode == --local || $mode == --local-planning ]]; then
     public_planning=false
 else
@@ -116,7 +125,6 @@ else
     restart_makita_cloud_key
 fi
 
-repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 units=(agentmakita-orchestrator.service agentmakita.service)
 entrypoints=(orchestrator.py a2a_server.py)
 configured_ports=$(python3 -B "$repo/makita_config.py" --ports)

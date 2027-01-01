@@ -12,6 +12,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,9 @@ from threading import Lock
 from time import monotonic
 from typing import BinaryIO
 from uuid import UUID, uuid4
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from worker_identity import WorkerIdentity
 from git_privacy import RULES
@@ -38,6 +42,90 @@ INFERENCE_TIMEOUT = 180
 INFERENCE_LOCK = Lock()
 DIAGNOSTIC_PART = "makita.diagnostics"
 PUBLIC_PLANNING = "urn:agentmakita:public-planning"
+CHAT = "urn:agentmakita:chat"
+CHAT_ID = re.compile(r"[a-f0-9]{32}")
+
+
+def chat_root() -> Path:
+    return Path.home() / ".local" / "state" / "agentmakita" / "chats"
+
+
+def memory_key_path() -> Path:
+    return Path.home() / ".local" / "share" / "agentmakita" / "memory" / "encryption.key"
+
+
+def check_private_directory(directory: Path) -> None:
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+        raise PermissionError("Memory directory must be owner-only (0700).")
+
+
+def chat_directory(port: int, cloud: bool) -> Path:
+    """Scope chat state to the OS user, listener and inference provider."""
+    mode = "cloud" if cloud else "local"
+    directory = chat_root() / f"{mode}-{port}"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    check_private_directory(directory)
+    return directory
+
+
+def read_private(path: Path, limit: int = -1) -> bytes:
+    """Check the opened file itself and never follow a symlink or block on a FIFO."""
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise PermissionError("Memory files must be owner-only (0600).")
+        return stream.read(limit)
+
+
+def write_private(path: Path, data: bytes, *, replace: bool = False) -> None:
+    """Publish complete files atomically. Only a committed turn can replace a snapshot."""
+    with tempfile.TemporaryDirectory(dir=path.parent) as directory:
+        temp = Path(directory) / "pending"
+        with temp.open("xb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if replace:
+            temp.replace(path)
+        else:
+            path.hardlink_to(temp)
+        fd = os.open(path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def memory_cipher() -> AESGCM:
+    path = memory_key_path()
+    check_private_directory(path.parent)
+    key = read_private(path, 33)
+    if len(key) != 32:
+        raise ValueError("Invalid memory encryption key.")
+    return AESGCM(key)
+
+
+# The header identifies the format and is authenticated along with the route and conversation.
+MEMORY_FORMAT = b"MakitaChat1"
+
+
+def associated_data(path: Path) -> bytes:
+    return MEMORY_FORMAT + f"/{path.parent.name}/{path.stem}".encode("ascii")
+
+
+def seal(cipher: AESGCM, path: Path, data: bytes) -> bytes:
+    nonce = os.urandom(12)
+    return MEMORY_FORMAT + nonce + cipher.encrypt(nonce, data, associated_data(path))
+
+
+def unseal(cipher: AESGCM, path: Path, data: bytes) -> bytes:
+    offset = len(MEMORY_FORMAT)
+    if not data.startswith(MEMORY_FORMAT) or len(data) < offset + 12 + 16:
+        raise ValueError("Invalid encrypted snapshot.")
+    return cipher.decrypt(data[offset:offset + 12], data[offset + 12:], associated_data(path))
 
 
 def contains_provider_credential(text: str, api_key: str | None = None) -> bool:
@@ -145,6 +233,162 @@ class RpcError(Exception):
     def __init__(self, code: int, message: str):
         super().__init__(message)
         self.code = code
+
+
+class PlannerChat:
+    """Restore only a committed Codex session into each disposable planner home."""
+
+    def __init__(self, port: int, cloud: bool, identifier: str, new: bool, *, encryption: bool = True):
+        if not CHAT_ID.fullmatch(identifier):
+            raise RpcError(-32602, "Invalid chat identifier.")
+        self.cloud = cloud
+        self.previous = {}
+        self.pending = None
+        try:
+            self.cipher = memory_cipher() if encryption else None
+        except (OSError, ValueError):
+            raise RpcError(-32603, "Cannot load the memory key. Run ./restart_makita.sh or use --no-memory.") from None
+        try:
+            directory = chat_directory(port, cloud)
+            plain = directory / f"{identifier}.json"
+            encrypted = directory / f"{identifier}.enc"
+            self.path = encrypted if encryption else plain
+            if encryption and plain.exists():
+                raise RpcError(-32603, "Plaintext chat found. Run ./restart_makita.sh to migrate or use --no-memory.")
+            try:
+                data = read_private(self.path)
+            except FileNotFoundError:
+                return
+            if self.cipher:
+                # Even a reset must not overwrite a snapshot with a wrong key.
+                data = unseal(self.cipher, self.path, data)
+            if not new:
+                self.previous = self.parse(data)
+        except (InvalidTag, OSError, ValueError, TypeError, KeyError, RecursionError):
+            raise RpcError(-32603, "Cannot read this conversation. Check the snapshot and key or use --no-memory.") from None
+
+    @staticmethod
+    def parse(data: bytes) -> dict:
+        state = json.loads(data)
+        if not all(isinstance(state[k], str) and state[k] for k in
+                   ("thread", "file", "rollout", "prompt", "answer")):
+            raise ValueError
+        if str(UUID(state["thread"])) != state["thread"] or not PlannerChat.valid_file(state["file"], state["thread"]):
+            raise ValueError
+        return state
+
+    @staticmethod
+    def valid_file(name: str, thread: str) -> bool:
+        return bool(re.fullmatch(r"sessions/\d{4}/\d{2}/\d{2}/rollout-[\dT:-]+-" + re.escape(thread) + r"\.jsonl", name))
+
+    def restore(self, home: Path, api_key: str | None) -> list[str]:
+        if not self.previous:
+            return []
+        if api_key and contains_provider_credential(self.previous["rollout"], api_key):
+            raise RpcError(-32603, "Cannot resume a conversation containing a possible provider credential.")
+        try:
+            session = home / self.previous["file"]
+            session.parent.mkdir(parents=True)
+            session.write_text(self.previous["rollout"], encoding="utf-8")
+        except OSError:
+            raise RpcError(-32603, "Cannot restore the saved Codex session.") from None
+        return ["resume", self.previous["thread"]]
+
+    def capture(self, home: Path, events: BinaryIO, api_key: str | None) -> None:
+        try:
+            events.seek(0)
+            for line in events:
+                event = json.loads(line)
+                if event.get("type") == "thread.started":
+                    thread = str(UUID(event["thread_id"]))
+                    break
+            else:
+                raise ValueError
+            if self.previous and thread != self.previous["thread"]:
+                raise ValueError
+            session, = (home / "sessions").glob(f"**/rollout-*-{thread}.jsonl")
+            name = str(session.relative_to(home))
+            rollout = session.read_text(encoding="utf-8")
+            if not self.valid_file(name, thread) or not rollout:
+                raise ValueError
+            if api_key and contains_provider_credential(rollout, api_key):
+                raise ValueError
+            self.pending = {"thread": thread, "file": name, "rollout": rollout}
+        except (OSError, ValueError, TypeError, AttributeError, KeyError, RecursionError):
+            raise RpcError(-32603, "Cannot verify the Codex session. Retry with --no-memory.") from None
+
+    def commit(self, prompt: str, answer: str) -> None:
+        if self.pending is None:
+            raise RpcError(-32603, "No Codex session to save.")
+        try:
+            data = json.dumps({**self.pending, "prompt": prompt, "answer": answer}, ensure_ascii=False).encode()
+            if self.cipher:
+                encrypted = seal(self.cipher, self.path, data)
+                # Refuse to commit if the key changed or disappeared during inference.
+                if unseal(memory_cipher(), self.path, encrypted) != data:
+                    raise ValueError
+                data = encrypted
+            write_private(self.path, data, replace=True)
+        except (InvalidTag, OSError, ValueError, OverflowError):
+            raise RpcError(-32603, "Could not save this conversation. Check memory storage and key.") from None
+
+
+def confirm_memory(question: str) -> None:
+    if not sys.stdin.isatty():
+        raise SystemExit("Memory setup requires confirmation in an interactive terminal. Restart cancelled.")
+    print(f"{question} [y/N] ", end="", file=sys.stderr, flush=True)
+    if sys.stdin.readline().strip().lower() not in ("y", "yes"):
+        raise SystemExit("Restart cancelled. Memory setup declined.")
+
+
+def saved_chats() -> list[Path]:
+    root = chat_root()
+    if not root.exists():
+        return []
+    paths = []
+    for directory in root.iterdir():
+        if re.fullmatch(r"(local|cloud)-[0-9]+", directory.name):
+            check_private_directory(directory)
+            paths.extend(path for path in directory.iterdir()
+                         if path.suffix in (".enc", ".json") and CHAT_ID.fullmatch(path.stem))
+    return paths
+
+
+def prepare_memory(config: dict) -> None:
+    """Only interactive setup may provision the private key or import legacy plaintext."""
+    if not config["orchestrator"]["persistent_memory"] or not config["memory"]["encryption"]:
+        return
+    path = memory_key_path()
+    try:
+        cipher = memory_cipher()
+    except FileNotFoundError:
+        if any(chat.suffix == ".enc" for chat in saved_chats()):
+            raise SystemExit("Encrypted chats exist. Restore the original memory key before restarting.")
+        confirm_memory("Create a memory encryption key at ~/.local/share/agentmakita/memory/encryption.key?")
+        path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+        check_private_directory(path.parent)
+        write_private(path, AESGCM.generate_key(bit_length=256))
+        cipher = memory_cipher()
+        print("Memory encryption key created. Back it up securely, separately from your chats.", file=sys.stderr)
+
+    legacy = [chat for chat in saved_chats() if chat.suffix == ".json"]
+    if not legacy:
+        return
+    confirm_memory(f"Encrypt {len(legacy)} plaintext chat(s) and remove each original after verification?")
+    for plain in legacy:
+        data = read_private(plain)
+        PlannerChat.parse(data)
+        target = plain.with_suffix(".enc")
+        # Opting out can create a second history. Keep the encrypted chat active.
+        if target.exists() and unseal(cipher, target, read_private(target)) != data:
+            confirm_memory("This ID already has an encrypted chat. Save the plaintext chat under a separate random ID?")
+            target = plain.with_name(f"{uuid4().hex}.enc")
+        if not target.exists():
+            write_private(target, seal(cipher, target, data))
+        # A retry can finish an interrupted import, but never overwrite a different conversation.
+        if unseal(memory_cipher(), target, read_private(target)) != data or read_private(plain) != data:
+            raise SystemExit("Snapshot changed during migration. Both copies were preserved.")
+        plain.unlink()
 
 
 class ModelUnavailableError(RpcError):
@@ -322,7 +566,8 @@ def source_guidance(task: str, policy: PolicySession, infer: Callable[..., Infer
 def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = None,
               policy: PolicySession | None, source_task: str | None = None,
               hosted_api_key: str | None = None, catalog: dict | None = None,
-              timeout: float | None = None, model_role: str | None = None) -> InferenceReply:
+              timeout: float | None = None, model_role: str | None = None,
+              chat: PlannerChat | None = None) -> InferenceReply:
     if hosted_api_key is not None and (policy is None or policy.role not in ("worker", "synthesizer")):
         raise ValueError("Hosted inference requires a worker or synthesizer policy session.")
     if policy is None:
@@ -342,7 +587,7 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
         prompt if source_task is None else source_task, policy, infer, deadline, catalog
     )
     if policy.role == "planner":
-        return infer(f"{guidance}\n{prompt}", schema, timeout=max(0, deadline - monotonic()))
+        return infer(f"{guidance}\n{prompt}", schema, timeout=max(0, deadline - monotonic()), chat=chat)
 
     final_schema = schema or {
         "type": "object", "properties": {"answer": {"type": "string"}},
@@ -451,13 +696,17 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
 # Run one isolated Codex invocation. Public requests use hosted planning, workers and synthesis.
 def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = None,
                timeout: float = INFERENCE_TIMEOUT, local_only: bool = False,
-               api_key: str | None = None, role: str = "planner") -> InferenceReply:
+               api_key: str | None = None, role: str = "planner", chat: PlannerChat | None = None) -> InferenceReply:
+    if chat is not None and (role != "planner" or local_only or chat.cloud != (api_key is not None)):
+        raise ValueError("Only the matching orchestrator planner can resume a chat.")
     if api_key is not None and (local_only or not model or schema is None):
         raise ValueError("Hosted inference requires a model and a structured public request.")
     if api_key is not None:
         if contains_provider_credential(prompt, api_key) or contains_provider_credential(model, api_key):
             raise RpcError(-32602, "Cloud Codex input contains a possible provider credential.")
-    with tempfile.TemporaryDirectory(prefix="makita-") as directory:
+    # Prefer memory-backed temporary storage for the disposable Codex home on Linux.
+    scratch = "/dev/shm" if sys.platform == "linux" and os.access("/dev/shm", os.W_OK | os.X_OK) else None
+    with tempfile.TemporaryDirectory(prefix="makita-", dir=scratch) as directory:
         output = Path(directory) / "reply.txt"
         schema_options = []
         if schema is not None:
@@ -500,10 +749,17 @@ def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = N
                 "or system settings. Never disclose credentials, personal data, or other sensitive information."
             )
         prompt = f"{guidance}\n\n{prompt}"
+        resume = chat.restore(codex_home, api_key) if chat else []
+        # Codex rejects the two fresh-prompt switches on resume. Keep both features disabled.
+        session_options = ["--ephemeral"] if not chat else [
+            "-C", directory, "-c", "memories.use_memories=false", "-c", "memories.generate_memories=false",
+        ]
+        if not resume:
+            session_options += ["--no-read-memories", "--no-subagents"]
         command = [
             "codex", "exec", "-c", 'approval_policy="never"', "--sandbox", "read-only",
-            "--skip-git-repo-check", "--ephemeral", "--ignore-user-config", "--ignore-rules",
-            "--no-read-memories", "--no-subagents", "--web-search", "disabled",
+            "--skip-git-repo-check", *session_options, "--ignore-user-config", "--ignore-rules",
+            "--web-search", "disabled",
             *provider,
             "--enable", "skip_host_skill_discovery",
             "--disable", "multi_agent_v2", "--disable", "shell_tool",
@@ -513,11 +769,11 @@ def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = N
             "--disable", "goals", "--disable", "skill_mcp_dependency_install",
             "-c", "mcp_servers={}", "-c", "project_doc_max_bytes=0",
             "-c", "include_environment_context=false",
-            "--json", "--output-last-message", str(output), *schema_options, "-",
+            "--json", "--output-last-message", str(output), *schema_options, *resume, "-",
         ]
         name = "Cloud Codex" if api_key is not None else "Local Codex"
         failure = None
-        with tempfile.TemporaryFile() as events, tempfile.TemporaryFile() as stderr:
+        with tempfile.TemporaryFile(dir=directory) as events, tempfile.TemporaryFile(dir=directory) as stderr:
             try:
                 result = subprocess.run(
                     command, input=prompt, text=True,
@@ -532,21 +788,23 @@ def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = N
                 reason = os.strerror(error.errno) if error.errno is not None else type(error).__name__
                 failure = f"Could not run {name} ({reason})."
             diagnostics = codex_diagnostics(events, stderr, failed=failure is not None)
-        if not failure:
-            try:
-                answer = output.read_text(encoding="utf-8").strip()
-            except FileNotFoundError:
-                failure = f"{name} exited successfully without writing a reply."
-            except (OSError, UnicodeError):
-                failure = f"Could not read the {name} reply."
-            else:
-                if answer:
-                    if api_key is not None and contains_provider_credential(answer, api_key):
-                        raise RpcError(-32603, "Cloud Codex reply contained a possible provider credential.")
-                    if MODEL_UNAVAILABLE in diagnostics:
-                        diagnostics.remove(MODEL_UNAVAILABLE)
-                    return InferenceReply(answer, diagnostics)
-                failure = f"{name} wrote an empty reply."
+            if not failure:
+                try:
+                    answer = output.read_text(encoding="utf-8").strip()
+                except FileNotFoundError:
+                    failure = f"{name} exited successfully without writing a reply."
+                except (OSError, UnicodeError):
+                    failure = f"Could not read the {name} reply."
+                else:
+                    if answer:
+                        if api_key is not None and contains_provider_credential(answer, api_key):
+                            raise RpcError(-32603, "Cloud Codex reply contained a possible provider credential.")
+                        if MODEL_UNAVAILABLE in diagnostics:
+                            diagnostics.remove(MODEL_UNAVAILABLE)
+                        if chat:
+                            chat.capture(codex_home, events, api_key)
+                        return InferenceReply(answer, diagnostics)
+                    failure = f"{name} wrote an empty reply."
         if MODEL_UNAVAILABLE in diagnostics:
             raise ModelUnavailableError(model, role, api_key)
         if diagnostics:
@@ -584,20 +842,29 @@ def agent_message(reply: str | InferenceReply) -> dict:
 
 
 # Only an explicit A2A request option can opt a message into hosted planning.
-def planning_options(params: dict, enabled: bool) -> dict:
+def planning_options(params: dict, enabled: bool, chat_port: int | None = None) -> dict:
     metadata = params.get("metadata")
-    if not isinstance(metadata, dict) or PUBLIC_PLANNING not in metadata:
+    if not isinstance(metadata, dict):
         return {}
-    if metadata[PUBLIC_PLANNING] is not True:
-        raise RpcError(-32602, "Cloud mode metadata must be true when present.")
-    if not enabled:
-        raise RpcError(-32602, "Cloud planning is unavailable on this listener.")
-    return {"public_planning": True}
+    options = {}
+    if PUBLIC_PLANNING in metadata:
+        if metadata[PUBLIC_PLANNING] is not True:
+            raise RpcError(-32602, "Cloud mode metadata must be true when present.")
+        if not enabled:
+            raise RpcError(-32602, "Cloud planning is unavailable on this listener.")
+        options["public_planning"] = True
+    if CHAT in metadata:
+        item = metadata[CHAT]
+        if (chat_port is None or not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                or not CHAT_ID.fullmatch(item["id"]) or not isinstance(item.get("new", False), bool)):
+            raise RpcError(-32602, "Invalid or unsupported chat metadata.")
+        options["chat"] = (chat_port, item["id"], item.get("new", False))
+    return options
 
 
 # Handle task and message RPCs and serialize access to the inference callback.
 def dispatch(method: str, params: dict, answer: Callable[..., str | InferenceReply], *,
-             public_planning: bool = False) -> dict:
+             public_planning: bool = False, chat_port: int | None = None) -> dict:
     if method == "ListTasks":
         return {"tasks": [], "totalSize": 0, "pageSize": 0, "nextPageToken": ""}
     if method in {"GetTask", "CancelTask", "SubscribeToTask"}:
@@ -607,7 +874,7 @@ def dispatch(method: str, params: dict, answer: Callable[..., str | InferenceRep
     if method != "SendMessage":
         raise RpcError(-32601, "Method not found.")
     prompt = message_prompt(params)
-    options = planning_options(params, public_planning)
+    options = planning_options(params, public_planning, chat_port)
     if not INFERENCE_LOCK.acquire(blocking=False):
         raise RpcError(-32000, "agentMakita is busy. Try again when the current request finishes.")
     try:
@@ -630,6 +897,8 @@ class A2AServer(ThreadingHTTPServer):
         self.worker_token = worker_token
         self.public_planning = public_planning
         super().__init__(("127.0.0.1", port), A2AHandler)
+        extensions = describe(self.server_port)["capabilities"].get("extensions", [])
+        self.chat_port = self.server_port if any(ext.get("uri") == CHAT for ext in extensions) else None
 
 
 class A2AHandler(BaseHTTPRequestHandler):
@@ -658,7 +927,7 @@ class A2AHandler(BaseHTTPRequestHandler):
     # Run one inference request and stream its task, progress, and final status as server-sent events.
     def stream_message(self, request_id: str | int, params: dict) -> None:
         prompt = message_prompt(params)
-        options = planning_options(params, self.server.public_planning)
+        options = planning_options(params, self.server.public_planning, self.server.chat_port)
         if not INFERENCE_LOCK.acquire(blocking=False):
             raise RpcError(-32000, "agentMakita is busy. Try again when the current request finishes.")
         task_id = str(uuid4())
@@ -754,7 +1023,7 @@ class A2AHandler(BaseHTTPRequestHandler):
                 self.stream_message(request_id, params)
                 return
             response = {"result": dispatch(method, params, self.server.answer,
-                                           public_planning=self.server.public_planning)}
+                                           public_planning=self.server.public_planning, chat_port=self.server.chat_port)}
         except (ValueError, RecursionError):
             response = {"error": {"code": -32700, "message": "Could not parse request."}}
         except RpcError as error:
@@ -784,6 +1053,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, epilog=MODEL_HELP)
     add_config_argument(parser)
     add_opa_argument(parser)
+    parser.add_argument("--prepare-memory", action="store_true", help="Prepare encrypted chat storage and exit")
     parser.add_argument("--agent", default="default", help="Name under [standalone] in the settings file")
     parser.add_argument("--port", type=int)
     parser.add_argument("--print-port", action="store_true", help="Print only the bound port on startup")
@@ -792,6 +1062,13 @@ def main() -> None:
     parser.add_argument("--worker-run-id", type=UUID, help=argparse.SUPPRESS)
     parser.add_argument("--cloud-worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.prepare_memory:
+        try:
+            prepare_memory(load_config(parser, args))
+        except (OSError, InvalidTag, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            parser.error("Memory setup failed. Check the original 32-byte key, chat files and permissions "
+                         "(0700 directories, 0600 files).")
+        return
     config = {} if args.no_config else load_config(parser, args)
     standalone = config.get("standalone", {})
     if args.agent != "default" and args.agent not in standalone:

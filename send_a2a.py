@@ -8,7 +8,7 @@ import json
 import sys
 from unicodedata import category
 
-from a2a_client import A2AClientError, check_local_listener, reply_text, send_message, stream_message
+from a2a_client import A2AClientError, client_chat, listener_options, reply_text, send_message, stream_message
 from a2a_server import MAX_BODY
 from makita_config import add_config_argument, load_config
 from orchestrator import request_timeout
@@ -23,8 +23,8 @@ def terminal_text(text: str) -> str:
 
 
 # Print streamed progress and return the final reply, with a fallback for listeners without streaming.
-def show_stream(port: int, prompt: str, timeout: int, *, public_planning: bool) -> str:
-    with closing(stream_message(port, prompt, timeout, public_planning=public_planning)) as messages:
+def show_stream(port: int, prompt: str, timeout: int, *, public_planning: bool, chat: dict | None = None) -> str:
+    with closing(stream_message(port, prompt, timeout, public_planning=public_planning, chat=chat)) as messages:
         for event in messages:
             if event.get("error", {}).get("code") == -32004:
                 break
@@ -42,7 +42,7 @@ def show_stream(port: int, prompt: str, timeout: int, *, public_planning: bool) 
             print(terminal_text(text), file=sys.stderr, flush=True)
         else:
             raise A2AClientError("The A2A stream ended without a final answer.")
-    return reply_text(send_message(port, prompt, timeout, public_planning=public_planning))
+    return reply_text(send_message(port, prompt, timeout, public_planning=public_planning, chat=chat))
 
 
 # Read the message and display options, check the local listener, and send the A2A request.
@@ -53,6 +53,10 @@ def main() -> int:
     parser.add_argument("--port", type=int)
     parser.add_argument("--json", action="store_true", help="Print one non-streaming A2A response as JSON")
     parser.add_argument("--no-progress", action="store_true", help="Print only the final text answer")
+    memory = parser.add_mutually_exclusive_group()
+    memory.add_argument("--no-memory", action="store_true", help="Skip reading and saving this conversation")
+    memory.add_argument("--new-chat", action="store_true",
+                        help="Replace this mode's saved conversation after a successful reply")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--local", dest="cloud", action="store_false",
                       help="Run planning, workers and synthesis locally. Use this for private messages.")
@@ -72,15 +76,19 @@ def main() -> int:
     timeout = request_timeout(settings["worker_timeout_seconds"])
 
     try:
-        public_planning = check_local_listener(port, public_planning=args.cloud)
-        if args.json:
-            reply = send_message(port, prompt, timeout, public_planning=public_planning)
-            print(json.dumps(reply, indent=2, ensure_ascii=False))
-            return int("error" in reply)
-        if args.no_progress:
-            answer = reply_text(send_message(port, prompt, timeout, public_planning=public_planning))
+        cloud, supports_chat = listener_options(port, public_planning=args.cloud)
+        use_memory = settings["persistent_memory"] and supports_chat and not args.no_memory
+        if args.new_chat and not use_memory:
+            raise A2AClientError("--new-chat requires persistent memory enabled on both the client and listener.")
+        chat = client_chat(port, cloud, args.new_chat) if use_memory else None
+        if args.json or args.no_progress:
+            reply = send_message(port, prompt, timeout, public_planning=cloud, chat=chat)
+            if args.json:
+                print(json.dumps(reply, indent=2, ensure_ascii=False))
+                return int("error" in reply)
+            answer = reply_text(reply)
         else:
-            answer = show_stream(port, prompt, timeout, public_planning=public_planning)
+            answer = show_stream(port, prompt, timeout, public_planning=cloud, chat=chat)
         print(terminal_text(answer))
     except KeyboardInterrupt:
         print("\nRequest cancelled.", file=sys.stderr)

@@ -86,8 +86,10 @@ def shared_defaults() -> dict:
                     raise ValueError(f"{mode}.{name} must be a non-empty string")
                 models[name] = value.strip()
         validate({key: value for key, value in defaults.items() if key not in modes})
-        for field in ("a2a.opa_port", "a2a.max_https_response_kib", "orchestrator.port", "orchestrator.max_workers",
-                      "orchestrator.worker_timeout_seconds", "orchestrator.planner.mode", "standalone.default.port"):
+        for field in ("a2a.opa_port", "a2a.max_https_response_kib", "memory.encryption",
+                      "orchestrator.port", "orchestrator.max_workers",
+                      "orchestrator.worker_timeout_seconds", "orchestrator.persistent_memory",
+                      "orchestrator.planner.mode", "standalone.default.port"):
             value = defaults
             for key in field.split("."):
                 if key not in value:
@@ -125,7 +127,10 @@ def https_response_bytes(limit_kib: int) -> int:
 
 # Check the structure and values of every supported agentMakita configuration section.
 def validate(config: dict) -> None:
-    table(config, "config", {"a2a", "orchestrator", "workers", "standalone", "one_off"})
+    table(config, "config", {"a2a", "memory", "orchestrator", "workers", "standalone", "one_off"})
+    memory = table(config.get("memory", {}), "memory", {"encryption"})
+    if "encryption" in memory and not isinstance(memory["encryption"], bool):
+        raise ValueError("memory.encryption must be true or false")
     # Accept retired access settings in existing files. Rego now governs every lookup.
     a2a = table(config.get("a2a", {}), "a2a", {"opa_port", "max_https_response_kib", "access_mode",
                                               "web_search", "shell_network_domains"})
@@ -136,7 +141,9 @@ def validate(config: dict) -> None:
         https_response_bytes(a2a["max_https_response_kib"])
     orchestrator = config.get("orchestrator", {})
     backend(orchestrator, "orchestrator", "port", "max_workers", "worker_timeout_seconds", "planner",
-            "synthesizer", "cloud_synthesizer", "cloud_model")
+            "synthesizer", "cloud_synthesizer", "cloud_model", "persistent_memory")
+    if "persistent_memory" in orchestrator and not isinstance(orchestrator["persistent_memory"], bool):
+        raise ValueError("orchestrator.persistent_memory must be true or false")
     backend(orchestrator.get("planner", {}), "orchestrator.planner")
     workers = table(config.get("workers", {}), "workers", {"defaults", "slots"})
     backend(workers.get("defaults", {}), "workers.defaults", "cloud_model")

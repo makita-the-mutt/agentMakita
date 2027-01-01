@@ -14,8 +14,12 @@ worker = "gpt-6-luna"
 opa_port = 8181
 max_https_response_kib = 1024
 
+[memory]
+encryption = true  # Encrypt persistent planner conversations at rest.
+
 [orchestrator]
 port = 8766
+persistent_memory = true  # Resume and save conversations for the text client.
 max_workers = 5
 worker_timeout_seconds = 180  # Per assignment, including capability selection, startup and lookups.
 mode = "local"  # Backend for local synthesis. Cloud requests use [cloud].

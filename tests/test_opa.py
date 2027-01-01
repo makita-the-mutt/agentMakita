@@ -2,7 +2,7 @@
 """Regression checks for the OPA tool boundary and the agentMakita entry points."""
 
 import argparse
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO, StringIO
 import json
 import os
@@ -21,7 +21,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from worker_identity import SECOND, WorkerIdentity, issue_token, public_pem
 from a2a_server import (
-    PUBLIC_PLANNING, InferenceReply, RpcError, _ask_codex, ask_codex, dispatch, main as listener_main,
+    CHAT, PUBLIC_PLANNING, InferenceReply, PlannerChat, RpcError, _ask_codex, ask_codex, dispatch, main as listener_main,
+    memory_key_path, prepare_memory, write_private,
 )
 from makita_config import add_opa_argument, load_config, local_model, opa_port, shared_defaults, validate
 from opa_broker import (
@@ -73,6 +74,205 @@ def search_body(*rows):
 
 def citation(url, title="Title", description="Snippet"):
     return {"url": url, "title": title, "description": description}
+
+
+class ConversationTests(unittest.TestCase):
+    def setUp(self):
+        home = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch("pathlib.Path.home", return_value=Path(home)))
+        self.enterContext(patch("orchestrator.source_catalog", return_value={}))
+        self.worker = self.enterContext(patch("orchestrator.worker_task", return_value={
+            "worker": "first", "reply": "evidence", "diagnostics": ["worker-only note"],
+        }))
+        self.runner = self.enterContext(patch("a2a_server.subprocess.run", side_effect=self.codex))
+        self.key = memory_key_path()
+        self.key.parent.mkdir(parents=True, mode=0o700)
+        write_private(self.key, os.urandom(32))
+        self.identifier = "a" * 32
+        self.outputs = []
+
+    def codex(self, command, **options):
+        home = Path(options["env"]["CODEX_HOME"])
+        if "--ephemeral" not in command:
+            thread = "01234567-89ab-cdef-0123-456789abcdef"
+            session = home / "sessions/2027/01/01" / f"rollout-2027-01-01T00-00-00-{thread}.jsonl"
+            if "resume" in command:
+                self.assertEqual(command[-3:], ["resume", thread, "-"])
+                self.assertEqual(session.read_text(), "saved turn")
+                self.assertNotIn("--no-read-memories", command)
+                self.assertIn("memories.use_memories=false", command)
+                self.assertIn("shell_tool", command)
+                self.assertEqual(command[command.index("-C") + 1], options["cwd"])
+            else:
+                self.assertFalse(session.exists())
+                session.parent.mkdir(parents=True)
+            session.write_text("saved turn")
+            event = {"type": "thread.started", "thread_id": thread}
+            options["stdout"].write((json.dumps(event) + "\n").encode())
+        Path(command[command.index("--output-last-message") + 1]).write_text(self.outputs.pop(0))
+        return Mock(returncode=0)
+
+    def turn(self, prompt, *outputs, new=False, cloud=False, encryption=True):
+        self.outputs = list(outputs)
+        return orchestrate(prompt, model="local", workers=["test"], progress=lambda _: None,
+                           chat=(8766, self.identifier, new), public_planning=cloud, encryption=encryption,
+                           cloud_model="hosted", cloud_api_key=FAKE_CODEX_KEY if cloud else None)
+
+    def test_encrypted_snapshots_are_randomized_and_bound_to_the_route_and_id(self):
+        self.assertTrue(shared_defaults()["memory"]["encryption"])
+        with self.assertRaisesRegex(ValueError, "memory.encryption"):
+            validate({"memory": {"encryption": "false"}})
+        for turn in range(2):
+            self.turn("sensitive request", plan(answer="hidden reply").text)
+            chat = PlannerChat(8766, False, self.identifier, False)
+            self.assertEqual(chat.path.suffix, ".enc")
+            self.assertFalse(chat.path.with_suffix(".json").exists())
+            data = chat.path.read_bytes()
+            for marker in (b"saved turn", b"sensitive request", b"hidden reply"):
+                self.assertNotIn(marker, data)
+            if turn:
+                self.assertNotEqual(data, first)
+            first = data
+        for route in ((8767, False, self.identifier), (8766, True, self.identifier), (8766, False, "b" * 32)):
+            write_private(PlannerChat(*route, False).path, data)
+            with self.assertRaisesRegex(RpcError, "Cannot read"):
+                PlannerChat(*route, True)
+
+    def test_missing_or_changed_key_never_replaces_saved_history(self):
+        self.turn("first", plan(answer="reply").text)
+        chat = PlannerChat(8766, False, self.identifier, False)
+        data = chat.path.read_bytes()
+        self.key.unlink()
+        with patch("a2a_server.confirm_memory") as confirm, self.assertRaisesRegex(SystemExit, "Restore"):
+            prepare_memory(shared_defaults())
+        confirm.assert_not_called()
+        with self.assertRaisesRegex(RpcError, "Cannot load"):
+            self.turn("second")
+        self.assertFalse(self.key.exists())
+        write_private(self.key, os.urandom(32))
+        with self.assertRaisesRegex(RpcError, "Cannot read"):
+            self.turn("reset", new=True)
+        chat.pending = chat.previous
+        with self.assertRaisesRegex(RpcError, "Could not save"):
+            chat.commit("changed", "answer")
+        self.assertEqual(chat.path.read_bytes(), data)
+        self.assertEqual(self.runner.call_count, 1)
+
+    def test_key_setup_requires_terminal_and_private_regular_file(self):
+        self.key.unlink()
+        with patch("a2a_server.sys.stdin.isatty", return_value=False), self.assertRaisesRegex(SystemExit, "terminal"):
+            prepare_memory(shared_defaults())
+        self.assertFalse(self.key.exists())
+        write_private(self.key, b"invalid")
+        with self.assertRaises(ValueError):
+            prepare_memory(shared_defaults())
+        self.key.chmod(0o644)
+        with self.assertRaises(PermissionError):
+            prepare_memory(shared_defaults())
+        target = self.key.rename(self.key.with_suffix(".other"))
+        target.chmod(0o600)
+        self.key.symlink_to(target)
+        with self.assertRaises(OSError):
+            prepare_memory(shared_defaults())
+
+    def test_migration_verifies_before_removal_and_can_retry(self):
+        self.key.unlink()
+        self.turn("legacy request", plan(answer="legacy reply").text, encryption=False)
+        plain = PlannerChat(8766, False, self.identifier, False, encryption=False).path
+        self.assertFalse(self.key.exists())
+        original = plain.read_bytes()
+        write_private(self.key, os.urandom(32))
+        with self.assertRaisesRegex(RpcError, "Plaintext"):
+            self.turn("second")
+        with patch("a2a_server.confirm_memory", side_effect=SystemExit), self.assertRaises(SystemExit):
+            prepare_memory(shared_defaults())
+        self.assertFalse(plain.with_suffix(".enc").exists())
+        with patch("a2a_server.confirm_memory"), patch("a2a_server.unseal", return_value=b"bad"), \
+                self.assertRaisesRegex(SystemExit, "preserved"):
+            prepare_memory(shared_defaults())
+        self.assertEqual(plain.read_bytes(), original)
+        with patch("a2a_server.confirm_memory"):
+            prepare_memory(shared_defaults())
+        self.assertFalse(plain.exists())
+        self.assertEqual(PlannerChat(8766, False, self.identifier, False).previous, json.loads(original))
+        self.turn("second", plan(answer="done").text)
+        self.assertIn("resume", self.runner.call_args.args[0])
+
+    def test_opt_out_never_decrypts_existing_history_into_plaintext(self):
+        self.turn("original", plan(answer="private reply").text)
+        self.turn("other", plan(answer="other reply").text, encryption=False)
+        self.assertNotIn("resume", self.runner.call_args.args[0])
+        with patch("a2a_server.confirm_memory") as confirm:
+            prepare_memory(shared_defaults())
+        self.assertEqual(confirm.call_count, 2)
+        chat = PlannerChat(8766, False, self.identifier, False)
+        self.assertEqual(chat.previous["answer"], "private reply")
+        archive, = (p for p in chat.path.parent.glob("*.enc") if p != chat.path)
+        self.assertEqual(PlannerChat(8766, False, archive.stem, False).previous["answer"], "other reply")
+        self.assertFalse(chat.path.with_suffix(".json").exists())
+
+    def test_resume_uses_final_answer_and_separates_routes(self):
+        delegated = plan(assignment("draft")).text
+        self.turn("first request", delegated, json.dumps({"answer": "first final"}))
+        chat = PlannerChat(8766, False, self.identifier, False)
+        self.assertEqual(chat.path.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(PlannerChat(8767, False, self.identifier, False).previous)
+        self.assertFalse(PlannerChat(8766, False, "b" * 32, False).previous)
+        self.turn("public", plan(answer="public result").text, cloud=True)
+        self.assertNotIn("resume", self.runner.call_args.args[0])
+        self.assertNotIn("first final", self.runner.call_args.kwargs["input"])
+        self.worker.return_value = {"worker": "second", "reply": "new evidence"}
+        self.turn("shorten", delegated, json.dumps({"answer": "short"}))
+        planner, synthesis = self.runner.call_args_list[-2:]
+        self.assertIn("resume", planner.args[0])
+        self.assertIn("--ephemeral", synthesis.args[0])
+        for call in (planner, synthesis):
+            self.assertIn("first final", call.kwargs["input"])
+            self.assertNotIn("worker-only note", call.kwargs["input"])
+            self.assertNotIn("public result", call.kwargs["input"])
+        self.assertEqual(PlannerChat(8766, False, self.identifier, False).previous["answer"], "short")
+
+    def test_failed_turn_preserves_snapshot_and_reset_can_replace_it(self):
+        self.turn("original", plan(answer="original result").text)
+        path = PlannerChat(8766, False, self.identifier, False).path
+        before = path.read_bytes()
+        for new in (True, False):
+            with self.assertRaisesRegex(RpcError, "valid delegation plan"):
+                self.turn("failed", "bad plan", new=new)
+            self.assertEqual(path.read_bytes(), before)
+        self.turn("fresh", plan(answer="replacement").text, new=True)
+        self.assertNotIn("resume", self.runner.call_args.args[0])
+        self.assertNotIn("original result", self.runner.call_args.kwargs["input"])
+        self.assertEqual(PlannerChat(8766, False, self.identifier, False).previous["answer"], "replacement")
+
+    def test_reject_invalid_metadata_and_unsafe_session_path(self):
+        params = {"message": {"messageId": "1", "role": "ROLE_USER", "parts": [{"text": "test"}]}}
+        for port, item in ((None, {"id": self.identifier}), (8766, {"id": "../chat"}),
+                           (8766, {"id": self.identifier, "new": "false"})):
+            with self.assertRaisesRegex(RpcError, "chat metadata"):
+                dispatch("SendMessage", dict(params, metadata={CHAT: item}), self.fail, chat_port=port)
+        self.turn("first", plan(answer="reply").text)
+        path = PlannerChat(8766, False, self.identifier, False).path
+        with self.assertRaises(ValueError):
+            PlannerChat.parse(json.dumps(dict(PlannerChat(8766, False, self.identifier, False).previous,
+                                              file="../other")).encode())
+        path.write_bytes(path.read_bytes()[:-1])
+        with self.assertRaisesRegex(RpcError, "Cannot read"):
+            self.turn("second")
+        self.assertEqual(self.runner.call_count, 1)
+
+    def test_local_research_uses_only_the_current_request(self):
+        self.turn("private context", plan(answer="private result").text)
+        with patch("orchestrator.source_catalog", return_value={"place_geocoding": []}), \
+                patch("a2a_server.select_capabilities", return_value=[]):
+            self.turn("locate Rome", plan(assignment("private context", "place_geocoding")).text,
+                      plan(assignment("Rome", "place_geocoding")).text, json.dumps({"answer": "done"}))
+        planner, lookup, synthesis = self.runner.call_args_list[-3:]
+        self.assertIn("private context", planner.kwargs["input"])
+        self.assertNotIn("private context", lookup.kwargs["input"])
+        self.assertIn("--ephemeral", lookup.args[0])
+        self.assertEqual(self.worker.call_args.args[1], "Rome")
+        self.assertIn("private result", synthesis.kwargs["input"])
 
 
 class PolicyTests(unittest.TestCase):
@@ -1120,9 +1320,14 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(infer.call_count, 3)
         worker.assert_not_called()
 
-    @patch("send_a2a.load_config", return_value={"orchestrator": {"worker_timeout_seconds": 900}})
+    @patch("send_a2a.load_config", return_value={"orchestrator": {"worker_timeout_seconds": 900,
+                                                                  "persistent_memory": True}})
     @patch("a2a_client.HTTPConnection")
     def test_text_client_planner_selection(self, connection, config):
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.enterContext(patch("pathlib.Path.home", return_value=Path(home.name)))
+        chats = {}
         http = connection.return_value
         card = Mock(status=200)
         card.read.return_value = json.dumps(orchestrator_card(8766, public_planning=True)).encode()
@@ -1137,6 +1342,7 @@ class PolicyTests(unittest.TestCase):
         response.read.side_effect = read_reply
         cloud = {PUBLIC_PLANNING: True}
         for flags, expected_metadata in (([], cloud), (["--cloud"], cloud), (["--local"], {}),
+                                         (["--no-memory"], cloud), (["--new-chat"], cloud),
                                          (["--public-planning"], cloud), (["--local-planning"], {})):
             for output in ([], ["--no-progress"], ["--json"]):
                 with self.subTest(flags=flags, output=output):
@@ -1146,7 +1352,32 @@ class PolicyTests(unittest.TestCase):
                         self.assertEqual(send_main(), 0)
                     self.assertGreater(connection.call_args.kwargs["timeout"], 900)
                     request = json.loads(http.request.call_args.args[2])
-                    self.assertEqual(request["params"].get("metadata", {}), expected_metadata)
+                    metadata = request["params"].get("metadata", {})
+                    if "--no-memory" not in flags:
+                        chat = metadata.pop(CHAT)
+                        self.assertEqual(chat["new"], "--new-chat" in flags)
+                        self.assertEqual(chats.setdefault(bool(expected_metadata), chat["id"]), chat["id"])
+                    self.assertEqual(metadata, expected_metadata)
+        self.assertNotEqual(chats[True], chats[False])
+
+    @patch("send_a2a.client_chat")
+    @patch("send_a2a.listener_options")
+    @patch("send_a2a.show_stream", return_value="done")
+    def test_either_side_can_disable_memory(self, stream, listener, client_chat):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.toml"
+            for client_enabled, server_enabled in ((False, True), (True, False), (False, False)):
+                with self.subTest(client=client_enabled, server=server_enabled):
+                    path.write_text(f"[orchestrator]\npersistent_memory = {str(client_enabled).lower()}\n")
+                    listener.return_value = (False, server_enabled)
+                    args = ["send_a2a.py", "--config", str(path), "--local", "test"]
+                    with patch("sys.argv", args), redirect_stdout(StringIO()):
+                        self.assertEqual(send_main(), 0)
+                    self.assertIsNone(stream.call_args.kwargs["chat"])
+                    with patch("sys.argv", args + ["--new-chat"]), redirect_stderr(StringIO()):
+                        self.assertEqual(send_main(), 1)
+            client_chat.assert_not_called()
+            self.assertEqual(stream.call_count, 3)
 
     @patch("orchestrator.serve")
     @patch("orchestrator.orchestrate")
@@ -1168,8 +1399,11 @@ worker = "cloud-work"
 [a2a]
 opa_port = 9101
 max_https_response_kib = 77
+[memory]
+encryption = true
 [orchestrator]
 port = 9102
+persistent_memory = true
 max_workers = 3
 worker_timeout_seconds = 240
 [orchestrator.planner]
@@ -1206,8 +1440,10 @@ port = 9103
                 self.assertEqual(options["cloud_workers"], ["cloud-work"] * 3)
 
                 os.environ["MAKITA_LOCAL_MODEL"] = "env"
-                personal.write_text('[orchestrator]\nsynthesizer = "saved"\n')
+                personal.write_text('[orchestrator]\nsynthesizer = "saved"\npersistent_memory = false\n')
                 orchestrator_main()
+                extensions = serve.call_args.args[2](9102)["capabilities"]["extensions"]
+                self.assertEqual([ext["uri"] for ext in extensions], [PUBLIC_PLANNING])
                 serve.call_args.args[1]("test")
                 options = run.call_args.kwargs
                 self.assertEqual(options["model"], "saved")
@@ -1215,6 +1451,11 @@ port = 9103
                 self.assertEqual(options["workers"], ["env"] * 3)
                 self.assertEqual(options["cloud_model"], "cloud-plan")
                 self.assertEqual(options["cloud_workers"], ["cloud-work"] * 3)
+
+    def test_persistent_memory_requires_boolean(self):
+        for value in (0, 1, "false", "true", []):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "orchestrator.persistent_memory"):
+                validate({"orchestrator": {"persistent_memory": value}})
 
     def test_worker_timeout_requires_positive_integer(self):
         for value in (0, -1, True, 1.5, "60"):
@@ -1231,6 +1472,8 @@ port = 9103
                 defaults = load_config(parser, args)
                 self.assertFalse(path.exists())
                 self.assertEqual(defaults["orchestrator"]["max_workers"], 5)
+                self.assertIs(defaults["orchestrator"]["persistent_memory"], True)
+                self.assertIs(defaults["memory"]["encryption"], True)
                 self.assertEqual(defaults["orchestrator"]["worker_timeout_seconds"], 180)
                 self.assertEqual(defaults["orchestrator"]["planner"]["mode"], "cloud")
                 self.assertEqual(defaults["standalone"]["default"]["port"], 8765)
@@ -1320,11 +1563,13 @@ model = "local-agent"
             ({}, ["--model", "legacy-cli"], "legacy-cli", "old-cloud"),
         ):
             with self.subTest(overrides=overrides, flags=flags), patch("sys.argv", ["orchestrator.py", *flags]):
-                load.return_value = {"orchestrator": shared_defaults()["orchestrator"] | settings | overrides}
+                load.return_value = {"orchestrator": shared_defaults()["orchestrator"] | settings | overrides,
+                                     "memory": {"encryption": False}}
                 validate(load.return_value)
                 orchestrator_main()
                 serve.call_args.args[1]("test")
                 self.assertEqual(run.call_args.kwargs["model"], local)
+                self.assertIs(run.call_args.kwargs["encryption"], False)
                 self.assertEqual(run.call_args.kwargs["cloud_synthesis_model"], cloud)
 
     @patch("orchestrator.serve")
@@ -1336,6 +1581,7 @@ model = "local-agent"
                 orchestrator_main()
                 self.assertIs(serve.call_args.kwargs["public_planning"], hosted)
                 capabilities = serve.call_args.args[2](8766)["capabilities"]
+                self.assertIn(CHAT, [ext["uri"] for ext in capabilities["extensions"]])
                 self.assertEqual(any(ext["uri"] == PUBLIC_PLANNING for ext in capabilities.get("extensions", [])),
                                  hosted)
 
