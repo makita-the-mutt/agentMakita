@@ -15,7 +15,10 @@
 [orchestrator]
 # port = 8766
 # persistent_memory = false  # Disable reading and saving conversations. Defaults to true.
-# max_workers = 5
+# min_workers = 2  # Positive planning target, capped at max_workers.
+# max_workers = 5  # Positive limit on assignments per request.
+# max_lookup_attempts = 2  # Per worker, including denied or failed attempts.
+# max_lookup_capabilities = 2  # Distinct grants per worker. Set either lookup limit to 0 for text only.
 # worker_timeout_seconds = 180  # Positive integer. Shared by cloud and local workers.
 # synthesizer = "<LM Studio model ID>"
 # cloud_synthesizer = "<hosted synthesis model ID>"

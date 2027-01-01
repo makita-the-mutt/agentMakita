@@ -19,7 +19,7 @@ from uuid import UUID
 
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from worker_identity import SECOND, WorkerIdentity, issue_token, public_pem
+from worker_identity import SECOND, LookupLimits, WorkerIdentity, issue_token, public_pem
 from a2a_server import (
     CHAT, PUBLIC_PLANNING, InferenceReply, PlannerChat, RpcError, _ask_codex, ask_codex, dispatch, main as listener_main,
     memory_key_path, prepare_memory, write_private,
@@ -280,7 +280,8 @@ class PolicyTests(unittest.TestCase):
         key = ec.generate_private_key(ec.SECP256R1())
         if caps is None:
             caps = ["place_geocoding", "weather_current_conditions", "weather_point_metadata", "quote"]
-        token = issue_token(key, run_id, task, caps, time.time_ns() + 120 * SECOND)
+        token = issue_token(key, run_id, task, caps, time.time_ns() + 120 * SECOND,
+                            limits=LookupLimits(2, len(caps)))
         return WorkerIdentity.verify(token, public_pem(key), run_id), public_pem(key)
 
     def worker_policy(self, command, caps=None):
@@ -1246,6 +1247,45 @@ class PolicyTests(unittest.TestCase):
                                for call in worker.call_args_list],
                               [("first", "slot-one", None), ("second", "slot-two", None)])
 
+    @patch("orchestrator.source_catalog", return_value={k: [{}] for k in NYC_SOURCES})
+    @patch("orchestrator.ask_codex")
+    @patch("orchestrator.worker_task", return_value={"worker": "fixture", "reply": "evidence"})
+    def test_custom_assignment_target_and_lookup_limits(self, worker, infer, catalog):
+        caps = list(NYC_SOURCES)[:3]
+        limits = LookupLimits(4, 3)
+        infer.side_effect = [plan(assignment("Research", *caps)), InferenceReply("summary")]
+        orchestrate("test", model="local", workers=["local"] * 4, min_workers=3,
+                    lookup_limits=limits, progress=Mock())
+        prompt = infer.call_args_list[0].args[0]
+        self.assertIn("Put 3 to 4", prompt)
+        self.assertIn("Maximum GET attempts per worker: 4", prompt)
+        self.assertIn("Maximum distinct lookup capabilities per worker: 3", prompt)
+        self.assertEqual(worker.call_args.kwargs["lookup_limits"], limits)
+        self.assertEqual(worker.call_args.kwargs["capabilities"], caps)
+        worker.reset_mock()
+        infer.side_effect = [plan(assignment("Research", *caps[:2]))] * 2
+        orchestrate("test", model="local", workers=["local"], min_workers=3,
+                    lookup_limits=LookupLimits(4, 1), progress=Mock())
+        self.assertIn("Put 1 to 1", infer.call_args.args[0])
+        self.assertIn("Too many distinct lookup capabilities. Maximum per worker: 1", infer.call_args.args[0])
+        worker.assert_not_called()
+
+    @patch("orchestrator.source_catalog")
+    @patch("orchestrator.ask_codex")
+    @patch("orchestrator.worker_task", return_value={"worker": "fixture", "reply": "draft"})
+    def test_zero_lookup_limits_only_dispatch_text(self, worker, infer, catalog):
+        for limits in (LookupLimits(0, 2), LookupLimits(2, 0)):
+            with self.subTest(limits=limits):
+                worker.reset_mock()
+                infer.side_effect = [plan(assignment("Draft"), assignment("Research", "stock_quote")),
+                                     InferenceReply("summary")]
+                reply = orchestrate("test", model="local", workers=["local"] * 2,
+                                    lookup_limits=limits, progress=Mock())
+                catalog.assert_not_called()
+                self.assertIn("disabled by configuration", " ".join(reply.diagnostics))
+                worker.assert_called_once()
+                self.assertEqual(worker.call_args.kwargs["capabilities"], [])
+
     @patch("orchestrator.source_catalog", return_value={k: [{}] for k in (*NYC_SOURCES, "place_geocoding")})
     @patch("orchestrator._ask_codex")
     @patch("orchestrator.ask_codex", return_value=InferenceReply("summary"))
@@ -1266,7 +1306,7 @@ class PolicyTests(unittest.TestCase):
         reply = orchestrate("Is it safe in NYC today?", model="local", workers=["local"] * 5,
                             cloud_model="hosted", public_planning=True, cloud_api_key=FAKE_CODEX_KEY, progress=progress)
         self.assertEqual(hosted.call_count, 2)
-        self.assertIn("two-lookup budget", hosted.call_args.args[0])
+        self.assertIn("Too many distinct lookup capabilities. Maximum per worker: 2", hosted.call_args.args[0])
         self.assertIn("no matching capability", hosted.call_args.args[0])
         self.assertCountEqual([(call.args[1], call.kwargs["capabilities"]) for call in worker.call_args_list],
                               [(task["task"], task["capabilities"]) for task in supported])
@@ -1405,6 +1445,9 @@ encryption = true
 port = 9102
 persistent_memory = true
 max_workers = 3
+min_workers = 1
+max_lookup_attempts = 4
+max_lookup_capabilities = 3
 worker_timeout_seconds = 240
 [orchestrator.planner]
 mode = "cloud"
@@ -1424,6 +1467,8 @@ port = 9103
                 self.assertEqual(options["policy_port"], 9101)
                 self.assertEqual(options["max_https_response_kib"], 77)
                 self.assertEqual(options["worker_timeout_seconds"], 240)
+                self.assertEqual(options["min_workers"], 1)
+                self.assertEqual(options["lookup_limits"], LookupLimits(4, 3))
                 self.assertEqual(options["model"], "base")
                 self.assertEqual(options["planner_model"], "local-plan")
                 self.assertEqual(options["workers"], ["local-work"] * 3)
@@ -1457,10 +1502,16 @@ port = 9103
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "orchestrator.persistent_memory"):
                 validate({"orchestrator": {"persistent_memory": value}})
 
-    def test_worker_timeout_requires_positive_integer(self):
-        for value in (0, -1, True, 1.5, "60"):
-            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "orchestrator.worker_timeout_seconds"):
-                validate({"orchestrator": {"worker_timeout_seconds": value}})
+    def test_worker_limits_require_integers_in_range(self):
+        for field in ("min_workers", "max_workers", "worker_timeout_seconds",
+                      "max_lookup_attempts", "max_lookup_capabilities"):
+            minimum = 0 if field.startswith("max_lookup") else 1
+            validate({"orchestrator": {field: minimum}})
+            for value in (minimum - 1, True, 1.5, "60"):
+                with self.subTest(field=field, value=value), self.assertRaisesRegex(ValueError, f"orchestrator.{field}"):
+                    validate({"orchestrator": {field: value}})
+        with self.assertRaises(ValueError):
+            validate({"orchestrator": {"assignments_per_identity": 2}})
 
     def test_optional_settings_inherit_by_field_and_do_not_mutate_defaults(self):
         parser = argparse.ArgumentParser()
@@ -1472,6 +1523,8 @@ port = 9103
                 defaults = load_config(parser, args)
                 self.assertFalse(path.exists())
                 self.assertEqual(defaults["orchestrator"]["max_workers"], 5)
+                self.assertEqual(defaults["orchestrator"]["min_workers"], 2)
+                self.assertEqual(LookupLimits.from_settings(defaults["orchestrator"]), LookupLimits(2, 2))
                 self.assertIs(defaults["orchestrator"]["persistent_memory"], True)
                 self.assertIs(defaults["memory"]["encryption"], True)
                 self.assertEqual(defaults["orchestrator"]["worker_timeout_seconds"], 180)
@@ -1483,6 +1536,9 @@ port = 9103
 max_https_response_kib = 2048
 [orchestrator]
 max_workers = 2
+min_workers = 1
+max_lookup_attempts = 0
+max_lookup_capabilities = 3
 worker_timeout_seconds = 60
 [orchestrator.planner]
 model = "private-local-planner"
@@ -1492,6 +1548,8 @@ model = "local-agent"
                 custom = load_config(parser, args)
                 self.assertEqual(custom["a2a"]["max_https_response_kib"], 2048)
                 self.assertEqual(custom["orchestrator"]["max_workers"], 2)
+                self.assertEqual(custom["orchestrator"]["min_workers"], 1)
+                self.assertEqual(LookupLimits.from_settings(custom["orchestrator"]), LookupLimits(0, 3))
                 self.assertEqual(custom["orchestrator"]["worker_timeout_seconds"], 60)
                 self.assertEqual(custom["orchestrator"]["port"], 8766)
                 self.assertEqual(custom["orchestrator"]["planner"]["mode"], "local")

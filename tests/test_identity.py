@@ -22,7 +22,7 @@ from a2a_client import A2AClientError, reply_text, send_message
 from a2a_server import InferenceReply, RpcError, ask_codex, main as server_main, select_capabilities
 from opa_broker import ActionError, PolicySession, authorize, execute, perform_action, resource
 from orchestrator import worker_task
-from worker_identity import SECOND, WorkerIdentity, check_opa, issue_token, prepare_keys, public_pem, signing_key
+from worker_identity import SECOND, LookupLimits, WorkerIdentity, check_opa, issue_token, prepare_keys, public_pem, signing_key
 
 ROOT = Path(__file__).resolve().parents[1]
 URL = "https://api.weather.gov/points/40.7357,-74.1724"
@@ -186,16 +186,18 @@ class IdentityTests(unittest.TestCase):
                         patch("opa_broker.fetch", return_value="fixture"):
                     result = execute(port, action)
                 self.assertEqual(result, {"status": "succeeded", "text": "fixture", "capabilities": ["stock_quote"]})
-                for target, detail in (
-                    ("https://example.com/private", "capability=none, reason=hostname"),
-                    ("https://api.weather.gov/private", "capability=ambiguous, reason=path"),
-                    (url + "&extra=private", "capability=stock_quote, reason=query"),
-                    (URL, "capability=weather_point_metadata, reason=required capability was not granted"),
+                # The bundled wildcard matches off-catalog URLs, but this identity has no web grant.
+                for target, capability in (
+                    ("https://example.com/private", "general_web_search"),
+                    ("https://api.weather.gov/private", "general_web_search"),
+                    (url + "&extra=private", "general_web_search"),
+                    (URL, "ambiguous"),
                 ):
                     tool = "fetch_public_url_with_query" if "?" in target else "fetch_public_url"
                     with self.subTest(target=target), self.assertRaises(ActionError) as error:
                         authorize(port, {**action, "resource": resource(target), "tool": tool})
-                    self.assertIn(detail, str(error.exception))
+                    self.assertIn(f"capability={capability}, reason=required capability was not granted",
+                                  str(error.exception))
                     self.assertNotIn("private", str(error.exception))
                 for country, reason in (("RU", "country is blocked"), (None, "country is unknown")):
                     with self.assertRaisesRegex(ActionError, "denied the resolved destinations.*" + reason):
@@ -209,7 +211,8 @@ class IdentityTests(unittest.TestCase):
                 self.assertTrue(identity.claim_task("Check AMZN"))
                 session = PolicySession(port, self.run_id, "worker", identity)
                 feedback, note = perform_action(url + "&extra=private", session, identity.invocation_id)
-                self.assertIn("host=query1.finance.yahoo.com, capability=stock_quote, reason=query", note)
+                self.assertIn("host=query1.finance.yahoo.com, capability=general_web_search, "
+                              "reason=required capability was not granted", note)
                 self.assertIn("Worker grants=stock_quote", note)
                 self.assertIn("OPA denied this action.", feedback)
                 self.assertNotIn("host=", feedback)
@@ -250,6 +253,40 @@ class IdentityTests(unittest.TestCase):
             self.assertFalse(other.claim_task(TASK))
             with self.assertRaises(ValueError):
                 WorkerIdentity.verify(self.token, public_pem(self.key), self.run_id)
+
+    def test_reject_invalid_lookup_grants_and_attempt_claims(self):
+        for limits in (LookupLimits(0, 1), LookupLimits(3, 0)):
+            with self.subTest(limits=limits), self.assertRaises(ValueError):
+                issue_token(self.key, self.run_id, TASK, [CAP], self.deadline, limits=limits)
+        claims = jwt.decode(self.token, public_pem(self.key), algorithms=["ES256"], audience="agentmakita:worker")
+        for value in (None, -1, 0, True, 1.5, "3"):
+            if value is None:
+                del claims["max_lookup_attempts"]
+            else:
+                claims["max_lookup_attempts"] = value
+            token = jwt.encode(claims, self.key, algorithm="ES256")
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                WorkerIdentity.verify(token, public_pem(self.key), self.run_id)
+
+    @patch("a2a_server._ask_codex")
+    @patch("opa_broker.subprocess.run")
+    def test_signed_attempt_limit_counts_denials_and_preserves_single_assignment(self, runner, infer):
+        runner.return_value.stdout = '{"status":"denied","text":"denied"}'
+        for limit in (1, 3):
+            with self.subTest(limit=limit):
+                runner.reset_mock()
+                infer.reset_mock()
+                token = issue_token(self.key, self.run_id, TASK, [CAP], self.deadline, limits=LookupLimits(limit, 1))
+                identity = WorkerIdentity.verify(token, public_pem(self.key), self.run_id)
+                self.assertTrue(identity.claim_task(TASK))
+                self.assertFalse(identity.claim_task(TASK))
+                infer.side_effect = [InferenceReply(json.dumps({"fetch_url": f"https://example.com/{n}", "answer": ""}))
+                                     for n in range(limit + 1)]
+                with self.assertRaisesRegex(RpcError, f"attempt limit of {limit}"):
+                    ask_codex(TASK, policy=PolicySession(1, self.run_id, "worker", identity), catalog={})
+                self.assertEqual(infer.call_count, limit + 1)
+                self.assertEqual(runner.call_count, limit)
+                self.assertFalse(identity.claim_action(self.run_id, identity.invocation_id, "extra"))
 
     def test_selection_fails_closed(self):
         for reply in ('{"needed":["unknown"]}', '{"needed":[1]}', '{}', 'invalid'):
@@ -379,6 +416,7 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(
         def exercise_worker(port, task, timeout, *, worker_token):
             identity = WorkerIdentity.verify(worker_token, public_pem(self.key), self.run_id)
             self.assertEqual(identity.caps, (CAP,))
+            self.assertEqual(identity.max_lookup_attempts, 4)
             self.assertLessEqual(started + 300 * SECOND, identity.expires_at_ns)
             self.assertLessEqual(identity.expires_at_ns, time.time_ns() + 300 * SECOND)
             self.assertGreater(timeout, 180)
@@ -399,7 +437,7 @@ pathlib.Path(sys.argv[sys.argv.index('--output-last-message') + 1]).write_text(
             progress = Mock()
             started = time.time_ns()
             result = worker_task("test", TASK, progress, model="fixture", capabilities=[CAP],
-                                 worker_timeout_seconds=300,
+                                 worker_timeout_seconds=300, lookup_limits=LookupLimits(4, 1),
                                  policy=PolicySession(port, self.run_id, "worker"))
         progress.assert_any_call(f"test selected lookup capabilities: {CAP}.")
         self.assertEqual(result.get("reply"), "fixture reply", result.get("error"))

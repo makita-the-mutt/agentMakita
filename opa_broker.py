@@ -450,7 +450,7 @@ def symbol_endpoint(target: dict) -> bool:
 
 @dataclass
 class ListingCheck:
-    """Keep a worker's symbol evidence across its two independently authorized GETs."""
+    """Keep a worker's symbol evidence across independently authorized GETs."""
     source: str = ""
     matches: list[dict] | None = None
     quote_source: str = ""
@@ -561,11 +561,11 @@ def perform_action(url: str, session: PolicySession, invocation_id: str,
     started = time.monotonic()
     try:
         if session.role == "worker" or session.identity:
+            if session.identity and not session.identity.caps:
+                raise ActionError("No lookup capabilities were granted to this worker.")
             if (session.role != "worker" or not session.identity
                     or not session.identity.claim_action(session.run_id, invocation_id, action_id)):
                 raise ActionError("Worker authorization is missing, expired or already used.")
-            if not session.identity.caps:
-                raise ActionError("No lookup capabilities were granted to this worker.")
         target = resource(url)
         if listing is not None:
             listing.check_order(target)

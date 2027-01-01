@@ -87,7 +87,8 @@ def shared_defaults() -> dict:
                 models[name] = value.strip()
         validate({key: value for key, value in defaults.items() if key not in modes})
         for field in ("a2a.opa_port", "a2a.max_https_response_kib", "memory.encryption",
-                      "orchestrator.port", "orchestrator.max_workers",
+                      "orchestrator.port", "orchestrator.min_workers", "orchestrator.max_workers",
+                      "orchestrator.max_lookup_attempts", "orchestrator.max_lookup_capabilities",
                       "orchestrator.worker_timeout_seconds", "orchestrator.persistent_memory",
                       "orchestrator.planner.mode", "standalone.default.port"):
             value = defaults
@@ -113,7 +114,7 @@ def backend(value: object, name: str, *extra: str, with_mode: bool = True) -> No
             raise ValueError(f"{name}.{field} must be a non-empty string")
     if "port" in settings and (type(settings["port"]) is not int or not 0 <= settings["port"] <= 65535):
         raise ValueError(f"{name}.port must be an integer from 0 through 65535")
-    for field in ("max_workers", "worker_timeout_seconds"):
+    for field in ("min_workers", "max_workers", "worker_timeout_seconds"):
         if field in settings and (type(settings[field]) is not int or settings[field] < 1):
             raise ValueError(f"{name}.{field} must be a positive integer")
 
@@ -140,8 +141,12 @@ def validate(config: dict) -> None:
     if "max_https_response_kib" in a2a:
         https_response_bytes(a2a["max_https_response_kib"])
     orchestrator = config.get("orchestrator", {})
-    backend(orchestrator, "orchestrator", "port", "max_workers", "worker_timeout_seconds", "planner",
+    backend(orchestrator, "orchestrator", "port", "min_workers", "max_workers", "worker_timeout_seconds",
+            "max_lookup_attempts", "max_lookup_capabilities", "planner",
             "synthesizer", "cloud_synthesizer", "cloud_model", "persistent_memory")
+    for field in ("max_lookup_attempts", "max_lookup_capabilities"):
+        if field in orchestrator and (type(orchestrator[field]) is not int or orchestrator[field] < 0):
+            raise ValueError(f"orchestrator.{field} must be a nonnegative integer")
     if "persistent_memory" in orchestrator and not isinstance(orchestrator["persistent_memory"], bool):
         raise ValueError("orchestrator.persistent_memory must be true or false")
     backend(orchestrator.get("planner", {}), "orchestrator.planner")

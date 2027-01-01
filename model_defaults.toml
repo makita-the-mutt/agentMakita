@@ -20,7 +20,10 @@ encryption = true  # Encrypt persistent planner conversations at rest.
 [orchestrator]
 port = 8766
 persistent_memory = true  # Resume and save conversations for the text client.
+min_workers = 2  # Planning target, capped at the available worker slots.
 max_workers = 5
+max_lookup_attempts = 2  # Per worker identity, including denied or failed attempts.
+max_lookup_capabilities = 2  # Distinct grants per identity. Zero in either lookup setting disables research.
 worker_timeout_seconds = 180  # Per assignment, including capability selection, startup and lookups.
 mode = "local"  # Backend for local synthesis. Cloud requests use [cloud].
 

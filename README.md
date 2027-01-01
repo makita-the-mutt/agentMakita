@@ -8,7 +8,7 @@
 
 | Control | How it protects your data |
 | --- | --- |
-| [Short-lived worker identities](#short-lived-worker-identities) | The orchestrator signs a token for one assignment, binding it to the task text, run, worker invocation, permitted capabilities, and deadline. The worker accepts the task once and tracks a distinct action ID for each lookup, up to two per assignment. |
+| [Short-lived worker identities](#short-lived-worker-identities) | The orchestrator signs a token for one assignment, binding it to the task text, run, worker invocation, permitted capabilities, lookup budget, and deadline. The worker accepts the task once and tracks a distinct action ID for each lookup, up to two per assignment by default. |
 | [Open Policy Agent (OPA) policies](#open-policy-agent-opa-policies) | The broker requires approval before DNS resolution and again before connecting. OPA verifies the worker token and checks that the role and capability permit an HTTPS GET for that host, path, and query in the [source catalog](#opa-source-catalog). A denial or unavailable OPA stops the lookup. |
 | [GeoIP and search filtering](#geoip-and-search-filtering) | The broker stops a lookup if any destination IP has an unknown or blocked country. It blocks searches that name blocked country domains before contacting Brave Search and filters returned links and snippets. The default blocklist covers China, Iran, North Korea, Russia, Turkey, and Ukraine. |
 | [Cloud and local inference](#cloud-and-local-inference) | One mode covers planning, worker inference, and synthesis. The text client defaults to `--cloud` for the orchestrator. Send only public prompts to hosted Codex. Use `--local` for private prompts to keep inference in LM Studio. The broker and OPA run locally in both modes. |
@@ -159,7 +159,7 @@ flowchart TD
     client["Discover the A2A Agent Card"] --> route{"Mode available?"}
     route -->|No| refuse["Stop before sending the prompt"]
     route -->|Yes| load["Send prompt and optional chat ID<br/>Load saved context if enabled"]
-    load --> plan["Read the OPA catalog<br/>Plan in cloud or local mode"]
+    load --> plan["Read the OPA catalog if lookups are enabled<br/>Plan within the configured limits"]
     plan --> choice{"Planner output?"}
     choice -->|Direct answer| finish
     choice -->|Tasks| check["Validate tasks and note gaps<br/>Allow one revision"]
@@ -181,11 +181,11 @@ flowchart TD
 
 ### How the planner checks lookup access
 
-After validating the route, the orchestrator checks for a [saved conversation](#persistent-conversations) if memory is enabled and a chat ID is supplied. It then reads the **worker** catalog from local OPA before planning. Hosted Codex receives the public request and available capability names. With `--local`, LM Studio receives the request, the same names and relevant source guidance. Both planners describe each task with `task`, `requires_lookup` and `capabilities`. The planner can also report unsupported parts of the request in `answer`.
+After validating the route, the orchestrator checks for a [saved conversation](#persistent-conversations) if memory is enabled and a chat ID is supplied. Both planners receive the configured assignment and lookup limits. When worker lookups are enabled, the orchestrator reads the **worker** catalog from local OPA before planning. Hosted Codex receives the public request and available capability names. With `--local`, LM Studio receives the request, the same names and relevant source guidance. Both planners describe each task with `task`, `requires_lookup` and `capabilities`. The planner can also report unsupported parts of the request in `answer`.
 
 The mode stays the same through delegation and synthesis. The client refuses cloud requests on a local-only orchestrator before sending the prompt. An A2A request without cloud metadata uses local inference throughout. An empty or unavailable catalog still permits text tasks. The orchestrator reports which condition it encountered and skips research that needs missing capabilities.
 
-Research tasks must name one or two distinct capabilities from the catalog. Text tasks must have an empty list. If a plan fails validation and the catalog is nonempty, the planner gets one revision with the validation errors. All planning calls for one request share a 180-second deadline, separate from the [worker lifetime](#set-the-worker-lifetime). If the revision times out or returns a malformed plan, the orchestrator keeps the supported assignments from the first plan. The broker enforces the two-request limit even when a single capability has multiple sources.
+Research tasks must name at least one capability from the catalog. The default maximum is two distinct capabilities per identity. Text tasks must have an empty list. If a plan fails validation and the catalog is nonempty, the planner gets one revision with the validation errors. All planning calls for one request share a 180-second deadline, separate from the [worker lifetime](#set-the-worker-lifetime). If the revision times out or returns a malformed plan, the orchestrator keeps the supported assignments from the first plan. All sources share the [lookup budget for that identity](#short-lived-worker-identities).
 
 ### Request flows
 
@@ -193,7 +193,7 @@ Research tasks must name one or two distinct capabilities from the catalog. Text
 | --- | --- | --- |
 | 1 | Terminal → Text client | You enter or pipe in a prompt. |
 | 2 | Text client ↔ Orchestrator | The client checks the Agent Card and marks cloud requests. Local requests omit the cloud marker. The client includes a chat ID only when both sides enable memory and the request allows it. |
-| 3 | Orchestrator ↔ OPA and planner | Load any saved conversation for this mode and ID, read the worker catalog, use the selected mode’s planner to plan up to `max_workers` assignments and validate each one. The planner can revise once. A direct answer goes to step 8. |
+| 3 | Orchestrator ↔ OPA and planner | Load any saved conversation for this mode and ID, read the worker catalog if lookups are enabled, use the selected mode’s planner to plan up to `max_workers` assignments and validate each one. The planner can revise once. A direct answer goes to step 8. |
 | 4 | Orchestrator ↔ Workers | Set each deadline, confirm research capabilities and sign each accepted assignment. A worker verifies its identity before reporting its port. The orchestrator then sends the task, which the worker admits once. |
 | 5 | Workers ↔ Codex | Workers with signed capabilities can propose URLs for the local broker. Text-only workers answer from supplied information. |
 | 6 | Workers → Orchestrator | Workers return findings and diagnostics over A2A. The orchestrator stops each worker as it finishes. |
@@ -209,7 +209,7 @@ Research tasks must name one or two distinct capabilities from the catalog. Text
 
 ### Models and worker limits
 
-The [shared defaults](model_defaults.toml) let you choose a model for each role. The orchestrator runs up to **five workers in parallel** by default. Each assignment has a [180-second deadline](#set-the-worker-lifetime) that includes capability selection, startup, inference, and lookups.
+The [shared defaults](model_defaults.toml) let you choose a model for each role. By default, the orchestrator runs up to **five workers in parallel**. Each assignment has a [180-second deadline](#set-the-worker-lifetime) that includes capability selection, startup, inference, and lookups.
 
 | Role | Responsibility | Cloud default | Local default |
 | --- | --- | --- | --- |
@@ -226,6 +226,31 @@ Each control applies at a different point in the workflow. The first four govern
 ### Short-lived worker identities
 
 The orchestrator reuses a signing key across restarts and issues a new signed token for each assignment. A worker verifies the token before opening a loopback port and accepts its assigned task only once.
+
+**Two assignments mean two identities.** Even when both workers use the same model, each gets its own token, task and lookup budget. Only the one-assignment rule is fixed among the limits below.
+
+| Limit | Default | Setting in `[orchestrator]` |
+| --- | --- | --- |
+| Assignments per request | 2–5 | `min_workers` sets the planner’s target minimum. `max_workers` sets the hard maximum. |
+| **Assignments per identity** | **1 (fixed)** | Cannot be configured. The worker rejects a second task, including a replay of the first. |
+| Distinct lookup capabilities per identity | 0–2 | `max_lookup_capabilities` limits the kinds of lookups granted. Text-only tasks get none. |
+| Lookup attempts per identity | Up to 2 | `max_lookup_attempts` applies across all granted capabilities and sources. Denied and failed attempts count. |
+| [Identity lifetime](#set-the-worker-lifetime) | 180 seconds | `worker_timeout_seconds` covers capability selection, startup, inference and lookups. |
+
+For example, the [stock comparison](#weighted-source-selection) assigns `AMZN` to one worker and `GOOGL` to another. Each needs one capability, `stock_quote`. Trying Yahoo Finance uses one attempt. Trying CNBC as a fallback uses a second attempt under the same capability. With the defaults, those two identities can make up to four attempts combined. A full request with five research workers can make up to ten (`max_workers × max_lookup_attempts`).
+
+To change these limits for cloud and local workers, edit the existing `[orchestrator]` table in `~/.config/agentmakita/config.toml` and [restart the orchestrator](#restart-individual-listeners). These are the [shared defaults](model_defaults.toml).
+
+```toml
+[orchestrator]
+min_workers = 2
+max_workers = 5
+max_lookup_capabilities = 2
+max_lookup_attempts = 2
+worker_timeout_seconds = 180
+```
+
+Use positive integers for worker counts and lifetime. The planner caps its minimum target at the effective maximum, including any `--max-workers` override. It can use fewer workers when sources are limited or answer directly when asked to skip delegation. Both lookup limits accept nonnegative integers. Setting either to `0` disables lookups for delegated workers while keeping text assignments available.
 
 ```mermaid
 ---
@@ -248,13 +273,13 @@ flowchart TD
     clock -->|Research| match("Worker model confirms grants<br/>against a fresh catalog?")
     match -->|No| skip["Skip assignment and report the gap"]
     match -->|Yes| sign
-    clock -->|Text only, no capabilities| sign["Sign one JWT per task<br/>Pipe JWT and public key to worker"]
+    clock -->|Text only, no capabilities| sign["Sign one JWT per task with grants and attempt limit<br/>Pipe JWT and public key to worker"]
     sign --> startup("Worker verifies identity and expiry?")
     startup -->|No| fail["Reject before opening a port"]
     startup -->|Yes| bind["Open loopback port and receive A2A task"]
     bind --> admit("Token and task hash match?<br/>Unused and within deadline?")
     admit -->|No| reject["Reject submission before inference"]
-    admit -->|Yes| run["Admit once and run the task<br/>Only signed capabilities permit lookups"]
+    admit -->|Yes| run["Admit once and run the task<br/>Enforce signed grants and attempt limit"]
     run -->|Completion, failure or timeout| close["Stop worker and clear replay state<br/>JWT expires at its deadline"]
 
     classDef deny fill:#ffefed,stroke:#b74236,color:#76231a
@@ -273,13 +298,13 @@ The restart script runs [worker_identity.py](worker_identity.py) as the orchestr
 
 #### Worker identity lifecycle and trust boundaries
 
-Before launching each worker, the orchestrator signs an ES256 JWT with subject `agentmakita:worker:<run_id>:<invocation_id>`, role `worker`, both IDs, a SHA-256 digest of the task text and the selected capabilities (`caps`). Workers on the same request share a run ID and each receives a fresh invocation ID. The [configured worker lifetime](#set-the-worker-lifetime) determines the exact deadline in `expires_at_ns` even though JWT `exp` rounds up to seconds. OPA verifies the signature, issuer, audience, scope and deadline at both authorization stages.
+Before launching each worker, the orchestrator signs an ES256 JWT with subject `agentmakita:worker:<run_id>:<invocation_id>`, role `worker`, both IDs, a SHA-256 digest of the task text, the selected capabilities (`caps`) and the attempt limit (`max_lookup_attempts`). Text-only tokens carry an empty list and zero attempts. Workers on the same request share a run ID and each receives a fresh invocation ID. The [configured worker lifetime](#set-the-worker-lifetime) determines the exact deadline in `expires_at_ns` even though JWT `exp` rounds up to seconds. OPA verifies the signature, issuer, audience, scope and deadline at both authorization stages.
 
 The worker receives its JWT, public key and HTTPS response limit through a startup pipe. The JWT also travels in the loopback A2A authorization header, broker stdin and local OPA input (`worker_token`). Keep OPA input logging and tracing disabled or redact this field. The JWT stays out of model prompts, command arguments, environment variables and progress messages.
 
 The orchestrator uses the same worker model for capability selection and execution. It skips research if the signing key is missing, a capability disappears or the model fails to confirm the planned set. If launched without the persistent signing key, the orchestrator can sign text-only tasks with a temporary key.
 
-The [worker lifetime](#set-the-worker-lifetime) starts before capability selection. The worker verifies the signature, issuer, audience, role, IDs and deadline before reporting its port. It tracks one task and up to two distinct lookup action IDs in memory. OPA independently verifies each lookup against the public key it loaded at startup. Stopping the worker clears its replay state. The JWT expires at its deadline without a separate revocation step.
+The [worker lifetime](#set-the-worker-lifetime) starts before capability selection. The worker verifies the signature, issuer, audience, role, IDs and deadline before reporting its port. It tracks one task and distinct lookup action IDs in memory, rejecting reused IDs and attempts beyond the signed limit. OPA independently verifies each lookup against the public key it loaded at startup. Stopping the worker clears its replay state. The JWT expires at its deadline without a separate revocation step.
 
 Local processes running as the same user remain trusted. Run `python3 -B -m unittest discover -s tests -p test_identity.py` to exercise the flow with disposable keys.
 
@@ -297,7 +322,7 @@ config:
     padding: 10
 ---
 flowchart TD
-    proposal["Worker proposes a public URL"] --> budget("Signed access and time left?<br/>Fresh action ID within two tries?")
+    proposal["Worker proposes a public URL"] --> budget("Signed access and time left?<br/>Fresh action ID and attempts left?")
     budget -->|No| deny["Stop and report failure<br/>No request to the provider"]
     budget -->|Yes| first("OPA before DNS<br/>Does worker_allow approve the<br/>JWT, capability, GET and URL?")
     first -->|No or unavailable| deny
@@ -310,8 +335,10 @@ flowchart TD
     check -->|No| error["Withhold body and report failure"]
     check -->|Other provider| data["Return public data to the worker"]
     check -->|Brave Search| filter["Validate JSON and filter citations<br/>Return allowed results or report why none remain"]
-    data --> decide["Worker answers or proposes a second URL<br/>Each attempt needs both decisions"]
+    data --> decide["Worker answers or proposes another URL<br/>within the signed limit"]
     filter --> decide
+    deny --> decide
+    error --> decide
 
     classDef policy fill:#e8f0ff,stroke:#37599b,color:#142c55
     classDef blocked fill:#ffefed,stroke:#b74236,color:#76231a
@@ -385,10 +412,10 @@ sequenceDiagram
         alt Cloud by default
             C->>O: Public prompt<br/>with cloud marker
             O->>O: Check cloud access<br/>and API key
-            O->>M: Hosted Codex receives public context<br/>and capability names
+            O->>M: Hosted Codex receives public context,<br/>limits and capability names
         else Explicit local mode
             C->>O: Prompt without<br/>cloud marker
-            O->>M: LM Studio receives local context,<br/>capability names and source guidance
+            O->>M: LM Studio receives local context, limits,<br/>capability names and source guidance
         end
         M-->>O: Direct answer or plan
         opt Supported assignments in parallel
@@ -396,7 +423,7 @@ sequenceDiagram
             O->>M: For research, confirm task capabilities<br/>with the selected worker model
             O->>W: Signed task over<br/>loopback A2A
             W->>M: Task and permitted<br/>source guidance
-            opt Public lookup proposed
+            loop Public lookups within the signed limit
                 M-->>W: Public URL
                 W->>B: Local broker checks OPA before DNS<br/>and again before connecting
                 B-->>W: Public data or failure
@@ -652,7 +679,7 @@ Use the tables below in your personal file. The `[cloud]` and `[local]` model ta
 | --- | --- |
 | `[a2a]` | `opa_port` sets the loopback OPA port for all agentMakita entry points. The default is `8181`. [`max_https_response_kib`](#set-the-https-response-limit) defaults to `1024`. |
 | `[memory]` | [`encryption`](#persistent-conversations) defaults to `true` for local and cloud chat snapshots. |
-| `[orchestrator]` | `port` defaults to `8766`, `max_workers` to `5` and [`worker_timeout_seconds`](#set-the-worker-lifetime) to `180`. [`persistent_memory`](#persistent-conversations) defaults to `true`. Use `synthesizer` for local synthesis and `cloud_synthesizer` for hosted synthesis. |
+| `[orchestrator]` | `port` defaults to `8766`. See [worker identity limits](#short-lived-worker-identities) for `min_workers`, `max_workers`, `max_lookup_capabilities`, `max_lookup_attempts` and `worker_timeout_seconds`. [`persistent_memory`](#persistent-conversations) defaults to `true`. Use `synthesizer` for local synthesis and `cloud_synthesizer` for hosted synthesis. |
 | `[orchestrator.planner]` | Set `mode = "cloud"` with `model` to choose a hosted planner. A local-mode or legacy model-only table configures a local-only listener. |
 | `[workers.defaults]` | `model` selects the default local worker model. `cloud_model` selects the default hosted worker model. |
 | `[workers.slots."2"]` | Override `model` for local requests or `cloud_model` for cloud requests in the second slot. Use any positive slot number within `max_workers`. |
@@ -811,7 +838,7 @@ The text client defaults to `--cloud` for the orchestrator. Use `--local` for se
 
 ## Run the agentMakita orchestrator
 
-The orchestrator starts up to five worker processes per request by default. Set `max_workers` in TOML or pass `--max-workers 2` to change the limit. If the port is occupied, set `[orchestrator].port` in TOML or pass the same `--port` to the orchestrator and text client.
+The orchestrator starts up to five worker processes per request by default. Set `min_workers` in TOML to change the planner’s target minimum. Set `max_workers` in TOML or pass `--max-workers 2` to change the maximum. If the port is occupied, set `[orchestrator].port` in TOML or pass the same `--port` to the orchestrator and text client.
 
 ### Start the components individually
 
@@ -1019,7 +1046,7 @@ To turn off access to unlisted hosts, set `makita_allow_any_domain` to `false` a
 
 The catalog is the `makita_sources` object in [policies/sources.json](policies/sources.json). Each **source** has a unique ID and describes an allowed endpoint, its roles and the exact path and query patterns it accepts. A **capability** names the task a source can perform. For example, `yahoo_stock_quote` and `cnbc_stock_quote` are two sources for one capability, `stock_quote`. The [weights](#weighted-source-selection) put Yahoo first.
 
-The repository ships **13 configured source entries grouped into 12 capabilities**, plus the synthetic `any_https_domain` rule when `makita_allow_any_domain` is true. Both cloud and local planners see the enabled worker capabilities from the running OPA instance. A worker also needs the capability in its signed assignment. Standalone and one-off runs use the `standalone` catalog. Planners and synthesizers cannot fetch URLs themselves.
+The repository ships **13 configured source entries grouped into 12 capabilities**, plus the synthetic `any_https_domain` rule when `makita_allow_any_domain` is true. When worker lookups are enabled, both cloud and local planners see the enabled worker capabilities from the running OPA instance. A worker also needs the capability in its signed assignment. Standalone and one-off runs use the `standalone` catalog. Planners and synthesizers cannot fetch URLs themselves.
 
 | Capability | Permitted HTTPS GET |
 | --- | --- |
@@ -1038,9 +1065,9 @@ The repository ships **13 configured source entries grouped into 12 capabilities
 
 For `stock_quote`, replace `{ticker}` with a single symbol in the provider’s format. OPA accepts 1–10 uppercase letters or digits followed by up to two optional suffixes. Each suffix starts with a dot or hyphen and contains 1–4 uppercase letters or digits. Examples include `AAPL`, `BRK-B` and `7203.T`. OPA checks the format. The provider determines whether the listing exists and has quote data. Supply the ticker when a company has multiple listings or share classes.
 
-For example, when you run `python3 -B send_a2a.py 'What is the price of Amazon stock?'`, a worker first looks up Amazon by name. Once it confirms the issuer and listing, it can request a quote for `AMZN` from either provider. The public webpages `www.cnbc.com/quotes/AMZN` and `finance.yahoo.com/quote/AMZN/` fail the source check because their hosts and paths have no matching entry. Even an approved API URL must pass the destination-country check before the broker fetches the quote.
+For example, when you run `python3 -B send_a2a.py 'What is the price of Amazon stock?'`, a worker first looks up Amazon by name. This two-step task needs two capabilities and two attempts. Once it confirms the issuer and listing, it can request a quote for `AMZN` from either provider. The `stock_quote` capability does not cover the public webpages `www.cnbc.com/quotes/AMZN` and `finance.yahoo.com/quote/AMZN/`. Even an approved API URL must pass the destination-country check before the broker fetches the quote.
 
-All public HTTPS lookups go through agentMakita’s OPA broker. The A2A client sends the prompt and the planner assigns lookups to workers. A worker with signed lookup capabilities, standalone listener or one-off invocation can propose up to two distinct URLs. Text-only workers and the synthesizer receive an answer-only schema. An unexpected URL field from either role is ignored. For workers the broker requires an explicit Boolean `true` from `POST /v1/data/makita/worker_allow` before resolving the hostname and from `POST /v1/data/makita/worker_allow_destinations` before connecting. Other roles use `allow` and `allow_destinations` on the same loopback listener. A denial, malformed response, timeout, or unavailable OPA blocks the fetch. Text-only answers can still run because they make no brokered requests. Use `--opa-port PORT` or `[a2a].opa_port` if OPA uses a different loopback port.
+All public HTTPS lookups go through agentMakita’s OPA broker. The A2A client sends the prompt and the planner assigns lookups to workers. A delegated worker can propose URLs within its [signed lookup budget](#short-lived-worker-identities). The standalone listener and one-off invocations retain a separate limit of two URLs per request. Text-only workers and the synthesizer receive an answer-only schema. An unexpected URL field from either role is ignored. For workers the broker requires an explicit Boolean `true` from `POST /v1/data/makita/worker_allow` before resolving the hostname and from `POST /v1/data/makita/worker_allow_destinations` before connecting. Other roles use `allow` and `allow_destinations` on the same loopback listener. A denial, malformed response, timeout, or unavailable OPA blocks the fetch. Text-only answers can still run because they make no brokered requests. Use `--opa-port PORT` or `[a2a].opa_port` if OPA uses a different loopback port.
 
 OPA receives `run_id`, `invocation_id`, `action_id`, `role` (`worker` or `standalone`), `tool`, `method` (`GET`), `resource` (`scheme`, `host`, `path`, and `query` when present), and `expires_at_ns`. Plain URLs use `fetch_public_url`. URLs with query strings use `fetch_public_url_with_query`. agentMakita shares a run ID across stages of a request, generates a fresh action ID for each attempted lookup, and reports the ID and outcome in diagnostics. The listener and OPA endpoint assume trusted local operators.
 
@@ -1132,7 +1159,7 @@ The counts describe one search. They reveal no blocked URLs, titles or snippets 
 
 **When you start `restart_makita.sh` interactively**, it first uses `BRAVE_API_KEY` from the environment. If that variable is unset or blank, it asks for the Brave key with terminal input hidden. It exports a prompted key to the child restart process and forwards the key to the foreground orchestrator. For a foreground orchestrator, standalone listener or one-off runner launched directly, `BRAVE_API_KEY` takes precedence over the private key file. `BRAVE_SEARCH_API_KEY` remains accepted as a compatibility alias when `BRAVE_API_KEY` is unset. Setting a key on `send_a2a.py` alone has no effect on a running server. The orchestrator passes the key only to workers granted `general_web_search`. Codex subprocesses receive no Brave key.
 
-**Bundled Brave example: what leaves the machine.** The broker checks the query and destination with OPA and [GeoIP](#outbound-country-blocking), then sends a GET to the [Brave Web Search API](https://api-dashboard.search.brave.com/api-reference/web/search/get) with the key in the `X-Subscription-Token` header. Keep credentials, private context and personal data out of prompts and URLs. The public query can contain up to 200 UTF-8 bytes. Use `+` or `%20` between words and keep the fixed parameters in order. Each search uses one of the worker’s two lookup attempts.
+**Bundled Brave example: what leaves the machine.** The broker checks the query and destination with OPA and [GeoIP](#outbound-country-blocking), then sends a GET to the [Brave Web Search API](https://api-dashboard.search.brave.com/api-reference/web/search/get) with the key in the `X-Subscription-Token` header. Keep credentials, private context and personal data out of prompts and URLs. The public query can contain up to 200 UTF-8 bytes. Use `+` or `%20` between words and keep the fixed parameters in order. Each search uses one lookup attempt.
 
 ```text
 https://api.search.brave.com/res/v1/web/search?q=python+documentation&result_filter=web&text_decorations=false&count=10
@@ -1176,9 +1203,9 @@ Under `makita_sources`, give each source a unique ID and set its lowercase `host
 
 For a source that requires a query string, set an anchored `query_pattern` that matches the entire URL-encoded query and include the query in `path_template`. OPA matches `path_pattern` against the path and `query_pattern` against the string after `?` in its original parameter order. A source without `query_pattern` permits plain paths only.
 
-OPA groups sources by capability and sorts them by weight for the requested role. [Both planners](#how-the-planner-checks-lookup-access) see the full list of worker capability names. Only the local planner receives selected source descriptions. For each research assignment, the worker model independently chooses the minimum set of capabilities, including any prerequisites. The orchestrator signs only a matching set. The worker receives guidance for its signed capabilities. Standalone and one-off requests select guidance from the `standalone` catalog. OPA authorizes every URL independently of source ranking.
+OPA groups sources by capability and sorts them by weight for the requested role. When worker lookups are enabled, [both planners](#how-the-planner-checks-lookup-access) see the full list of worker capability names. Only the local planner receives selected source descriptions. For each research assignment, the worker model independently chooses the minimum set of capabilities, including any prerequisites. The orchestrator signs only a matching set. The worker receives guidance for its signed capabilities. Standalone and one-off requests select guidance from the `standalone` catalog. OPA authorizes every URL independently of source ranking.
 
-For a lookup that uses two capabilities, try a weather request with a public place name.
+This weather request needs two capabilities and two lookup attempts for one worker.
 
 ```bash
 python3 -B send_a2a.py 'Get the current weather for São Paulo, Brazil.'
@@ -1192,7 +1219,7 @@ This worked example shows how agentMakita handles a single request from planning
 
 **Symbol lookup and quotes both work with [general web search disabled](#disable-general-web-search).** To scope agents to these tasks, enable only `yahoo_stock_symbol_lookup`, `yahoo_stock_quote` and `cnbc_stock_quote` in [the catalog](policies/sources.json). If you disable symbol lookup too, supply tickers for price comparisons. After changing code and policies, [restart agentMakita and OPA](#restart-agentmakita) to load both.
 
-With at least two worker slots, try this request. Google refers to Alphabet Class A (`GOOGL`) here.
+This comparison needs two worker slots with at least one capability and one lookup attempt each. Google refers to Alphabet Class A (`GOOGL`) here.
 
 ```bash
 python3 -B send_a2a.py 'Compare Amazon (AMZN) and Google (GOOGL) using one quote worker per ticker and no web search. Show the latest regular-session USD prices, timestamps, previous closes and sources. Which had the higher percentage change, and by how many percentage points? Flag missing data or mismatched sessions.'

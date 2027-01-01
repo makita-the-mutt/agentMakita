@@ -15,6 +15,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 import jwt
 
+from makita_config import shared_defaults
+
 ISSUER = "agentmakita:orchestrator"
 AUDIENCE = "agentmakita:worker"
 KEY_DIR = Path.home() / ".local" / "share" / "agentmakita" / "identity"
@@ -64,13 +66,29 @@ def prepare_keys(directory: Path) -> Path:
     return public
 
 
+@dataclass(frozen=True)
+class LookupLimits:
+    attempts: int
+    capabilities: int
+
+    @classmethod
+    def from_settings(cls, settings: dict | None = None) -> "LookupLimits":
+        if settings is None:
+            settings = shared_defaults()["orchestrator"]
+        return cls(settings["max_lookup_attempts"], settings["max_lookup_capabilities"])
+
+
 def issue_token(key: ec.EllipticCurvePrivateKey, run_id: str, task: str, caps: list[str],
-                expires_at_ns: int) -> str:
+                expires_at_ns: int, *, limits: LookupLimits | None = None) -> str:
+    limits = limits or LookupLimits.from_settings()
+    if caps and (limits.attempts < 1 or len(caps) > limits.capabilities):
+        raise ValueError("Worker grants exceed the configured lookup limits.")
     invocation = str(uuid4())
     return jwt.encode({
         "iss": ISSUER, "aud": AUDIENCE, "sub": f"{AUDIENCE}:{run_id}:{invocation}",
         "role": "worker", "run_id": run_id, "invocation_id": invocation,
-        "caps": caps, "task_sha256": sha256(task.encode()).hexdigest(),
+        "caps": caps, "max_lookup_attempts": limits.attempts if caps else 0,
+        "task_sha256": sha256(task.encode()).hexdigest(),
         "expires_at_ns": expires_at_ns, "exp": (expires_at_ns + SECOND - 1) // SECOND,
     }, key, algorithm="ES256")
 
@@ -82,6 +100,7 @@ class WorkerIdentity:
     invocation_id: str
     expires_at_ns: int
     caps: tuple[str, ...]
+    max_lookup_attempts: int
     task_hash: str = field(repr=False)
     _admitted: bool = field(default=False, init=False, repr=False)
     _actions: set[str] = field(default_factory=set, init=False, repr=False, compare=False)
@@ -90,7 +109,7 @@ class WorkerIdentity:
     @classmethod
     def verify(cls, token: str, public_key: str, run_id: str) -> "WorkerIdentity":
         required = ["exp", "iss", "aud", "sub", "role", "run_id", "invocation_id", "caps",
-                    "task_sha256", "expires_at_ns"]
+                    "task_sha256", "expires_at_ns", "max_lookup_attempts"]
         try:
             claims = jwt.decode(token, public_key, algorithms=["ES256"], issuer=ISSUER, audience=AUDIENCE,
                                 options={"require": required})
@@ -99,14 +118,16 @@ class WorkerIdentity:
         invocation = claims["invocation_id"]
         deadline = claims["expires_at_ns"]
         caps = claims["caps"]
+        attempts = claims["max_lookup_attempts"]
         if (claims["role"] != "worker" or claims["run_id"] != run_id
                 or not isinstance(invocation, str) or not invocation
                 or type(deadline) is not int or type(claims["exp"]) is not int
                 or claims["sub"] != f"{AUDIENCE}:{run_id}:{invocation}"
                 or not isinstance(caps, list) or not all(isinstance(cap, str) for cap in caps)
+                or type(attempts) is not int or attempts < 0 or bool(caps) != bool(attempts)
                 or not time.time_ns() < deadline <= claims["exp"] * SECOND):
             raise ValueError("Invalid worker identity.")
-        return cls(token, run_id, invocation, deadline, tuple(caps), claims["task_sha256"])
+        return cls(token, run_id, invocation, deadline, tuple(caps), attempts, claims["task_sha256"])
 
     def remaining(self) -> float:
         return (self.expires_at_ns - time.time_ns()) / SECOND
@@ -121,7 +142,8 @@ class WorkerIdentity:
     def claim_action(self, run_id: str, invocation_id: str, action_id: str) -> bool:
         with self._lock:
             if (run_id != self.run_id or invocation_id != self.invocation_id or self.remaining() <= 0
-                    or not self._admitted or not action_id or action_id in self._actions or len(self._actions) >= 2):
+                    or not self._admitted or not action_id or action_id in self._actions
+                    or len(self._actions) >= self.max_lookup_attempts):
                 return False
             self._actions.add(action_id)
             return True

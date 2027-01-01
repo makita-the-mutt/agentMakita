@@ -562,7 +562,7 @@ def source_guidance(task: str, policy: PolicySession, infer: Callable[..., Infer
     )
 
 
-# Give inference the OPA source catalog and broker up to two requested lookups where applicable.
+# Give inference the OPA source catalog and broker lookups within the role's budget.
 def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = None,
               policy: PolicySession | None, source_task: str | None = None,
               hosted_api_key: str | None = None, catalog: dict | None = None,
@@ -616,11 +616,16 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
             'To finish, set fetch_url to "" and put a nonempty response in answer. '
             "When using lookup results, report only what they support and cite their public sources. "
         )
+    # Standalone and one-off calls have no delegated worker identity.
+    lookup_limit = policy.identity.max_lookup_attempts if policy.identity else 2
+    if text_only:
+        lookup_limit = 0
     try:
-        for remaining in range(0 if text_only else 2, -1, -1):
+        for remaining in range(lookup_limit, -1, -1):
             instructions = response_format
             if remaining:
                 instructions += (
+                    f"Remaining lookup attempts: {remaining}. "
                     "If essential evidence is still missing and you know a new public HTTPS URL that provides it, "
                     "set fetch_url to that URL. agentMakita will ask OPA before making the request. Use only public "
                     "URLs with no credentials, fragments, or personal information. "
@@ -681,7 +686,7 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
                     answer = f"Equity candidates from {listing.source}: {evidence}\n{answer}"
                 return InferenceReply(answer if schema else with_policy_notice(answer, diagnostics), diagnostics)
             if not remaining:
-                raise RpcError(-32603, f"{name} exceeded the limit of two OPA lookup attempts.")
+                raise RpcError(-32603, f"{name} exceeded the OPA lookup attempt limit of {lookup_limit}.")
             if url not in results:
                 if deadline - monotonic() <= ACTION_SECONDS:
                     raise RpcError(-32603, "The OPA inference deadline leaves too little time for another lookup.")

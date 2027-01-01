@@ -31,7 +31,7 @@ from makita_config import (
     load_config, local_environment, local_model, opa_port, shared_defaults,
 )
 from opa_broker import ActionError, PolicySession, source_catalog, with_policy_notice
-from worker_identity import SECOND, issue_token, public_pem, signing_key
+from worker_identity import SECOND, LookupLimits, issue_token, public_pem, signing_key
 
 AGENT_DIR = Path(__file__).resolve().parent
 STARTUP_TIMEOUT = 10
@@ -141,7 +141,7 @@ def orchestrator_card(port: int, *, public_planning: bool = False, persistent_me
 # Start a temporary local worker, send one A2A task, and shut down the worker afterward.
 def worker_task(name: str, task: str, progress: Callable[[str], None], *, model: str,
                 policy: PolicySession, capabilities: list[str], api_key: str | None = None,
-                worker_timeout_seconds: int | None = None) -> dict:
+                worker_timeout_seconds: int | None = None, lookup_limits: LookupLimits | None = None) -> dict:
     if worker_timeout_seconds is None:
         worker_timeout_seconds = shared_defaults()["orchestrator"]["worker_timeout_seconds"]
     try:
@@ -176,7 +176,7 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, model:
             progress(f"{name} is text-only. The planner assigned a task requiring no lookup.")
         if time.monotonic() >= deadline:
             raise A2AClientError("Worker deadline expired during capability selection.")
-        worker_token = issue_token(key, policy.run_id, task, caps, expires_at_ns)
+        worker_token = issue_token(key, policy.run_id, task, caps, expires_at_ns, limits=lookup_limits)
         environment = local_environment(brave_search="general_web_search" in caps)
         if api_key is not None:
             command.append("--cloud-worker")
@@ -278,7 +278,7 @@ def parse_plan(planned: InferenceReply, planner_name: str) -> tuple[str, list[di
     return answer, tasks, stocks
 
 
-def task_problem(item: dict, catalog: dict) -> str:
+def task_problem(item: dict, catalog: dict, limits: LookupLimits) -> str:
     caps = item["capabilities"]
     if item["requires_lookup"] and not caps:
         return "Lookup required but no matching capability was planned."
@@ -288,8 +288,8 @@ def task_problem(item: dict, catalog: dict) -> str:
         return "A required lookup capability is unavailable in OPA."
     if len(set(caps)) != len(caps):
         return "List each lookup capability only once."
-    if len(caps) > 2:
-        return "The task exceeds the two-lookup budget."
+    if len(caps) > limits.capabilities:
+        return f"Too many distinct lookup capabilities. Maximum per worker: {limits.capabilities}."
     return ""
 
 
@@ -299,9 +299,13 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
                 planner_model: str | None = None,
                 cloud_model: str | None = None, cloud_workers: list[str] | None = None,
                 cloud_synthesis_model: str | None = None, worker_timeout_seconds: int | None = None,
+                min_workers: int | None = None, lookup_limits: LookupLimits | None = None,
                 public_planning: bool = False, cloud_api_key: str | None = None,
                 chat: tuple[int, str, bool] | None = None, encryption: bool = True) -> InferenceReply:
     run_id = str(uuid4())
+    if min_workers is None:
+        min_workers = shared_defaults()["orchestrator"]["min_workers"]
+    lookup_limits = lookup_limits or LookupLimits.from_settings()
     synthesis_model = model
     if public_planning:
         if not cloud_model:
@@ -345,11 +349,15 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
     planner_policy = PolicySession(policy_port, run_id, "planner")
     diagnostics = []
     deadline = time.monotonic() + INFERENCE_TIMEOUT
-    try:
-        catalog = source_catalog(planner_policy)
-    except ActionError as error:
+    if not lookup_limits.attempts or not lookup_limits.capabilities:
         catalog = {}
-        diagnostics.append(f"Planning: Worker catalog unavailable. {error}")
+        diagnostics.append("Planning: Worker lookups disabled by configuration.")
+    else:
+        try:
+            catalog = source_catalog(planner_policy)
+        except ActionError as error:
+            catalog = {}
+            diagnostics.append(f"Planning: Worker catalog unavailable. {error}")
     if not catalog:
         if not diagnostics:
             diagnostics.append("Planning: OPA lists no worker lookup capabilities.")
@@ -363,7 +371,9 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
         "Set requires_lookup to true for any task needing outside evidence or current information. "
         "List all necessary capability names including prerequisites in capabilities. "
         "For unsupported research use true and an empty list. For text work use false and an empty list. "
-        "Each worker can make at most two GETs. Geocoding a named place counts as one. "
+        f"Maximum GET attempts per worker: {lookup_limits.attempts}. "
+        f"Maximum distinct lookup capabilities per worker: {lookup_limits.capabilities}. Plan within both limits. "
+        "Geocoding a named place counts as one GET. "
         "Current conditions, US weather alerts and air quality each need coordinates and one GET. "
         "Split these across workers if needed. NYC notices and subway status need no geocoding. "
         "The bundled NYC sources cover recent official notices and third-party subway status, "
@@ -394,7 +404,7 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
     instructions = (
         "You are the agentMakita orchestrator. Delegate read-only work by default, even "
         "when the user has not requested delegation. "
-        f"Put {min(2, len(workers))} to {len(workers)} independent, nonempty task "
+        f"Put {min(min_workers, len(workers))} to {len(workers)} independent, nonempty task "
         "assignments in total and leave answer empty unless reporting gaps. Use fewer assignments if "
         "sources are limited. For a simple request, assign "
         "separate perspectives, such as drafting an answer and checking its accuracy. "
@@ -459,7 +469,7 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
             answer = "Listing status unverified. Supply the ticker and exchange if needed."
         problems = {}
         for number, item in enumerate(tasks, start=1):
-            reason = "Worker limit exceeded." if number > len(workers) else task_problem(item, catalog)
+            reason = "Worker limit exceeded." if number > len(workers) else task_problem(item, catalog, lookup_limits)
             if number > len(stocks) and schema is STOCK_PLAN_SCHEMA and stock_caps.intersection(item["capabilities"]):
                 reason = "Put each company or user-supplied ticker in stocks instead of tasks."
             if reason:
@@ -501,7 +511,7 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
     with ThreadPoolExecutor(max_workers=len(assignments)) as pool:
         work = [pool.submit(worker_task, name, item["task"], progress,
                             worker_timeout_seconds=worker_timeout_seconds,
-                            capabilities=item["capabilities"],
+                            capabilities=item["capabilities"], lookup_limits=lookup_limits,
                             model=worker_model,
                             api_key=cloud_api_key if public_planning else None,
                             policy=PolicySession(policy_port, run_id, "worker",
@@ -617,6 +627,7 @@ def main() -> None:
     run = partial(orchestrate, model=synthesizer, workers=workers, policy_port=opa_port(parser, args, config),
                   max_https_response_kib=config.get("a2a", {}).get("max_https_response_kib"),
                   worker_timeout_seconds=settings["worker_timeout_seconds"], encryption=config["memory"]["encryption"],
+                  min_workers=settings["min_workers"], lookup_limits=LookupLimits.from_settings(settings),
                   planner_model=planner_model,
                   cloud_model=cloud_model, cloud_workers=cloud_workers if cloud_planning else None,
                   cloud_synthesis_model=cloud_synthesizer.strip() if cloud_planning else None,
