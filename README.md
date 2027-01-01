@@ -2,8 +2,6 @@
 
 # agentMakita
 
-> **Disclaimer** — This is my personal exploratory work and is not associated with my employer.
-
 **agentMakita orchestrates parallel Codex agents using multiple security frameworks for defense in depth.** A local [orchestrator](#workflow-and-architecture) plans the work, dispatches assignments over Agent2Agent (A2A), and combines the results into one answer. Signed identities limit each worker to one assignment. Open Policy Agent (OPA) governs outbound access, encryption protects saved conversations, and Git privacy checks help prevent accidental disclosure during development.
 
 ## Security at a glance
