@@ -16,6 +16,11 @@ max_https_response_kib = 1024
 
 [memory]
 encryption = true  # Encrypt persistent planner conversations at rest.
+inactivity_timeout_seconds = 0  # Start fresh after this much idle time. Zero disables the limit.
+max_age_seconds = 0  # Seconds since the first successful exchange. Zero disables the limit.
+max_exchanges = 0  # Successful prompt/reply pairs before starting fresh. Zero disables the limit.
+detect_topic_changes = false  # Check for unrelated prompts locally.
+named_conversations = true  # Allow explicit --archive-chat and --resume-chat commands.
 
 [orchestrator]
 port = 8766

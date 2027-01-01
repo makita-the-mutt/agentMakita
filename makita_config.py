@@ -87,6 +87,8 @@ def shared_defaults() -> dict:
                 models[name] = value.strip()
         validate({key: value for key, value in defaults.items() if key not in modes})
         for field in ("a2a.opa_port", "a2a.max_https_response_kib", "memory.encryption",
+                      "memory.inactivity_timeout_seconds", "memory.max_age_seconds", "memory.max_exchanges",
+                      "memory.detect_topic_changes", "memory.named_conversations",
                       "orchestrator.port", "orchestrator.min_workers", "orchestrator.max_workers",
                       "orchestrator.max_lookup_attempts", "orchestrator.max_lookup_capabilities",
                       "orchestrator.worker_timeout_seconds", "orchestrator.persistent_memory",
@@ -129,9 +131,15 @@ def https_response_bytes(limit_kib: int) -> int:
 # Check the structure and values of every supported agentMakita configuration section.
 def validate(config: dict) -> None:
     table(config, "config", {"a2a", "memory", "orchestrator", "workers", "standalone", "one_off"})
-    memory = table(config.get("memory", {}), "memory", {"encryption"})
-    if "encryption" in memory and not isinstance(memory["encryption"], bool):
-        raise ValueError("memory.encryption must be true or false")
+    switches = ("encryption", "detect_topic_changes", "named_conversations")
+    limits = ("inactivity_timeout_seconds", "max_age_seconds", "max_exchanges")
+    memory = table(config.get("memory", {}), "memory", {*switches, *limits})
+    for field in switches:
+        if field in memory and not isinstance(memory[field], bool):
+            raise ValueError(f"memory.{field} must be true or false")
+    for field in limits:
+        if field in memory and (type(memory[field]) is not int or memory[field] < 0):
+            raise ValueError(f"memory.{field} must be a nonnegative integer")
     # Accept retired access settings in existing files. Rego now governs every lookup.
     a2a = table(config.get("a2a", {}), "a2a", {"opa_port", "max_https_response_kib", "access_mode",
                                               "web_search", "shell_network_domains"})

@@ -119,7 +119,8 @@ def request_timeout(worker_timeout_seconds: int) -> int:
 
 
 # Customize the standard Agent Card to advertise orchestration and streaming.
-def orchestrator_card(port: int, *, public_planning: bool = False, persistent_memory: bool = True) -> dict:
+def orchestrator_card(port: int, *, public_planning: bool = False, persistent_memory: bool = True,
+                      named_conversations: bool = True) -> dict:
     card = agent_card(port)
     card["name"] = "agentMakita Orchestrator"
     card["description"] = "agentMakita coordinates local A2A workers and authorizes public lookups through OPA."
@@ -133,6 +134,7 @@ def orchestrator_card(port: int, *, public_planning: bool = False, persistent_me
     if persistent_memory:
         card["capabilities"].setdefault("extensions", []).append({
             "uri": CHAT, "description": "Resume a private Codex planner conversation by ID.", "required": False,
+            "params": {"namedConversations": named_conversations},
         })
     card["skills"][0]["description"] = "Answer directly or coordinate tasks across local workers."
     return card
@@ -301,7 +303,8 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
                 cloud_synthesis_model: str | None = None, worker_timeout_seconds: int | None = None,
                 min_workers: int | None = None, lookup_limits: LookupLimits | None = None,
                 public_planning: bool = False, cloud_api_key: str | None = None,
-                chat: tuple[int, str, bool] | None = None, encryption: bool = True) -> InferenceReply:
+                chat: tuple[int, str, bool] | None = None, encryption: bool = True,
+                memory_settings: dict | None = None, named_chat: tuple[str, str] | None = None) -> InferenceReply:
     run_id = str(uuid4())
     if min_workers is None:
         min_workers = shared_defaults()["orchestrator"]["min_workers"]
@@ -326,7 +329,20 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
     history = ""
     if chat:
         port, identifier, new = chat
+        settings = memory_settings if memory_settings is not None else shared_defaults()["memory"]
         conversation = PlannerChat(port, public_planning, identifier, new, encryption=encryption)
+        if named_chat:
+            if not settings.get("named_conversations", True):
+                raise RpcError(-32602, "Named conversations are disabled on this listener.")
+            action, name = named_chat
+            archive = PlannerChat(port, public_planning, identifier, False, encryption=encryption, archive=name)
+            if action == "archive":
+                archive.archive_from(conversation)
+                return InferenceReply("Conversation archived. The active chat is unchanged.")
+            conversation.resume_from(archive)
+        elif reason := conversation.reset_reason(prompt, settings):
+            progress(f"Starting a new conversation ({reason}).")
+            conversation.previous = {}
         if conversation.previous:
             progress("Resuming the saved Codex conversation.")
             previous = {key: conversation.previous[key] for key in ("prompt", "answer")}
@@ -627,6 +643,7 @@ def main() -> None:
     run = partial(orchestrate, model=synthesizer, workers=workers, policy_port=opa_port(parser, args, config),
                   max_https_response_kib=config.get("a2a", {}).get("max_https_response_kib"),
                   worker_timeout_seconds=settings["worker_timeout_seconds"], encryption=config["memory"]["encryption"],
+                  memory_settings=config["memory"],
                   min_workers=settings["min_workers"], lookup_limits=LookupLimits.from_settings(settings),
                   planner_model=planner_model,
                   cloud_model=cloud_model, cloud_workers=cloud_workers if cloud_planning else None,
@@ -635,7 +652,8 @@ def main() -> None:
     serve(
         port,
         lambda prompt, **options: run(prompt, progress=lambda text: None, **options),
-        partial(orchestrator_card, public_planning=cloud_planning, persistent_memory=settings["persistent_memory"]),
+        partial(orchestrator_card, public_planning=cloud_planning, persistent_memory=settings["persistent_memory"],
+                named_conversations=config["memory"].get("named_conversations", True)),
         stream=lambda prompt, progress, **options: run(prompt, progress=progress, **options),
         public_planning=cloud_planning,
     )

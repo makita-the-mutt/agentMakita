@@ -112,11 +112,162 @@ class ConversationTests(unittest.TestCase):
         Path(command[command.index("--output-last-message") + 1]).write_text(self.outputs.pop(0))
         return Mock(returncode=0)
 
-    def turn(self, prompt, *outputs, new=False, cloud=False, encryption=True):
+    def turn(self, prompt, *outputs, new=False, cloud=False, encryption=True, **options):
         self.outputs = list(outputs)
         return orchestrate(prompt, model="local", workers=["test"], progress=lambda _: None,
                            chat=(8766, self.identifier, new), public_planning=cloud, encryption=encryption,
-                           cloud_model="hosted", cloud_api_key=FAKE_CODEX_KEY if cloud else None)
+                           cloud_model="hosted", cloud_api_key=FAKE_CODEX_KEY if cloud else None, **options)
+
+    def test_memory_settings(self):
+        defaults = shared_defaults()["memory"]
+        for field in ("inactivity_timeout_seconds", "max_age_seconds", "max_exchanges"):
+            self.assertEqual(defaults[field], 0)
+            for value in (-1, 0.5, True, "0"):
+                with self.assertRaisesRegex(ValueError, field):
+                    validate({"memory": {field: value}})
+        self.assertIs(defaults["detect_topic_changes"], False)
+        self.assertIs(defaults["named_conversations"], True)
+        for field in ("detect_topic_changes", "named_conversations"):
+            with self.assertRaisesRegex(ValueError, field):
+                validate({"memory": {field: 1}})
+
+    def test_automatic_limits_across_calls(self):
+        for field, limit, boundary in (("inactivity_timeout_seconds", 10, 115),
+                                       ("max_age_seconds", 10, 110), ("max_exchanges", 2, 106)):
+            settings = {field: limit}
+            with self.subTest(field=field), patch("a2a_server.time_ns") as clock:
+                clock.return_value = 100 * 10**9
+                self.turn("first", plan(answer="one").text, new=True, memory_settings=settings)
+                clock.return_value = 105 * 10**9
+                self.turn("second", plan(answer="two").text, memory_settings=settings)
+                self.assertIn("resume", self.runner.call_args.args[0])
+                path = PlannerChat(8766, False, self.identifier, False).path
+                before = path.read_bytes()
+                clock.return_value = boundary * 10**9
+                with self.assertRaisesRegex(RpcError, "valid delegation plan"):
+                    self.turn("third", "bad plan", memory_settings=settings)
+                self.assertEqual(path.read_bytes(), before)
+                self.turn("retry", plan(answer="three").text, memory_settings=settings)
+                self.assertNotIn("resume", self.runner.call_args.args[0])
+                self.assertNotIn("second", self.runner.call_args.kwargs["input"])
+                state = PlannerChat(8766, False, self.identifier, False).previous
+                self.assertEqual(state["exchanges"], 1)
+                self.assertEqual(state["created_ns"], clock.return_value)
+
+    def test_legacy_chat_uses_file_time_and_one_exchange(self):
+        self.turn("first", plan(answer="one").text, encryption=False)
+        chat = PlannerChat(8766, False, self.identifier, False, encryption=False)
+        legacy = {k: chat.previous[k] for k in ("thread", "file", "rollout", "prompt", "answer")}
+        chat.path.write_text(json.dumps(legacy))
+        os.utime(chat.path, (100, 100))
+        with patch("a2a_server.time_ns", return_value=110 * 10**9):
+            chat = PlannerChat(8766, False, self.identifier, False, encryption=False)
+            self.assertEqual(chat.previous["exchanges"], 1)
+            self.assertTrue(chat.reset_reason("new", {"max_age_seconds": 10}))
+            self.assertIsNone(chat.reset_reason("new", {"inactivity_timeout_seconds": 11}))
+            self.turn("second", plan(answer="two").text, encryption=False)
+        self.assertIn("resume", self.runner.call_args.args[0])
+        self.assertEqual(json.loads(chat.path.read_text())["exchanges"], 2)
+
+    def test_new_chat_can_replace_an_incompatible_session(self):
+        self.turn("first", plan(answer="one").text, encryption=False)
+        chat = PlannerChat(8766, False, self.identifier, False, encryption=False)
+        chat.path.write_text(json.dumps(dict(chat.previous, file="old-layout")))
+        with self.assertRaisesRegex(RpcError, "Cannot read"):
+            self.turn("blocked", encryption=False)
+        self.turn("fresh", plan(answer="new").text, new=True, encryption=False)
+        self.assertNotIn("resume", self.runner.call_args.args[0])
+
+    def test_topic_detection_opt_in_and_followups(self):
+        self.turn("Compare mountain bikes", plan(answer="one").text)
+        self.turn("Draft picnic invitations", plan(answer="two").text)
+        self.assertIn("resume", self.runner.call_args.args[0])
+        for prompt, resume in (("Make that more formal", True), ("PICNIC menu ideas", True),
+                               ("Explain lunar eclipses", False), ("Why?", True)):
+            self.turn(prompt, plan(answer="ok").text, memory_settings={"detect_topic_changes": True})
+            self.assertEqual("resume" in self.runner.call_args.args[0], resume)
+
+    def test_named_archive_is_independent_and_resume_is_transactional(self):
+        archive = ("archive", "draft")
+        resume = ("resume", "draft")
+        with self.assertRaisesRegex(RpcError, "no active"):
+            self.turn("archive", named_chat=archive)
+        self.turn("original", plan(answer="saved reply").text)
+        active = PlannerChat(8766, False, self.identifier, False)
+        data = active.path.read_bytes()
+        self.turn("archive", named_chat=archive)
+        self.assertEqual(active.path.read_bytes(), data)
+        saved = PlannerChat(8766, False, self.identifier, False, archive="draft")
+        snapshot = saved.path.read_bytes()
+        with self.assertRaisesRegex(RpcError, "archive"):
+            PlannerChat(8766, False, saved.path.stem, True)
+        self.assertNotIn(b"saved reply", snapshot)
+        self.assertNotEqual(data, snapshot)
+        self.assertEqual(self.runner.call_count, 1)
+        self.turn("unrelated", plan(answer="other reply").text, new=True)
+        data = active.path.read_bytes()
+        with self.assertRaisesRegex(RpcError, "already exists"):
+            self.turn("archive", named_chat=archive)
+        with self.assertRaisesRegex(RpcError, "No such"):
+            self.turn("follow-up", named_chat=resume, cloud=True)
+        with self.assertRaisesRegex(RpcError, "disabled"):
+            self.turn("follow-up", named_chat=resume, memory_settings={"named_conversations": False})
+        with self.assertRaisesRegex(RpcError, "valid delegation plan"):
+            self.turn("follow-up", "bad plan", named_chat=resume)
+        self.assertEqual(active.path.read_bytes(), data)
+        self.turn("follow-up", plan(answer="continued").text, named_chat=resume,
+                  memory_settings={"max_exchanges": 1})
+        self.assertIn("resume", self.runner.call_args.args[0])
+        self.assertIn("saved reply", self.runner.call_args.kwargs["input"])
+        self.assertNotIn("other reply", self.runner.call_args.kwargs["input"])
+        self.assertEqual(snapshot, saved.path.read_bytes())
+        self.assertEqual(PlannerChat(8766, False, self.identifier, False).previous["exchanges"], 1)
+        self.turn("again", plan(answer="ok").text)
+        self.assertIn("continued", self.runner.call_args.kwargs["input"])
+
+    @patch("a2a_client.HTTPConnection")
+    def test_cli_archive_and_resume_via_a2a(self, connection):
+        http = connection.return_value
+        card = Mock(status=200)
+        card.read.return_value = json.dumps(orchestrator_card(8766)).encode()
+        response = Mock(status=200)
+        response.headers.get_content_type.return_value = "application/json"
+
+        def answer(prompt, **options):
+            return orchestrate(prompt, model="local", workers=["test"], progress=lambda _: None, **options)
+
+        def read_reply():
+            request = json.loads(http.request.call_args.args[2])
+            result = dispatch(request["method"], request["params"], answer, chat_port=8766)
+            return json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+
+        response.read.side_effect = read_reply
+        self.outputs = [plan(answer=text).text for text in ("initial reply", "other answer", "continued")]
+        config = Path.home() / "fixture.toml"
+        config.write_text("")
+        args = ["send_a2a.py", "--config", str(config), "--local", "--no-progress"]
+        for flags in (["initial"], ["--archive-chat", "draft"], ["--new-chat", "new"],
+                      ["--resume-chat", "draft", "continue"]):
+            http.getresponse.side_effect = [card, response]
+            with patch("sys.argv", args + flags), redirect_stdout(StringIO()):
+                self.assertEqual(send_main(), 0)
+        self.assertEqual(self.runner.call_count, 3)
+        self.assertIn("initial reply", self.runner.call_args.kwargs["input"])
+        self.assertNotIn("other answer", self.runner.call_args.kwargs["input"])
+        for flags in (["--archive-chat", "../unsafe"], ["--archive-chat", "draft", "prompt"],
+                      ["--resume-chat", "draft", "--new-chat", "new"]):
+            with patch("sys.argv", args + flags), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                send_main()
+        older = orchestrator_card(8766)
+        del older["capabilities"]["extensions"][0]["params"]
+        card.read.return_value = json.dumps(older).encode()
+        http.getresponse.side_effect = [card]
+        with patch("sys.argv", args + ["--archive-chat", "saved"]), redirect_stderr(StringIO()):
+            self.assertEqual(send_main(), 1)
+        self.assertEqual(http.request.call_args.args[0], "GET")
+        config.write_text("[memory]\nnamed_conversations = false\n")
+        with patch("sys.argv", args + ["--resume-chat", "draft", "next"]), redirect_stderr(StringIO()):
+            self.assertEqual(send_main(), 1)
 
     def test_encrypted_snapshots_are_randomized_and_bound_to_the_route_and_id(self):
         self.assertTrue(shared_defaults()["memory"]["encryption"])
@@ -248,7 +399,11 @@ class ConversationTests(unittest.TestCase):
     def test_reject_invalid_metadata_and_unsafe_session_path(self):
         params = {"message": {"messageId": "1", "role": "ROLE_USER", "parts": [{"text": "test"}]}}
         for port, item in ((None, {"id": self.identifier}), (8766, {"id": "../chat"}),
-                           (8766, {"id": self.identifier, "new": "false"})):
+                           (8766, {"id": self.identifier, "new": "false"}),
+                           (8766, {"id": self.identifier, "archive": "../bad"}),
+                           (8766, {"id": self.identifier, "resume": None}),
+                           (8766, {"id": self.identifier, "archive": "a", "resume": "b"}),
+                           (8766, {"id": self.identifier, "resume": "a", "new": True})):
             with self.assertRaisesRegex(RpcError, "chat metadata"):
                 dispatch("SendMessage", dict(params, metadata={CHAT: item}), self.fail, chat_port=port)
         self.turn("first", plan(answer="reply").text)
@@ -1441,6 +1596,11 @@ opa_port = 9101
 max_https_response_kib = 77
 [memory]
 encryption = true
+inactivity_timeout_seconds = 15
+max_age_seconds = 0
+max_exchanges = 5
+detect_topic_changes = true
+named_conversations = false
 [orchestrator]
 port = 9102
 persistent_memory = true
@@ -1464,6 +1624,8 @@ port = 9103
                 serve.call_args.args[1]("test")
                 options = run.call_args.kwargs
                 self.assertEqual(serve.call_args.args[0], 9102)
+                self.assertEqual(options["memory_settings"]["max_exchanges"], 5)
+                self.assertIs(options["memory_settings"]["detect_topic_changes"], True)
                 self.assertEqual(options["policy_port"], 9101)
                 self.assertEqual(options["max_https_response_kib"], 77)
                 self.assertEqual(options["worker_timeout_seconds"], 240)

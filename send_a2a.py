@@ -9,7 +9,7 @@ import sys
 from unicodedata import category
 
 from a2a_client import A2AClientError, client_chat, listener_options, reply_text, send_message, stream_message
-from a2a_server import MAX_BODY
+from a2a_server import CHAT_NAME, MAX_BODY
 from makita_config import add_config_argument, load_config
 from orchestrator import request_timeout
 
@@ -56,7 +56,11 @@ def main() -> int:
     memory = parser.add_mutually_exclusive_group()
     memory.add_argument("--no-memory", action="store_true", help="Skip reading and saving this conversation")
     memory.add_argument("--new-chat", action="store_true",
-                        help="Replace this mode's saved conversation after a successful reply")
+                        help="Start without prior context and replace this mode's active chat after success")
+    memory.add_argument("--archive-chat", metavar="NAME",
+                        help="Save a named copy of the active chat without sending a prompt")
+    memory.add_argument("--resume-chat", metavar="NAME",
+                        help="Continue a named archive with a prompt and make the result active after success")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--local", dest="cloud", action="store_false",
                       help="Run planning, workers and synthesis locally. Use this for private messages.")
@@ -66,21 +70,35 @@ def main() -> int:
     mode.add_argument("--public-planning", dest="cloud", action="store_true", help=argparse.SUPPRESS)
     parser.set_defaults(cloud=None)
     args = parser.parse_args()
-    if args.text is None and sys.stdin.isatty():
-        parser.error("Provide text or pipe it into this command.")
-    prompt = sys.stdin.read(MAX_BODY + 1) if args.text in (None, "-") else args.text
-    if not prompt.strip():
-        parser.error("Provide a non-empty message.")
-    settings = load_config(parser, args)["orchestrator"]
+    name = args.archive_chat if args.archive_chat is not None else args.resume_chat
+    if name is not None and not CHAT_NAME.fullmatch(name):
+        parser.error("Use 1-64 ASCII letters, digits, underscores or hyphens, starting with a letter or digit.")
+    if args.archive_chat:
+        if args.text is not None:
+            parser.error("--archive-chat takes a name only. Omit the message.")
+        # A2A requires a nonempty text part. The orchestrator handles the metadata before inference.
+        prompt = "Archive the active conversation."
+    else:
+        if args.text is None and sys.stdin.isatty():
+            parser.error("Provide text or pipe it into this command.")
+        prompt = sys.stdin.read(MAX_BODY + 1) if args.text in (None, "-") else args.text
+        if not prompt.strip():
+            parser.error("Provide a non-empty message.")
+    config = load_config(parser, args)
+    settings = config["orchestrator"]
     port = settings["port"] if args.port is None else args.port
     timeout = request_timeout(settings["worker_timeout_seconds"])
 
     try:
-        cloud, supports_chat = listener_options(port, public_planning=args.cloud)
+        if name and not config["memory"]["named_conversations"]:
+            raise A2AClientError("Named conversations are disabled on this client.")
+        cloud, supports_chat = listener_options(port, public_planning=args.cloud, require_named=name is not None)
         use_memory = settings["persistent_memory"] and supports_chat and not args.no_memory
-        if args.new_chat and not use_memory:
-            raise A2AClientError("--new-chat requires persistent memory enabled on both the client and listener.")
+        if (args.new_chat or name) and not use_memory:
+            raise A2AClientError("This option requires persistent memory enabled on both the client and listener.")
         chat = client_chat(port, cloud, args.new_chat) if use_memory else None
+        if name:
+            chat["archive" if args.archive_chat else "resume"] = name
         if args.json or args.no_progress:
             reply = send_message(port, prompt, timeout, public_planning=cloud, chat=chat)
             if args.json:

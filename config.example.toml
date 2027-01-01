@@ -11,6 +11,11 @@
 
 [memory]
 # encryption = false  # Save chats in plaintext. Encryption defaults to true.
+# inactivity_timeout_seconds = 1800  # Start fresh after 30 idle minutes. Default 0 disables.
+# max_age_seconds = 86400  # Start fresh after one day even if active. Default 0 disables.
+# max_exchanges = 20  # Start fresh on the 21st prompt. Default 0 disables.
+# detect_topic_changes = true  # Compare consecutive prompts locally. Defaults to false.
+# named_conversations = false  # Disable --archive-chat and --resume-chat. Defaults to true.
 
 [orchestrator]
 # port = 8766

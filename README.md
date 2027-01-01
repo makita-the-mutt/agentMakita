@@ -13,7 +13,7 @@
 | [GeoIP and search filtering](#geoip-and-search-filtering) | The broker stops a lookup if any destination IP has an unknown or blocked country. It blocks searches that name blocked country domains before contacting Brave Search and filters returned links and snippets. The default blocklist covers China, Iran, North Korea, Russia, Turkey, and Ukraine. |
 | [Cloud and local inference](#cloud-and-local-inference) | One mode covers planning, worker inference, and synthesis. The text client defaults to `--cloud` for the orchestrator. Send only public prompts to hosted Codex. Use `--local` for private prompts to keep inference in LM Studio. The broker and OPA run locally in both modes. |
 | [Memory encryption](#memory-encryption) | **AES-256-GCM encryption is on by default** for local and cloud conversations saved on disk. The restart script asks before creating a dedicated key and reuses it on later starts. The orchestrator rejects snapshots that fail authentication. |
-| [Conversation history](#conversation-history) | By default, the text client resumes one conversation per mode and orchestrator port. Set `persistent_memory = false` to disable it. Cloud turns can send previous public context to hosted Codex. Local history stays separate. Use `--no-memory` for an isolated turn. |
+| [Conversation history](#conversation-history) | The client resumes one active chat per user, mode and port by default. **`--new-chat` starts fresh** and `--no-memory` isolates one turn. [Automatic resets](#automatic-conversation-resets) are off by default. [Named archives](#archive-and-resume-a-conversation) are optional. Cloud turns can send previous public context to hosted Codex. Local history stays separate. |
 | [Git privacy checks](#git-privacy-checks) | During development, offline checks limit which files can be committed and scan for sensitive content in files, commit messages, identities and branch names. Local review covers what automated rules can miss. |
 
 **Local inference still allows public lookups.** [General web search](#general-web-search) is enabled in the bundled policy and requires a separate Brave Search API key. Brave receives public search terms even in local mode. Keep sensitive data out of URLs and search terms in both modes. [Disable general web search](#disable-general-web-search) to limit lookups to specific providers.
@@ -51,6 +51,9 @@
     - [Restart individual listeners](#restart-individual-listeners)
 - [A2A client and standalone agent](#a2a-client-and-standalone-agent)
   - [Persistent conversations](#persistent-conversations)
+    - [Automatic conversation resets](#automatic-conversation-resets)
+    - [Archive and resume a conversation](#archive-and-resume-a-conversation)
+    - [Storage and A2A metadata](#storage-and-a2a-metadata)
 - [Run a one-off task](#run-a-one-off-task)
   - [Device location](#device-location)
 - [Permissions and sensitive data](#permissions-and-sensitive-data)
@@ -158,8 +161,9 @@ config:
 flowchart TD
     client["Discover the A2A Agent Card"] --> route{"Mode available?"}
     route -->|No| refuse["Stop before sending the prompt"]
-    route -->|Yes| load["Send prompt and optional chat ID<br/>Load saved context if enabled"]
-    load --> plan["Read the OPA catalog if lookups are enabled<br/>Plan within the configured limits"]
+    route -->|Yes| load["Check chat options and select saved context<br/>when memory is enabled"]
+    load -->|Archive only| archive["Save a named copy locally<br/>Return without model calls"]
+    load -->|Prompt| plan["Read the OPA catalog if lookups are enabled<br/>Plan within the configured limits"]
     plan --> choice{"Planner output?"}
     choice -->|Direct answer| finish
     choice -->|Tasks| check["Validate tasks and note gaps<br/>Allow one revision"]
@@ -405,16 +409,22 @@ sequenceDiagram
     participant M as Selected models
     participant B as Local broker and OPA
     C->>O: Discover the Agent Card<br/>before sending prompt
-    O-->>C: Modes and memory support
-    alt Cloud requested but unavailable
-        C->>C: Keep prompt local
-    else Supported mode
+    O-->>C: Modes, memory and named chat support
+    alt Requested mode or named action unavailable
+        C->>C: Stop before sending the request
+    else Archive requested
+        C->>O: Archive name and chat ID for this mode
+        O->>O: Save a local copy without inference
+        O-->>C: Confirmation or error
+    else Supported prompt
         alt Cloud by default
             C->>O: Public prompt<br/>with cloud marker
             O->>O: Check cloud access<br/>and API key
+            O->>O: Select allowed cloud history
             O->>M: Hosted Codex receives public context,<br/>limits and capability names
         else Explicit local mode
             C->>O: Prompt without<br/>cloud marker
+            O->>O: Select allowed local history
             O->>M: LM Studio receives local context, limits,<br/>capability names and source guidance
         end
         M-->>O: Direct answer or plan
@@ -470,10 +480,11 @@ flowchart TD
     migrate -->|Complete| read
     legacy -->|No| read["Authenticate the saved snapshot<br/>for this mode, port and chat ID"]
     read -->|Invalid, even on reset| reject["Reject the turn and preserve the saved chat"]
-    read -->|Valid or first turn| turn["Run in a private temporary Codex home"]
+    read -->|Archive active chat| seal
+    read -->|Valid active chat, archive or first turn| turn["Run in a private temporary Codex home"]
     turn -->|Successful answer| seal["Encrypt with a fresh nonce<br/>Reread the key and verify"]
     seal -->|Verification failed| reject
-    seal -->|Verified| save["Atomically replace the encrypted snapshot<br/>Reuse the key on future starts"]
+    seal -->|Verified| save["Atomically replace the active snapshot<br/>or create a separate named archive"]
 
     classDef deny fill:#ffefed,stroke:#b74236,color:#76231a
     class stop,reject deny
@@ -483,7 +494,7 @@ Back up the key separately from the chats. Anyone with both can read saved data.
 
 ### Conversation history
 
-By default, the text client keeps one active chat per user, inference mode and orchestrator port across terminals and restarts. Earlier messages provide context only. The orchestrator checks current policy again for each request.
+By default, the text client keeps one active chat per user, inference mode and orchestrator port across terminals and restarts. **Use `--new-chat "prompt"` to start over.** Without a reset, the same thread continues even after a long pause or a change of subject. The orchestrator selects a snapshot by ID. It never searches all saved chats for a similar question. Earlier messages provide context only. The orchestrator checks current policy again for each request.
 
 ```mermaid
 ---
@@ -496,18 +507,24 @@ config:
 ---
 flowchart TD
     start("Both sides enable memory<br/>and this turn allows it?")
-    start -->|No or --no-memory| once["Run without reading or saving chat history"]
+    start -->|No or --no-memory| once["Run statelessly or reject<br/>options that require memory"]
     start -->|Yes| id["Read or create a chat ID by<br/>mode and port for A2A metadata"]
     id --> load("Check the selected snapshot")
     load -->|Unreadable or invalid| stop["Report failure and preserve the previous chat"]
+    load -->|--archive-chat| copy["Save a named copy locally<br/>Keep the active chat unchanged"]
+    load -->|--resume-chat| named("Named snapshot available?")
+    named -->|No| stop
+    named -->|Yes| resume
     load -->|First turn or --new-chat| fresh["Start with the current prompt only"]
-    load -->|Resume| resume["Resume the exact planner thread<br/>Include the last exchange"]
+    load -->|Ordinary follow-up| reset("Idle, age or exchange limit reached<br/>or topic change detected?")
+    reset -->|Yes| fresh
+    reset -->|No| resume["Resume the exact planner thread<br/>Include the last exchange"]
     resume --> local("Local plan proposes a public lookup?")
     local -->|Yes| replan["Replan locally from the<br/>current prompt alone"] --> work
     local -->|No| work
     fresh --> work["Answer directly or delegate<br/>to fresh workers and synthesize"]
     work -->|Turn fails| stop
-    work -->|Answer ready| save["Save planner thread and exchange<br/>Encrypt by default"]
+    work -->|Answer ready| save["Save active thread, exchange,<br/>timestamps and count<br/>Encrypt by default"]
     save --> next["Reuse this ID on the next turn<br/>in the same mode and port"]
 
     classDef deny fill:#ffefed,stroke:#b74236,color:#76231a
@@ -678,7 +695,7 @@ Use the tables below in your personal file. The `[cloud]` and `[local]` model ta
 | Table | Settings |
 | --- | --- |
 | `[a2a]` | `opa_port` sets the loopback OPA port for all agentMakita entry points. The default is `8181`. [`max_https_response_kib`](#set-the-https-response-limit) defaults to `1024`. |
-| `[memory]` | [`encryption`](#persistent-conversations) defaults to `true` for local and cloud chat snapshots. |
+| `[memory]` | `encryption` and [`named_conversations`](#archive-and-resume-a-conversation) default to `true`. [Automatic resets](#automatic-conversation-resets) use `inactivity_timeout_seconds`, `max_age_seconds`, `max_exchanges` and `detect_topic_changes`. |
 | `[orchestrator]` | `port` defaults to `8766`. See [worker identity limits](#short-lived-worker-identities) for `min_workers`, `max_workers`, `max_lookup_capabilities`, `max_lookup_attempts` and `worker_timeout_seconds`. [`persistent_memory`](#persistent-conversations) defaults to `true`. Use `synthesizer` for local synthesis and `cloud_synthesizer` for hosted synthesis. |
 | `[orchestrator.planner]` | Set `mode = "cloud"` with `model` to choose a hosted planner. A local-mode or legacy model-only table configures a local-only listener. |
 | `[workers.defaults]` | `model` selects the default local worker model. `cloud_model` selects the default hosted worker model. |
@@ -957,7 +974,9 @@ To run the standalone agent, start `python3 -B a2a_server.py` and send a prompt 
 
 ### Persistent conversations
 
-`send_a2a.py` resumes the last successful conversation by default on an updated orchestrator. Each user has one active CLI chat per port and mode, shared across terminals and listener restarts. **Repeat `--local` on every private prompt.** Omitting it selects the separate cloud conversation on the orchestrator.
+**Start a new conversation with `python3 -B send_a2a.py --local --new-chat "Your first prompt"`.** The next plain `--local` call continues that conversation. **Repeat `--local` on every private prompt.** Omitting it selects the separate cloud conversation on the orchestrator.
+
+On the first memory-enabled call, `send_a2a.py` saves a random ID in `~/.local/state/agentmakita/chats/local-PORT/client` or `cloud-PORT/client`. Each subsequent call reads the same ID and sends it in A2A metadata. All terminals for that OS user share the active chat for that mode and port, even across restarts. The orchestrator opens the matching snapshot directly. It does not compare the prompt with other saved chats.
 
 To disable memory for both modes, set the following in the existing `[orchestrator]` table of `~/.config/agentmakita/config.toml` and [restart the orchestrator](#restart-individual-listeners).
 
@@ -978,10 +997,52 @@ python3 -B send_a2a.py --local "Translate the invitation into Spanish."
 ```
 
 - `--no-memory` skips both reading and saving the chat. This also works with `--json` and `--no-progress`.
-- `--new-chat` starts without prior context and replaces the saved conversation once an answer is ready. If planning or synthesis fails, the previous conversation survives.
+- **`--new-chat`** keeps the client ID, starts a fresh planner thread without prior context and resets the counters. It replaces the active snapshot only after a successful reply. If planning or synthesis fails, the previous conversation survives. [Archive it first](#archive-and-resume-a-conversation) if you want to come back to it.
 - A local plan that proposes public lookups from saved context triggers a fresh plan using the current prompt alone. Repeat any public lookup terms needed for the follow-up. The local synthesizer can still use the previous exchange.
 
 The planner uses `codex exec resume` with the exact saved thread ID in a temporary Codex home. The orchestrator also supplies the last prompt and final answer to the planner and synthesizer so follow-ups can refer to an answer assembled from worker results. Workers get their assignments and run in fresh sessions. Automatic [Codex Memories](https://developers.openai.com/codex/memories/) stay disabled. Older turns can be compacted as context fills up.
+
+#### Automatic conversation resets
+
+All automatic resets are off by default. To enable them, edit the existing `[memory]` table in `~/.config/agentmakita/config.toml` and [restart the orchestrator](#restart-individual-listeners). The running orchestrator applies its settings to both modes. Passing `--config` only to the client cannot change the listener's limits.
+
+```toml
+[memory]
+inactivity_timeout_seconds = 1800
+max_age_seconds = 86400
+max_exchanges = 20
+detect_topic_changes = true
+named_conversations = true
+```
+
+| Setting | Default | What the example does |
+| --- | --- | --- |
+| `inactivity_timeout_seconds` | `0` | Start fresh after 30 minutes since the last successful reply. |
+| `max_age_seconds` | `0` | Start fresh 24 hours after the first successful reply, even if the chat stayed active. |
+| `max_exchanges` | `0` | Keep 20 successful prompt and reply pairs together. Prompt 21 starts a new chat. |
+| `detect_topic_changes` | `false` | Start fresh when the local word comparison detects an unrelated prompt. |
+| `named_conversations` | `true` | Allow manual archive and resume commands. Set to `false` on either side to disable them for the CLI. |
+
+The three numeric limits accept nonnegative integers. Zero disables that limit. Before resuming an ordinary turn, the orchestrator checks the limits in table order. **Any one match starts a new thread.** Equality counts. Streaming progress reports the reason. No background timer deletes chats. The old snapshot remains until the new reply succeeds. Failed requests, `--no-memory` and archiving leave the count and timers unchanged. For older snapshots without counters, the orchestrator counts one exchange and uses the file modification time for both timestamps.
+
+Topic detection compares only the previous and current user prompts locally, without an extra model call. It ignores case, short words and common English words. Both prompts must have at least two distinct keywords and no shared keyword. Follow-up cues such as “that”, “it” or “continue” keep the thread. This heuristic can split related prompts with different vocabulary or miss a topic change. Use `--new-chat` for an explicit boundary.
+
+#### Archive and resume a conversation
+
+```bash
+python3 -B send_a2a.py --local --new-chat "Draft an invitation to a picnic."
+python3 -B send_a2a.py --local --archive-chat picnic
+python3 -B send_a2a.py --local --new-chat "Explain lunar eclipses."
+python3 -B send_a2a.py --local --resume-chat picnic "Add a rain date to the invitation."
+python3 -B send_a2a.py --local "Shorten it to one sentence."
+```
+
+- `--archive-chat NAME` saves a separate copy of the last successful chat without a prompt or model call. The active chat stays in place. An empty chat or a duplicate name returns an error.
+- `--resume-chat NAME "prompt"` explicitly resumes the archived thread, skipping automatic resets for that turn. On success the result becomes active with one exchange and fresh timers. The archive stays at its original point, so you can resume it again. Archive your current work under another name first if you want to keep both.
+- Names are case-sensitive and scoped to the client ID, mode and port. Use 1–64 ASCII letters, digits, hyphens or underscores, starting with a letter or digit. Keep the `client` file and remember the names. A missing archive returns an error.
+- Use one of `--new-chat`, `--no-memory`, `--archive-chat` or `--resume-chat` per call. Both sides must enable persistent memory and named conversations for archive and resume. Disabling either setting leaves saved files in place.
+
+#### Storage and A2A metadata
 
 **Encryption is on by default.** During the first `./restart_makita.sh` or `./restart_makita.sh --local`, enter `y` or `yes` to create a random 256-bit key at `~/.local/share/agentmakita/memory/encryption.key`. Later starts reuse it. Keep a secure backup separate from the snapshots. This key is independent of the worker signing PEM. If encrypted chats exist and the key is missing, startup stops so you can restore the original. A replacement cannot recover the chats.
 
@@ -1001,6 +1062,8 @@ This uses separate plaintext snapshots and leaves encrypted files untouched. Re-
 **What remains visible.** Processes with access to the key and snapshots can read saved conversations. The planner uses a private temporary directory for decrypted data, preferring `/dev/shm` on Linux. Cloud turns still send resumed public context to hosted Codex. Keep chat IDs, snapshots and keys private and out of Git. Snapshots grow with use. A changed Codex session format may require `--new-chat` or `--no-memory`.
 
 When memory is enabled, the Agent Card advertises `urn:agentmakita:chat`. Custom clients can set that key in `params.metadata` to `{"id": "<32 lowercase hex characters>", "new": false}`. Generate a random ID per conversation and keep it private. Anyone who can reach the listener and knows the ID can resume that conversation. Omitting the key keeps the request stateless. Standalone listeners, one-off commands and older orchestrators remain stateless. [Restart the orchestrator](#restart-individual-listeners) after upgrading to enable memory.
+
+Set `"new": true` for the same behavior as `--new-chat`. When the chat extension advertises `params.namedConversations = true`, you can instead add `"archive": "picnic"` or `"resume": "picnic"` to the chat object with `"new": false`. Archive requests still require a nonempty A2A text part, which the orchestrator ignores. The name travels in loopback metadata and selects a separate snapshot ID derived from the active ID and name. Archives use the same encryption and permission settings as active chats.
 
 ## Run a one-off task
 

@@ -17,9 +17,9 @@ import subprocess
 import sys
 import tempfile
 from threading import Lock
-from time import monotonic
+from time import monotonic, time_ns
 from typing import BinaryIO
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -44,6 +44,7 @@ DIAGNOSTIC_PART = "makita.diagnostics"
 PUBLIC_PLANNING = "urn:agentmakita:public-planning"
 CHAT = "urn:agentmakita:chat"
 CHAT_ID = re.compile(r"[a-f0-9]{32}")
+CHAT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 
 def chat_root() -> Path:
@@ -235,12 +236,35 @@ class RpcError(Exception):
         self.code = code
 
 
+def topic_changed(previous: str, current: str) -> bool:
+    """Conservative local word overlap check. Keep short or referential follow-ups."""
+    followups = set("it its this that these those they them their same above previous also more continue instead".split())
+    common = set("the and for from with into are was can could would should you your how what when why where "
+                 "who does about please tell give show explain describe write make help want need".split())
+
+    def words(prompt: str) -> set[str]:
+        return set(re.findall(r"[^\W_]+", prompt.casefold()))
+
+    def keywords(tokens: set[str]) -> set[str]:
+        return {word for word in tokens - common - followups if len(word) >= 3}
+
+    tokens = words(current)
+    if tokens & followups:
+        return False
+    before, after = keywords(words(previous)), keywords(tokens)
+    return len(before) >= 2 and len(after) >= 2 and before.isdisjoint(after)
+
+
 class PlannerChat:
     """Restore only a committed Codex session into each disposable planner home."""
 
-    def __init__(self, port: int, cloud: bool, identifier: str, new: bool, *, encryption: bool = True):
+    def __init__(self, port: int, cloud: bool, identifier: str, new: bool, *, encryption: bool = True,
+                 archive: str | None = None):
         if not CHAT_ID.fullmatch(identifier):
             raise RpcError(-32602, "Invalid chat identifier.")
+        if archive is not None:
+            # A stable ID keeps names out of paths and preserves the snapshot migration format.
+            identifier = uuid5(UUID(hex=identifier), archive).hex
         self.cloud = cloud
         self.previous = {}
         self.pending = None
@@ -262,20 +286,72 @@ class PlannerChat:
             if self.cipher:
                 # Even a reset must not overwrite a snapshot with a wrong key.
                 data = unseal(self.cipher, self.path, data)
-            if not new:
-                self.previous = self.parse(data)
+            if new:
+                # A reset can replace an incompatible session, but never a named archive.
+                try:
+                    saved = json.loads(data)
+                except (ValueError, RecursionError):
+                    return
+                if isinstance(saved, dict) and saved.get("archived"):
+                    raise RpcError(-32602, "A named archive cannot be used as an active chat.")
+                return
+            state = self.parse(data)
+            if state.get("archived", False) != (archive is not None):
+                raise RpcError(-32602, "This chat ID cannot be used for the requested operation.")
+            if "exchanges" not in state:
+                # Pre-limit snapshots have no reliable start date or turn count.
+                modified = self.path.stat().st_mtime_ns
+                state.update(created_ns=modified, last_activity_ns=modified, exchanges=1)
+            self.previous = state
         except (InvalidTag, OSError, ValueError, TypeError, KeyError, RecursionError):
             raise RpcError(-32603, "Cannot read this conversation. Check the snapshot and key or use --no-memory.") from None
 
     @staticmethod
     def parse(data: bytes) -> dict:
         state = json.loads(data)
+        if not isinstance(state, dict) or type(state.get("archived", False)) is not bool:
+            raise ValueError
         if not all(isinstance(state[k], str) and state[k] for k in
                    ("thread", "file", "rollout", "prompt", "answer")):
             raise ValueError
         if str(UUID(state["thread"])) != state["thread"] or not PlannerChat.valid_file(state["file"], state["thread"]):
             raise ValueError
+        fields = ("created_ns", "last_activity_ns", "exchanges")
+        if any(key in state for key in fields):
+            if any(type(state.get(key)) is not int or state[key] < 0 for key in fields) or not state["exchanges"]:
+                raise ValueError
         return state
+
+    def reset_reason(self, prompt: str, settings: dict) -> str | None:
+        if not self.previous:
+            return None
+        now = time_ns()
+        for key, field, reason in (
+            ("inactivity_timeout_seconds", "last_activity_ns", "inactivity timeout"),
+            ("max_age_seconds", "created_ns", "maximum conversation age"),
+        ):
+            limit = settings.get(key, 0)
+            if limit and now - self.previous[field] >= limit * 1_000_000_000:
+                return reason
+        limit = settings.get("max_exchanges", 0)
+        if limit and self.previous["exchanges"] >= limit:
+            return "maximum exchanges"
+        if settings.get("detect_topic_changes") and topic_changed(self.previous["prompt"], prompt):
+            return "possible topic change"
+        return None
+
+    def archive_from(self, active: "PlannerChat") -> None:
+        if not active.previous:
+            raise RpcError(-32602, "There is no active conversation to archive.")
+        if self.previous or self.path.with_suffix(".enc").exists():
+            raise RpcError(-32602, "That archive already exists. Choose another name.")
+        self._save({**active.previous, "archived": True}, replace=False)
+
+    def resume_from(self, archive: "PlannerChat") -> None:
+        if not archive.previous:
+            raise RpcError(-32602, "No such archive for this conversation, mode and port.")
+        # Keep the archived thread intact. The first successful reply starts new counters.
+        self.previous = {k: archive.previous[k] for k in ("thread", "file", "rollout", "prompt", "answer")}
 
     @staticmethod
     def valid_file(name: str, thread: str) -> bool:
@@ -320,15 +396,21 @@ class PlannerChat:
     def commit(self, prompt: str, answer: str) -> None:
         if self.pending is None:
             raise RpcError(-32603, "No Codex session to save.")
+        now = time_ns()
+        self._save({**self.pending, "prompt": prompt, "answer": answer,
+                    "created_ns": self.previous.get("created_ns", now), "last_activity_ns": now,
+                    "exchanges": self.previous.get("exchanges", 0) + 1}, replace=True)
+
+    def _save(self, state: dict, *, replace: bool) -> None:
         try:
-            data = json.dumps({**self.pending, "prompt": prompt, "answer": answer}, ensure_ascii=False).encode()
+            data = json.dumps(state, ensure_ascii=False).encode()
             if self.cipher:
                 encrypted = seal(self.cipher, self.path, data)
                 # Refuse to commit if the key changed or disappeared during inference.
                 if unseal(memory_cipher(), self.path, encrypted) != data:
                     raise ValueError
                 data = encrypted
-            write_private(self.path, data, replace=True)
+            write_private(self.path, data, replace=replace)
         except (InvalidTag, OSError, ValueError, OverflowError):
             raise RpcError(-32603, "Could not save this conversation. Check memory storage and key.") from None
 
@@ -864,6 +946,13 @@ def planning_options(params: dict, enabled: bool, chat_port: int | None = None) 
                 or not CHAT_ID.fullmatch(item["id"]) or not isinstance(item.get("new", False), bool)):
             raise RpcError(-32602, "Invalid or unsupported chat metadata.")
         options["chat"] = (chat_port, item["id"], item.get("new", False))
+        for action in ("archive", "resume"):
+            if action in item:
+                name = item[action]
+                if (item.get("new") or "named_chat" in options or not isinstance(name, str)
+                        or not CHAT_NAME.fullmatch(name)):
+                    raise RpcError(-32602, "Invalid named chat metadata.")
+                options["named_chat"] = (action, name)
     return options
 
 

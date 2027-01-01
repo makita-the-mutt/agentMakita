@@ -21,7 +21,7 @@ def check_local_listener(port: int, *, public_planning: bool | None = False) -> 
     return listener_options(port, public_planning=public_planning)[0]
 
 
-def listener_options(port: int, *, public_planning: bool | None) -> tuple[bool, bool]:
+def listener_options(port: int, *, public_planning: bool | None, require_named: bool = False) -> tuple[bool, bool]:
     connection = HTTPConnection("127.0.0.1", port, timeout=5)
     try:
         connection.request("GET", CARD_PATH)
@@ -38,7 +38,10 @@ def listener_options(port: int, *, public_planning: bool | None) -> tuple[bool, 
         if public_planning and not any(extension.get("uri") == PUBLIC_PLANNING for extension in extensions):
             raise A2AClientError("Cloud planning is unavailable on this listener. "
                                  "Use --local or select a cloud-capable orchestrator.")
-        return public_planning, any(extension.get("uri") == CHAT for extension in extensions)
+        chat = next((extension for extension in extensions if extension.get("uri") == CHAT), None)
+        if require_named and (not chat or chat.get("params", {}).get("namedConversations") is not True):
+            raise A2AClientError("This listener does not support named conversations or has disabled them.")
+        return public_planning, chat is not None
     except (OSError, HTTPException, ValueError, KeyError, TypeError, AttributeError, RecursionError) as error:
         raise A2AClientError(f"Could not check the listener's cloud routes ({error}).") from error
     finally:
