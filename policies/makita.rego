@@ -156,11 +156,20 @@ query_allowed(source) if {
     source.host == "*"
 }
 
+# Bind each catalog template and its enforcement pattern to the same bounded integer.
+with_count(source, value) := value if {
+    not "result_limit" in object.keys(source)
+} else := replace(value, "RESULT_COUNT", sprintf("%d", [count_value])) if {
+    counts := object.get(input, "result_counts", {})
+    count_value := object.get(counts, source.result_limit, 10)
+    count_value in numbers.range(1, 10)
+}
+
 # Permit the query fetch tool when the supplied query matches the source's configured pattern.
 query_allowed(source) if {
     input.tool == "fetch_public_url_with_query"
     input.resource.query != ""
-    regex.match(source.query_pattern, input.resource.query)
+    regex.match(with_count(source, source.query_pattern), input.resource.query)
 }
 
 known_country(country) if {
@@ -246,7 +255,7 @@ candidates[capability] contains [-weight, id, hint] if {
     some id, source in all_sources
     source_available(source)
     regex.is_valid(source.path_pattern)
-    regex.is_valid(object.get(source, "query_pattern", "^$"))
+    regex.is_valid(with_count(source, object.get(source, "query_pattern", "^$")))
     capability := source.capability
     is_string(capability)
     is_string(source.host)
@@ -260,5 +269,5 @@ candidates[capability] contains [-weight, id, hint] if {
     }
 }
 
-source_url_template(source) := sprintf("https://%s%s", [source.host, source.path_template]) if source.host != "*"
+source_url_template(source) := sprintf("https://%s%s", [source.host, with_count(source, source.path_template)]) if source.host != "*"
 source_url_template(source) := "{https_url}" if source.host == "*"

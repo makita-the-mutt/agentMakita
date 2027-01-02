@@ -6,8 +6,9 @@ from http.client import HTTPConnection, HTTPException
 import json
 from uuid import uuid4
 
+from makita_config import limit
 from a2a_server import (
-    CARD_PATH, CHAT, CHAT_ID, DIAGNOSTIC_PART, MAX_BODY, PUBLIC_PLANNING, RPC_PATH, VERSION,
+    CARD_PATH, CHAT, CHAT_ID, DIAGNOSTIC_PART, PUBLIC_PLANNING, RPC_PATH, VERSION,
     chat_directory, read_private, write_private,
 )
 
@@ -22,13 +23,13 @@ def check_local_listener(port: int, *, public_planning: bool | None = False) -> 
 
 
 def listener_options(port: int, *, public_planning: bool | None, require_named: bool = False) -> tuple[bool, bool]:
-    connection = HTTPConnection("127.0.0.1", port, timeout=5)
+    connection = HTTPConnection("127.0.0.1", port, timeout=limit("a2a", "agent_card_timeout_seconds"))
     try:
         connection.request("GET", CARD_PATH)
         response = connection.getresponse()
         if response.status != 200:
             raise A2AClientError(f"Could not read the Agent Card (HTTP {response.status}).")
-        card = json.loads(response.read(MAX_BODY + 1))
+        card = json.loads(response.read(64 * 1024 + 1))
         extensions = card["capabilities"].get("extensions", [])
         for extension in extensions:
             if extension.get("uri") == "urn:agentmakita:cloud-consent" and extension.get("required") is not False:
@@ -85,8 +86,9 @@ def request_message(port: int, prompt: str, timeout: float, method: str, *,
     if worker_token:
         headers["Authorization"] = f"Bearer {worker_token}"
     body = json.dumps(request, ensure_ascii=False).encode()
-    if len(body) > MAX_BODY:
-        raise A2AClientError("The A2A request exceeds 64 KiB. Shorten the message.")
+    request_kib = limit("a2a", "max_request_kib")
+    if len(body) > request_kib * 1024:
+        raise A2AClientError(f"The A2A request exceeds {request_kib} KiB. Shorten the message.")
 
     connection = HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:

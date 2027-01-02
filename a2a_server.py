@@ -27,24 +27,21 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from worker_identity import WorkerIdentity
 from git_privacy import RULES
 from makita_config import (
-    CODEX_KEY_ENV, MODEL_HELP, add_config_argument, add_opa_argument, configured_model, load_config,
+    configure_limits, limit, CODEX_KEY_ENV, MODEL_HELP, add_config_argument, add_opa_argument, configured_model, load_config,
     local_environment, local_model, opa_port, shared_defaults,
 )
 from opa_broker import (
-    ACTION_SECONDS, ActionError, ListingCheck, PolicySession, perform_action, source_catalog, with_policy_notice,
+    ActionError, ListingCheck, PolicySession, perform_action, source_catalog, with_policy_notice,
 )
 
 VERSION = "1.0"
 RPC_PATH = "/a2a"
 CARD_PATH = "/.well-known/agent-card.json"
-MAX_BODY = 65536
-INFERENCE_TIMEOUT = 180
 INFERENCE_LOCK = Lock()
 DIAGNOSTIC_PART = "makita.diagnostics"
 PUBLIC_PLANNING = "urn:agentmakita:public-planning"
 CHAT = "urn:agentmakita:chat"
 CHAT_ID = re.compile(r"[a-f0-9]{32}")
-CHAT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}")
 
 
 def chat_root() -> Path:
@@ -236,8 +233,17 @@ class RpcError(Exception):
         self.code = code
 
 
-def topic_changed(previous: str, current: str) -> bool:
+def valid_chat_name(name: str) -> bool:
+    return (len(name) <= limit("memory", "max_chat_name_length")
+            and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", name) is not None)
+
+
+def topic_changed(previous: str, current: str, settings: dict | None = None) -> bool:
     """Conservative local word overlap check. Keep short or referential follow-ups."""
+    settings = settings or {}
+    length = settings.get("topic_min_keyword_length", limit("memory", "topic_min_keyword_length"))
+    minimum = settings.get("topic_min_keywords", limit("memory", "topic_min_keywords"))
+    shared = settings.get("topic_max_shared_keywords", limit("memory", "topic_max_shared_keywords"))
     followups = set("it its this that these those they them their same above previous also more continue instead".split())
     common = set("the and for from with into are was can could would should you your how what when why where "
                  "who does about please tell give show explain describe write make help want need".split())
@@ -246,13 +252,13 @@ def topic_changed(previous: str, current: str) -> bool:
         return set(re.findall(r"[^\W_]+", prompt.casefold()))
 
     def keywords(tokens: set[str]) -> set[str]:
-        return {word for word in tokens - common - followups if len(word) >= 3}
+        return {word for word in tokens - common - followups if len(word) >= length}
 
     tokens = words(current)
     if tokens & followups:
         return False
     before, after = keywords(words(previous)), keywords(tokens)
-    return len(before) >= 2 and len(after) >= 2 and before.isdisjoint(after)
+    return min(len(before), len(after)) >= minimum and len(before & after) <= shared
 
 
 class PlannerChat:
@@ -336,7 +342,7 @@ class PlannerChat:
         limit = settings.get("max_exchanges", 0)
         if limit and self.previous["exchanges"] >= limit:
             return "maximum exchanges"
-        if settings.get("detect_topic_changes") and topic_changed(self.previous["prompt"], prompt):
+        if settings.get("detect_topic_changes") and topic_changed(self.previous["prompt"], prompt, settings):
             return "possible topic change"
         return None
 
@@ -489,7 +495,7 @@ class ModelUnavailableError(RpcError):
                 "synthesizer": "[orchestrator] cloud_synthesizer",
             }
         else:
-            check = "Load the model in LM Studio and check its ID at http://localhost:1234/v1/models."
+            check = f"Load the model in LM Studio and check its ID at http://localhost:{limit('infrastructure', 'lm_studio_port')}/v1/models."
             flag = {
                 "planner": "--synthesizer", "worker": "--worker or --worker-model",
                 "synthesizer": "--synthesizer", "standalone": "--model", "one_off": "--model",
@@ -644,6 +650,12 @@ def source_guidance(task: str, policy: PolicySession, infer: Callable[..., Infer
     )
 
 
+def inference_timeout(role: str) -> int:
+    if role == "worker":  # Direct calls without a signed identity.
+        return shared_defaults()["orchestrator"]["worker_timeout_seconds"]
+    return limit("inference", f"{role}_timeout_seconds")
+
+
 # Give inference the OPA source catalog and broker lookups within the role's budget.
 def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = None,
               policy: PolicySession | None, source_task: str | None = None,
@@ -658,11 +670,13 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
         lifetime = policy.identity.remaining()
         budget = lifetime if timeout is None else min(timeout, lifetime)
     else:
-        budget = INFERENCE_TIMEOUT if timeout is None else timeout
+        budget = inference_timeout(model_role or policy.role) if timeout is None else timeout
     deadline = monotonic() + budget
     infer = partial(_ask_codex, model=model, api_key=hosted_api_key, role=model_role or policy.role)
     name = "Cloud Codex" if hosted_api_key is not None else "Local Codex"
-    text_only = policy.role == "synthesizer" or (
+    lookup_limit = (policy.identity.max_lookup_attempts if policy.identity
+                    else limit("research", "standalone_max_lookup_attempts"))
+    text_only = policy.role == "synthesizer" or (policy.role == "standalone" and not lookup_limit) or (
         policy.role == "worker" and (not policy.identity or not policy.identity.caps)
     )
     guidance = "" if text_only else source_guidance(
@@ -699,7 +713,6 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
             "When using lookup results, report only what they support and cite their public sources. "
         )
     # Standalone and one-off calls have no delegated worker identity.
-    lookup_limit = policy.identity.max_lookup_attempts if policy.identity else 2
     if text_only:
         lookup_limit = 0
     try:
@@ -770,7 +783,7 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
             if not remaining:
                 raise RpcError(-32603, f"{name} exceeded the OPA lookup attempt limit of {lookup_limit}.")
             if url not in results:
-                if deadline - monotonic() <= ACTION_SECONDS:
+                if deadline - monotonic() <= limit("research", "lookup_timeout_seconds"):
                     raise RpcError(-32603, "The OPA inference deadline leaves too little time for another lookup.")
                 results[url], note = perform_action(url, policy, invocation_id, listing=listing)
                 diagnostics.append(note)
@@ -782,8 +795,10 @@ def ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = No
 
 # Run one isolated Codex invocation. Public requests use hosted planning, workers and synthesis.
 def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = None,
-               timeout: float = INFERENCE_TIMEOUT, local_only: bool = False,
+               timeout: float | None = None, local_only: bool = False,
                api_key: str | None = None, role: str = "planner", chat: PlannerChat | None = None) -> InferenceReply:
+    if timeout is None:
+        timeout = inference_timeout(role)
     if chat is not None and (role != "planner" or local_only or chat.cloud != (api_key is not None)):
         raise ValueError("Only the matching orchestrator planner can resume a chat.")
     if api_key is not None and (local_only or not model or schema is None):
@@ -815,10 +830,11 @@ def _ask_codex(prompt: str, schema: dict | None = None, *, model: str | None = N
             guidance = "Use only the supplied public inputs. Local files and system settings are unavailable."
         else:
             model = local_model(model)
+            port = limit("infrastructure", "lm_studio_port")
             provider = [
                 "-c", 'model_provider="lms_win"', "--model", model,
                 "-c", 'model_providers.lms_win.name="LM Studio"',
-                "-c", 'model_providers.lms_win.base_url="http://localhost:1234/v1"',
+                "-c", f'model_providers.lms_win.base_url="http://localhost:{port}/v1"',
                 "-c", 'model_providers.lms_win.wire_api="responses"',
             ]
         if local_only:
@@ -950,7 +966,7 @@ def planning_options(params: dict, enabled: bool, chat_port: int | None = None) 
             if action in item:
                 name = item[action]
                 if (item.get("new") or "named_chat" in options or not isinstance(name, str)
-                        or not CHAT_NAME.fullmatch(name)):
+                        or not valid_chat_name(name)):
                     raise RpcError(-32602, "Invalid named chat metadata.")
                 options["named_chat"] = (action, name)
     return options
@@ -996,7 +1012,9 @@ class A2AServer(ThreadingHTTPServer):
 
 
 class A2AHandler(BaseHTTPRequestHandler):
-    timeout = 10
+    def setup(self):
+        self.timeout = limit("a2a", "http_timeout_seconds")
+        super().setup()
 
     # Suppress the default HTTP request log to keep request details private.
     def log_message(self, format, *args):
@@ -1098,7 +1116,7 @@ class A2AHandler(BaseHTTPRequestHandler):
         request_id = None
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= MAX_BODY:
+            if not 0 < length <= limit("a2a", "max_request_kib") * 1024:
                 raise RpcError(-32600, "Invalid request size.")
             request = json.loads(self.rfile.read(length))
             if not isinstance(request, dict) or request.get("jsonrpc") != "2.0":
@@ -1164,6 +1182,7 @@ def main() -> None:
                          "(0700 directories, 0600 files).")
         return
     config = {} if args.no_config else load_config(parser, args)
+    configure_limits(config)
     standalone = config.get("standalone", {})
     if args.agent != "default" and args.agent not in standalone:
         parser.error(f"Unknown standalone agent {args.agent!r}.")
@@ -1181,6 +1200,7 @@ def main() -> None:
             with sys.stdin as pipe:
                 context = json.load(pipe)
             identity = WorkerIdentity.verify(context["token"], context["public_key"], str(args.worker_run_id))
+            configure_limits(context.get("limits", {}))
             max_https_response_kib = context.get("max_https_response_kib")
         except (OSError, KeyError, TypeError, ValueError, RecursionError):
             parser.error("Missing, invalid or expired worker identity.")

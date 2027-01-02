@@ -22,20 +22,18 @@ from cryptography.hazmat.primitives.asymmetric import ec
 
 from a2a_client import A2AClientError, reply_text, send_message
 from a2a_server import (
-    CHAT, INFERENCE_TIMEOUT, PUBLIC_PLANNING, InferenceReply, ModelUnavailableError, PlannerChat, RpcError, _ask_codex,
+    CHAT, PUBLIC_PLANNING, InferenceReply, ModelUnavailableError, PlannerChat, RpcError, _ask_codex,
     agent_card, ask_codex, contains_provider_credential, diagnostic_text,
     process_status, search_guidance, select_capabilities, serve, worker_startup_error,
 )
 from makita_config import (
     CODEX_KEY_ENV, MODEL_HELP, add_config_argument, add_opa_argument, configured_model,
-    load_config, local_environment, local_model, opa_port, shared_defaults,
+    child_limits, configure_limits, limit, load_config, local_environment, local_model, opa_port, shared_defaults,
 )
 from opa_broker import ActionError, PolicySession, source_catalog, with_policy_notice
 from worker_identity import SECOND, LookupLimits, issue_token, public_pem, signing_key
 
 AGENT_DIR = Path(__file__).resolve().parent
-STARTUP_TIMEOUT = 10
-STOP_TIMEOUT = 3
 PLAN_SCHEMA = {
     "type": "object",
     "properties": {
@@ -115,7 +113,10 @@ def stock_assignment(stock: dict, prompt: str, catalog: dict) -> dict:
 
 def request_timeout(worker_timeout_seconds: int) -> int:
     """Allow for planning, one parallel worker batch, synthesis and transport overhead."""
-    return 2 * INFERENCE_TIMEOUT + STARTUP_TIMEOUT + worker_timeout_seconds + STOP_TIMEOUT + 25
+    orchestrated = (limit("inference", "planner_timeout_seconds") + limit("inference", "synthesizer_timeout_seconds")
+                    + limit("orchestrator", "worker_startup_timeout_seconds") + worker_timeout_seconds
+                    + limit("orchestrator", "worker_stop_timeout_seconds"))
+    return max(orchestrated, limit("inference", "standalone_timeout_seconds")) + limit("a2a", "request_timeout_buffer_seconds")
 
 
 # Customize the standard Agent Card to advertise orchestration and streaming.
@@ -144,6 +145,8 @@ def orchestrator_card(port: int, *, public_planning: bool = False, persistent_me
 def worker_task(name: str, task: str, progress: Callable[[str], None], *, model: str,
                 policy: PolicySession, capabilities: list[str], api_key: str | None = None,
                 worker_timeout_seconds: int | None = None, lookup_limits: LookupLimits | None = None) -> dict:
+    startup_timeout = limit("orchestrator", "worker_startup_timeout_seconds")
+    stop_timeout = limit("orchestrator", "worker_stop_timeout_seconds")
     if worker_timeout_seconds is None:
         worker_timeout_seconds = shared_defaults()["orchestrator"]["worker_timeout_seconds"]
     try:
@@ -192,19 +195,19 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, model:
             try:
                 with process.stdin as pipe:
                     pipe.write(json.dumps({
-                        "token": worker_token, "public_key": public_pem(key),
+                        "limits": child_limits(), "token": worker_token, "public_key": public_pem(key),
                         "max_https_response_kib": policy.max_https_response_kib,
                     }).encode())
                 with selectors.DefaultSelector() as ready:
                     ready.register(process.stdout, selectors.EVENT_READ)
-                    if not ready.select(min(STARTUP_TIMEOUT, deadline - time.monotonic())):
+                    if not ready.select(min(startup_timeout, deadline - time.monotonic())):
                         if time.monotonic() >= deadline:
                             raise A2AClientError("Worker deadline expired during startup.")
-                        raise A2AClientError(f"Worker startup timed out after {STARTUP_TIMEOUT} seconds.")
+                        raise A2AClientError(f"Worker startup timed out after {startup_timeout} seconds.")
                     line = process.stdout.readline()
                     if not line:
                         try:
-                            code = process.wait(timeout=STOP_TIMEOUT)
+                            code = process.wait(timeout=stop_timeout)
                         except subprocess.TimeoutExpired:
                             raise A2AClientError("Worker closed its startup pipe without reporting a port.") from None
                         detail = worker_startup_error(stderr)
@@ -235,7 +238,7 @@ def worker_task(name: str, task: str, progress: Callable[[str], None], *, model:
                 except ProcessLookupError:
                     pass
                 try:
-                    process.wait(timeout=STOP_TIMEOUT)
+                    process.wait(timeout=stop_timeout)
                 except subprocess.TimeoutExpired:
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
@@ -364,7 +367,7 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
         policy_port = shared_defaults()["a2a"]["opa_port"]
     planner_policy = PolicySession(policy_port, run_id, "planner")
     diagnostics = []
-    deadline = time.monotonic() + INFERENCE_TIMEOUT
+    deadline = time.monotonic() + limit("inference", "planner_timeout_seconds")
     if not lookup_limits.attempts or not lookup_limits.capabilities:
         catalog = {}
         diagnostics.append("Planning: Worker lookups disabled by configuration.")
@@ -437,7 +440,8 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
     current = f"User request:\n{prompt}"
     planning_prompt = instructions + history + current
     planner_chat = conversation
-    for attempt in range(2):
+    max_revisions = limit("orchestrator", "max_plan_revisions")
+    for attempt in range(max_revisions + 1):
         remaining = deadline - time.monotonic()
         saved_plan = conversation.pending if conversation else None
         try:
@@ -467,7 +471,7 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
                 conversation.pending = saved_plan
             if isinstance(error, ModelUnavailableError):
                 diagnostics.append(str(error))
-            diagnostics.append("Planning: Revision failed. Using the supported parts of the first plan.")
+            diagnostics.append("Planning: Revision failed. Using the supported parts of the previous plan.")
             progress(diagnostics[-1])
             break
         if public_planning and contains_provider_credential(json.dumps([answer, tasks, stocks], ensure_ascii=False),
@@ -490,7 +494,7 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
                 reason = "Put each company or user-supplied ticker in stocks instead of tasks."
             if reason:
                 problems[number] = reason
-        if (not problems and not stale) or attempt or not catalog:
+        if (not problems and not stale) or attempt >= max_revisions or not catalog:
             break
         feedback = " ".join(f"Task {n}: {reason}" for n, reason in problems.items())
         if stale:
@@ -552,8 +556,9 @@ def orchestrate(prompt: str, *, model: str, workers: list[str], progress: Callab
                 public_result["error"] = "Worker could not complete this task."
             result = public_result
         answer = result.get("reply", "")
-        if len(answer) > 12_000:
-            result["reply"] = answer[:12_000] + "\n[Worker reply truncated for synthesis.]"
+        reply_limit = limit("orchestrator", "max_worker_reply_chars")
+        if len(answer) > reply_limit:
+            result["reply"] = answer[:reply_limit] + "\n[Worker reply truncated for synthesis.]"
         results.append(result)
     try:
         combined = ask_codex(
@@ -597,6 +602,7 @@ def main() -> None:
                         help="Override a local worker slot. Repeat for multiple slots.")
     args = parser.parse_args()
     config = load_config(parser, args)
+    configure_limits(config)
     settings = config["orchestrator"]
     port = settings["port"] if args.port is None else args.port
     max_workers = settings["max_workers"] if args.max_workers is None else args.max_workers

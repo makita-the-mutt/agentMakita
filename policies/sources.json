@@ -5,21 +5,23 @@
   "makita_blocked_destination_countries": ["CN", "IR", "KP", "RU", "TR", "UA"],
   "makita_sources": {
     "brave_search": {
+      "result_limit": "max_search_results",
       "enabled": true,
       "host": "api.search.brave.com",
       "path_pattern": "^/res/v1/web/search$",
-      "query_pattern": "^q=([a-zA-Z0-9._~,-]|%(22|27|[89A-Fa-f][0-9A-Fa-f]))([a-zA-Z0-9._~,+-]|%(20|22|27|2[BbCc]|3[Aa]|[89A-Fa-f][0-9A-Fa-f])){0,199}&result_filter=web&text_decorations=false&count=10$",
-      "path_template": "/res/v1/web/search?q={url_encoded_public_search_terms}&result_filter=web&text_decorations=false&count=10",
+      "query_pattern": "^q=([a-zA-Z0-9._~,-]|%(22|27|[89A-Fa-f][0-9A-Fa-f]))([a-zA-Z0-9._~,+-]|%(20|22|27|2[BbCc]|3[Aa]|[89A-Fa-f][0-9A-Fa-f])){0,199}&result_filter=web&text_decorations=false&count=RESULT_COUNT$",
+      "path_template": "/res/v1/web/search?q={url_encoded_public_search_terms}&result_filter=web&text_decorations=false&count=RESULT_COUNT",
       "roles": ["worker", "standalone"],
       "capability": "general_web_search",
       "weight": 100,
       "notes": "Search Brave with short public keywords only (up to 200 UTF-8 bytes). Use + or %20 for spaces. Keep all fixed parameters in order. The broker supplies authentication. Never include private context or credentials. Cite result URLs as search snippets. Links do not grant permission to fetch pages."
     },
     "yahoo_stock_symbol_lookup": {
+      "result_limit": "max_stock_candidates",
       "host": "query1.finance.yahoo.com",
       "path_pattern": "^/v1/finance/search$",
-      "query_pattern": "^q=([a-zA-Z0-9]|%[89A-Fa-f][0-9A-Fa-f])([a-zA-Z0-9.+-]|%(20|26|27|2C|[89A-Fa-f][0-9A-Fa-f])){0,79}&quotesCount=10&newsCount=0&listsCount=0$",
-      "path_template": "/v1/finance/search?q={public_company_or_symbol}&quotesCount=10&newsCount=0&listsCount=0",
+      "query_pattern": "^q=([a-zA-Z0-9]|%[89A-Fa-f][0-9A-Fa-f])([a-zA-Z0-9.+-]|%(20|26|27|2C|[89A-Fa-f][0-9A-Fa-f])){0,79}&quotesCount=RESULT_COUNT&newsCount=0&listsCount=0$",
+      "path_template": "/v1/finance/search?q={public_company_or_symbol}&quotesCount=RESULT_COUNT&newsCount=0&listsCount=0",
       "roles": ["worker", "standalone"],
       "capability": "stock_symbol_lookup",
       "weight": 100,
@@ -52,10 +54,11 @@
       "notes": "Use one uppercase CNBC ticker per request. Verify symbol and currencyCode. Report regular-session last and last_time, previous close or percentage change if available, and curmktstatus and realTime if supplied. Label ExtendedMktQuote separately and cite the fetched URL."
     },
     "open_meteo_geocoding": {
+      "result_limit": "max_geocoding_results",
       "host": "geocoding-api.open-meteo.com",
       "path_pattern": "^/v1/search$",
-      "query_pattern": "^name=([a-zA-Z0-9._~,+-]|%(20|27|28|29|2[CcDdEe]|[89A-Fa-f][0-9A-Fa-f])){2,180}&count=10&language=en$",
-      "path_template": "/v1/search?name={url_encoded_public_place}&count=10&language=en",
+      "query_pattern": "^name=([a-zA-Z0-9._~,+-]|%(20|27|28|29|2[CcDdEe]|[89A-Fa-f][0-9A-Fa-f])){2,180}&count=RESULT_COUNT&language=en$",
+      "path_template": "/v1/search?name={url_encoded_public_place}&count=RESULT_COUNT&language=en",
       "roles": ["worker", "standalone"],
       "capability": "place_geocoding",
       "weight": 100,

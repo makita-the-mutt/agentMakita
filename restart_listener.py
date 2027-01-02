@@ -11,6 +11,8 @@ import socket
 import subprocess
 import sys
 
+from makita_config import shared_defaults
+
 
 def listener_pid(port: int) -> int | None:
     # Match the bind performed by ThreadingHTTPServer, including SO_REUSEADDR.
@@ -63,7 +65,10 @@ def main() -> None:
     parser.add_argument("port", type=int)
     parser.add_argument("script", type=Path)
     parser.add_argument("--stop", metavar="EXPECTED_PROCESS")
+    parser.add_argument("--timeout", type=int, default=shared_defaults()["infrastructure"]["listener_shutdown_timeout_seconds"])
     args = parser.parse_args()
+    if not 1 <= args.timeout <= (2**31 - 1) // 1000:
+        parser.error("Invalid shutdown timeout")
     pid = listener_pid(args.port)
     if pid is None:
         return
@@ -78,8 +83,8 @@ def main() -> None:
         signal.pidfd_send_signal(fd, signal.SIGTERM)
         stopped = select.poll()
         stopped.register(fd, select.POLLIN)
-        if not stopped.poll(10000):
-            raise ValueError(f"PID {pid} did not exit within 10 seconds.")
+        if not stopped.poll(args.timeout * 1000):
+            raise ValueError(f"PID {pid} did not exit within {args.timeout} seconds.")
     finally:
         os.close(fd)
 

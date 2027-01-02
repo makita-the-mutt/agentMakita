@@ -9,8 +9,8 @@ import sys
 from unicodedata import category
 
 from a2a_client import A2AClientError, client_chat, listener_options, reply_text, send_message, stream_message
-from a2a_server import CHAT_NAME, MAX_BODY
-from makita_config import add_config_argument, load_config
+from a2a_server import valid_chat_name
+from makita_config import add_config_argument, configure_limits, limit, load_config
 from orchestrator import request_timeout
 
 
@@ -70,9 +70,12 @@ def main() -> int:
     mode.add_argument("--public-planning", dest="cloud", action="store_true", help=argparse.SUPPRESS)
     parser.set_defaults(cloud=None)
     args = parser.parse_args()
+    config = load_config(parser, args)
+    configure_limits(config)
     name = args.archive_chat if args.archive_chat is not None else args.resume_chat
-    if name is not None and not CHAT_NAME.fullmatch(name):
-        parser.error("Use 1-64 ASCII letters, digits, underscores or hyphens, starting with a letter or digit.")
+    if name is not None and not valid_chat_name(name):
+        parser.error(f"Use 1-{limit('memory', 'max_chat_name_length')} ASCII letters, digits, "
+                     "underscores or hyphens, starting with a letter or digit.")
     if args.archive_chat:
         if args.text is not None:
             parser.error("--archive-chat takes a name only. Omit the message.")
@@ -81,10 +84,9 @@ def main() -> int:
     else:
         if args.text is None and sys.stdin.isatty():
             parser.error("Provide text or pipe it into this command.")
-        prompt = sys.stdin.read(MAX_BODY + 1) if args.text in (None, "-") else args.text
+        prompt = sys.stdin.read(limit("a2a", "max_request_kib") * 1024 + 1) if args.text in (None, "-") else args.text
         if not prompt.strip():
             parser.error("Provide a non-empty message.")
-    config = load_config(parser, args)
     settings = config["orchestrator"]
     port = settings["port"] if args.port is None else args.port
     timeout = request_timeout(settings["worker_timeout_seconds"])

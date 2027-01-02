@@ -22,15 +22,18 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from worker_identity import SECOND, LookupLimits, WorkerIdentity, issue_token, public_pem
 from a2a_server import (
     CHAT, PUBLIC_PLANNING, InferenceReply, PlannerChat, RpcError, _ask_codex, ask_codex, dispatch, main as listener_main,
-    memory_key_path, prepare_memory, write_private,
+    memory_key_path, prepare_memory, topic_changed, valid_chat_name, write_private,
 )
-from makita_config import add_opa_argument, load_config, local_model, opa_port, shared_defaults, validate
+from makita_config import (
+    LIMIT_FIELDS, add_opa_argument, child_limits, configure_limits, load_config, local_model, opa_port,
+    shared_defaults, validate,
+)
 from opa_broker import (
     QUERY_DENIED, SEARCH_DENIED, SEARCH_LIMITED, ActionError, PolicyDenied, PolicySession, authorize, destination_countries,
     execute, fetch, perform_action, policy_query, public_address, resolve_public, resource, search_results, stock_symbols,
     with_policy_notice,
 )
-from orchestrator import PLAN_SCHEMA, main as orchestrator_main, orchestrate, orchestrator_card, worker_task
+from orchestrator import PLAN_SCHEMA, main as orchestrator_main, orchestrate, orchestrator_card, request_timeout, worker_task
 from run_agent import main as one_off_main
 from send_a2a import main as send_main
 
@@ -74,6 +77,109 @@ def search_body(*rows):
 
 def citation(url, title="Title", description="Snippet"):
     return {"url": url, "title": title, "description": description}
+
+
+class RuntimeLimitTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch("makita_config._runtime_limits", {}))
+
+    def test_validation_and_nested_deadlines(self):
+        for section, keys in LIMIT_FIELDS.items():
+            for key in keys:
+                with self.subTest(section=section, key=key), self.assertRaises(ValueError):
+                    validate({section: {key: True}})
+        for section, key, value in (
+            ("inference", "one_off_timeout_seconds", 0),
+            ("research", "max_geocoding_results", 11),
+            ("research", "lookup_timeout_seconds", 4),
+            ("infrastructure", "lm_studio_port", 65536),
+            ("infrastructure", "location_process_timeout_seconds", 30),
+            ("infrastructure", "service_poll_interval_seconds", 31),
+        ):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                configure_limits({section: {key: value}})
+
+    def test_configured_deadlines_and_child_settings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "settings.toml"
+            path.write_text(
+                "[inference]\nplanner_timeout_seconds = 27\nsynthesizer_timeout_seconds = 18\n"
+                "[orchestrator]\nworker_startup_timeout_seconds = 7\nworker_stop_timeout_seconds = 2\n"
+                "[a2a]\nrequest_timeout_buffer_seconds = 0\nmax_request_kib = 24\n"
+                "[research]\nopa_timeout_seconds = 1\n[infrastructure]\nlm_studio_port = 2345\n"
+            )
+            configure_limits(load_config(argparse.ArgumentParser(), argparse.Namespace(config=path)))
+        self.assertEqual(request_timeout(200), 254)
+        self.assertEqual(request_timeout(10), 180)
+        child = child_limits()
+        self.assertEqual(child["a2a"]["max_request_kib"], 24)
+        self.assertEqual(child["research"]["opa_timeout_seconds"], 1)
+        self.assertEqual(child["infrastructure"], {"lm_studio_port": 2345})
+        self.assertNotIn("inference", child)
+        self.assertTrue(all(type(v) is int for section in child.values() for v in section.values()))
+
+    def test_memory_thresholds(self):
+        configure_limits({"memory": {"topic_min_keyword_length": 2, "topic_min_keywords": 3,
+                                     "topic_max_shared_keywords": 1, "max_chat_name_length": 4}})
+        self.assertTrue(topic_changed("ai tools today", "ny weather today"))
+        self.assertFalse(topic_changed("ai tools today", "weather today"))
+        self.assertTrue(valid_chat_name("chat"))
+        self.assertFalse(valid_chat_name("chats"))
+        self.assertFalse(valid_chat_name("../a"))
+
+    @patch("a2a_server.source_guidance")
+    @patch("a2a_server._ask_codex", return_value=InferenceReply('{"answer":"done"}'))
+    def test_standalone_without_lookups(self, infer, guidance):
+        configure_limits({"research": {"standalone_max_lookup_attempts": 0},
+                          "inference": {"standalone_timeout_seconds": 43}})
+        ask_codex("Test", policy=PolicySession(8181, "run", "standalone"))
+        guidance.assert_not_called()
+        self.assertNotIn("fetch_url", infer.call_args.args[1]["properties"])
+        self.assertAlmostEqual(infer.call_args.kwargs["timeout"], 43, delta=1)
+
+    @patch("opa_broker.policy_query", return_value=[])
+    def test_search_limits(self, policy):
+        configure_limits({"research": {"max_search_results": 1, "max_search_title_chars": 2,
+                                       "max_search_snippet_chars": 3}})
+        row = citation("https://example.org/page")
+        self.assertEqual(json.loads(search_results(search_body(row, row), 8181))["search_results"],
+                         [{"title": "Ti", "snippet": "Sni", "url": row["url"]}])
+
+    @unittest.skipUnless(shutil.which("opa"), "requires OPA")
+    def test_policy_authorizes_advertised_counts(self):
+        counts = {"max_search_results": 3, "max_stock_candidates": 4, "max_geocoding_results": 5}
+        for original, field, count in ((SEARCH_URL, "count", 3), (SYMBOL_URL, "quotesCount", 4),
+                                       (GEOCODE_URL, "count", 5)):
+            replacement = f"{field}={count}"
+            for url in (original, original.replace(f"{field}=10", replacement)):
+                with self.subTest(url=url):
+                    payload = {"role": "standalone", "method": "GET", "tool": "fetch_public_url_with_query",
+                               "resource": resource(url), "expires_at_ns": time.time_ns() + 60 * SECOND,
+                               "result_counts": counts}
+                    result = subprocess.run(
+                        ["opa", "eval", "--data", "policies", "--stdin-input", "--format", "raw",
+                         "[data.makita.allow, data.makita.sources] with data.makita_allow_any_domain as false"],
+                        input=json.dumps(payload), text=True, capture_output=True, check=True,
+                        cwd=Path(__file__).resolve().parents[1],
+                    )
+                    allowed, catalog = json.loads(result.stdout)
+                    self.assertEqual(allowed, url != original)
+                    self.assertIn(replacement, json.dumps(catalog))
+
+    @patch("orchestrator.source_catalog", return_value={"nyc_subway_service_status": [{}]})
+    @patch("orchestrator._ask_codex")
+    @patch("orchestrator.worker_task")
+    def test_plan_revision_count(self, worker, hosted, catalog):
+        hosted.return_value = plan({"task": "Check news", "requires_lookup": True, "capabilities": []},
+                                   answer="partial")
+        for revisions in (0, 2):
+            with self.subTest(revisions=revisions):
+                configure_limits({"orchestrator": {"max_plan_revisions": revisions}})
+                hosted.reset_mock()
+                orchestrate("Check news", model="local", workers=["local"] * 5, cloud_model="hosted",
+                            public_planning=True, cloud_api_key=FAKE_CODEX_KEY, progress=Mock())
+                self.assertEqual(hosted.call_count, revisions + 1)
+                worker.assert_not_called()
 
 
 class ConversationTests(unittest.TestCase):
@@ -1614,6 +1720,15 @@ mode = "cloud"
 [standalone.default]
 port = 9103
 """)
+            fixture = path.read_text()
+            for section, fields in LIMIT_FIELDS.items():
+                header = f"[{section}]\n"
+                if header not in fixture:
+                    fixture += header
+                values = "".join(f"{key} = {shared_defaults()[section][key]}\n" for key in fields)
+                fixture = fixture.replace(header, header + values)
+            path.write_text(fixture)
+            shared_defaults.cache_clear()
             personal = Path(directory) / "personal.toml"
             checkout = Path(directory) / "config.toml"
             with patch("makita_config.MODEL_DEFAULTS_PATH", path), patch("makita_config.CONFIG_PATH", personal), \

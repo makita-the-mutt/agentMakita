@@ -127,8 +127,9 @@ fi
 
 units=(agentmakita-orchestrator.service agentmakita.service)
 entrypoints=(orchestrator.py a2a_server.py)
-configured_ports=$(python3 -B "$repo/makita_config.py" --ports)
-read -r default_orchestrator default_standalone default_opa <<< "$configured_ports"
+service_settings=$(python3 -B "$repo/makita_config.py" --service-settings)
+read -r default_orchestrator default_standalone default_opa lm_port startup_timeout probe_timeout \
+    poll_interval lm_timeout shutdown_timeout <<< "$service_settings"
 ports=("${MAKITA_PORT:-${orchestrator_port:-$default_orchestrator}}" "${MAKITA_STANDALONE_PORT:-$default_standalone}")
 opa_port=${OPA_PORT:-$default_opa}
 opa_unit=${OPA_UNIT:-agentmakita-opa.service}
@@ -171,9 +172,9 @@ run_service() {
     "$@"
 }
 
-# Test whether an HTTP endpoint responds successfully within two seconds.
+# Test whether an HTTP endpoint responds successfully within its probe budget.
 probe() {
-    curl --noproxy '*' --silent --fail --max-time 2 --output /dev/null "$1"
+    curl --noproxy '*' --silent --fail --max-time "${2:-$probe_timeout}" --output /dev/null "$1"
 }
 
 if [[ ${ports[0]} == "${ports[1]}" ]]; then
@@ -183,15 +184,19 @@ fi
 
 # Poll an endpoint until it is ready or the startup deadline expires.
 wait_for() {
-    local label=$1 url=$2 deadline=$((SECONDS + 30))
-    until probe "$url"; do
-        if (( SECONDS >= deadline )); then
-            printf '%s did not become ready at %s\n' "$label" "$url" >&2
-            return 1
+    local label=$1 url=$2 deadline=$((SECONDS + startup_timeout)) remaining
+    while (( SECONDS < deadline )); do
+        remaining=$((deadline - SECONDS))
+        if probe "$url" "$((remaining < probe_timeout ? remaining : probe_timeout))"; then
+            printf '%s is responding.\n' "$label"
+            return 0
         fi
-        sleep 1
+        remaining=$((deadline - SECONDS))
+        (( remaining > 0 )) || break
+        sleep "$((remaining < poll_interval ? remaining : poll_interval))"
     done
-    printf '%s is responding.\n' "$label"
+    printf '%s did not become ready at %s\n' "$label" "$url" >&2
+    return 1
 }
 
 # Apply the unit action selected before confirmation.
@@ -309,11 +314,11 @@ for unit in "${managed_units[@]}"; do
             ;;
     esac
 done
-lm_url=http://127.0.0.1:1234/v1/models
+lm_url=http://127.0.0.1:$lm_port/v1/models
 lm_running=false
 if probe "$lm_url"; then
     lm_running=true
-    restart_targets+=('LM Studio API (port 1234)')
+    restart_targets+=("LM Studio API (port $lm_port)")
 fi
 if (( ${#restart_targets[@]} )); then
     printf 'Restarting would interrupt these running components:\n' >&2
@@ -402,7 +407,7 @@ for i in "${!units[@]}"; do
         fi
         run_service systemctl --user stop -- "$unit"
     else
-        run_service python3 -B "$repo/restart_listener.py" "$port" "$script" --stop "${existing_listener[i]}"
+        run_service python3 -B "$repo/restart_listener.py" "$port" "$script" --stop "${existing_listener[i]}" --timeout "$shutdown_timeout"
     fi
 done
 
@@ -412,9 +417,9 @@ else
     printf '\n--- Starting LM Studio API (not responding) ---\n'
 fi
 if "$lm_running"; then
-    run_service timeout --kill-after=2s 30s "$lms" server stop
+    run_service timeout --kill-after=2s "${lm_timeout}s" "$lms" server stop
 fi
-run_service timeout --kill-after=2s 30s "$lms" server start --port 1234
+run_service timeout --kill-after=2s "${lm_timeout}s" "$lms" server start --port "$lm_port"
 wait_for 'LM Studio API' "$lm_url"
 
 failed=0

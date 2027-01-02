@@ -12,7 +12,9 @@ import sys
 from uuid import uuid4
 
 from a2a_server import RpcError, ask_codex, diagnostic_text
-from makita_config import MODEL_HELP, add_config_argument, add_opa_argument, load_config, local_environment, opa_port
+from makita_config import (
+    MODEL_HELP, add_config_argument, add_opa_argument, configure_limits, limit, load_config, local_environment, opa_port,
+)
 from opa_broker import PolicySession
 
 
@@ -26,7 +28,7 @@ try {
         # Starting the provider and receiving its first position are separate events.
         $timer = [Diagnostics.Stopwatch]::StartNew()
         $watcher.Start($false)
-        while ($timer.Elapsed.TotalSeconds -lt 30) {
+        while ($timer.Elapsed.TotalSeconds -lt __SECONDS__) {
             if ($watcher.Permission -eq 'Denied') {
                 exit 2
             }
@@ -38,7 +40,7 @@ try {
                 @{ latitude = $position.Latitude; longitude = $position.Longitude } | ConvertTo-Json -Compress
                 exit 0
             }
-            Start-Sleep -Milliseconds 250
+            Start-Sleep -Milliseconds __POLL_MS__
         }
         exit 3
     } finally {
@@ -74,11 +76,15 @@ def read_windows_location() -> tuple[float, float]:
         raise LocationError("Current location requires Windows PowerShell interop from WSL.")
 
     # Pass the helper as a command so Windows need not resolve a WSL file path.
-    command = b64encode(WINDOWS_LOCATION_SCRIPT.encode("utf-16le")).decode("ascii")
+    seconds = limit("infrastructure", "location_timeout_seconds")
+    poll_ms = limit("infrastructure", "location_poll_interval_ms")
+    script = WINDOWS_LOCATION_SCRIPT.replace("__SECONDS__", str(seconds)).replace("__POLL_MS__", str(poll_ms))
+    command = b64encode(script.encode("utf-16le")).decode("ascii")
     try:
         result = subprocess.run(
             [powershell, "-NoProfile", "-Mta", "-EncodedCommand", command],
-            stdin=subprocess.DEVNULL, capture_output=True, timeout=40, env=local_environment(),
+            stdin=subprocess.DEVNULL, capture_output=True, env=local_environment(),
+            timeout=limit("infrastructure", "location_process_timeout_seconds"),
         )
     except subprocess.TimeoutExpired:
         raise LocationError("Windows location timed out. Try again or enter a city and state or ZIP code.") from None
@@ -88,7 +94,7 @@ def read_windows_location() -> tuple[float, float]:
     if result.returncode == 2:
         raise LocationError("Windows denied location access. Check Windows Settings → Privacy & security → Location.")
     if result.returncode == 3:
-        raise LocationError("Windows location was enabled but did not get a fix within 30 seconds.")
+        raise LocationError(f"Windows location was enabled but did not get a fix within {seconds} seconds.")
     if result.returncode == 4:
         raise LocationError("Windows reported that its location provider is disabled. "
                             "Check Windows Settings → Privacy & security → Location.")
@@ -120,6 +126,7 @@ def main() -> int:
         parser.error("Provide a non-empty task prompt.")
 
     config = load_config(parser, args)
+    configure_limits(config)
     settings = config.get("one_off", {})
     model = args.model or settings.get("model") or settings.get("local", {}).get("model")
     prompt = args.prompt

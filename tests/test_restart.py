@@ -169,6 +169,17 @@ esac
         self.assertNotIn("lms log stream", actions)
         self.assertNotIn("--show-catalog", actions)
 
+    def test_service_overrides(self):
+        (self.repo / "missing_listener").touch()
+        _, port = self.listener("orchestrator.py")
+        (self.repo / "config.toml").write_text(
+            "[infrastructure]\nlm_studio_port = 3210\nlm_studio_command_timeout_seconds = 17\n"
+        )
+        result, actions = self.restart(port, "-debug", "--local", sourced=True)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("lms server start --port 3210", result.stdout)
+        self.assertIn("17s", result.stdout)
+
     def test_sourced_debug_with_either_mode_and_flag_order(self):
         for options in (("-debug", "--local"), ("--cloud", "-debug")):
             with self.subTest(options=options):

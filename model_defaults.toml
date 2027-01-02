@@ -11,10 +11,19 @@ planner = "gpt-6.3-astra"
 worker = "gpt-6-luna"
 
 [a2a]
+max_request_kib = 64
+max_opa_response_kib = 64
+agent_card_timeout_seconds = 5
+http_timeout_seconds = 10
+request_timeout_buffer_seconds = 25
 opa_port = 8181
 max_https_response_kib = 1024
 
 [memory]
+topic_min_keyword_length = 3
+topic_min_keywords = 2
+topic_max_shared_keywords = 0
+max_chat_name_length = 64
 encryption = true  # Encrypt persistent planner conversations at rest.
 inactivity_timeout_seconds = 0  # Start fresh after this much idle time. Zero disables the limit.
 max_age_seconds = 0  # Seconds since the first successful exchange. Zero disables the limit.
@@ -23,6 +32,10 @@ detect_topic_changes = false  # Check for unrelated prompts locally.
 named_conversations = true  # Allow explicit --archive-chat and --resume-chat commands.
 
 [orchestrator]
+worker_startup_timeout_seconds = 10
+worker_stop_timeout_seconds = 3
+max_plan_revisions = 1
+max_worker_reply_chars = 12000
 port = 8766
 persistent_memory = true  # Resume and save conversations for the text client.
 min_workers = 2  # Planning target, capped at the available worker slots.
@@ -42,3 +55,33 @@ mode = "local"  # Backend for local workers. Cloud requests use [cloud].
 [standalone.default]
 port = 8765
 mode = "local"
+
+[inference]
+planner_timeout_seconds = 180
+synthesizer_timeout_seconds = 180
+standalone_timeout_seconds = 180
+one_off_timeout_seconds = 180
+
+[research]
+lookup_timeout_seconds = 12
+https_timeout_seconds = 5
+opa_timeout_seconds = 3
+standalone_max_lookup_attempts = 2
+max_search_results = 10
+max_search_title_chars = 300
+max_search_snippet_chars = 600
+max_stock_candidates = 10
+max_stock_name_chars = 160
+max_exchange_name_chars = 60
+max_geocoding_results = 10
+
+[infrastructure]
+lm_studio_port = 1234
+service_startup_timeout_seconds = 30
+service_probe_timeout_seconds = 2
+service_poll_interval_seconds = 1
+lm_studio_command_timeout_seconds = 30
+listener_shutdown_timeout_seconds = 10
+location_timeout_seconds = 30
+location_poll_interval_ms = 250
+location_process_timeout_seconds = 40

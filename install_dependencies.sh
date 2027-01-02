@@ -184,7 +184,10 @@ install_db() (
 )
 
 lm_server_models() {
-    curl --disable --noproxy '*' -fsS --max-time 2 http://127.0.0.1:1234/v1/models 2>/dev/null
+    local settings lm_port probe_timeout
+    settings=$(python3 -B "$(dirname -- "${BASH_SOURCE[0]}")/makita_config.py" --service-settings) || return 1
+    read -r _ _ _ lm_port _ probe_timeout _ <<< "$settings"
+    curl --disable --noproxy '*' -fsS --max-time "$probe_timeout" "http://127.0.0.1:$lm_port/v1/models" 2>/dev/null
 }
 
 find_lms() {

@@ -19,13 +19,14 @@ from urllib.parse import parse_qs, unquote, urlsplit
 from uuid import uuid4
 
 from git_privacy import RULES
-from makita_config import BRAVE_KEY_ALIASES, BRAVE_KEY_ENV, https_response_bytes, local_environment, shared_defaults
+from makita_config import (
+    BRAVE_KEY_ALIASES, BRAVE_KEY_ENV, PROVIDER_COUNTS, child_limits, configure_limits,
+    https_response_bytes, limit, local_environment, shared_defaults,
+)
 from worker_identity import SECOND, WorkerIdentity
 
 TOOL = "fetch_public_url"
 QUERY_TOOL = "fetch_public_url_with_query"
-ACTION_SECONDS = 12
-MAX_OPA_BODY = 64 * 1024
 BRAVE_HOST = "api.search.brave.com"
 BRAVE_KEY_PATH = Path.home() / ".config" / "agentmakita" / "brave_search_api_key"
 DOMAIN = re.compile(
@@ -132,7 +133,12 @@ def resource(url: object) -> dict:
 
 
 # Query a local OPA rule and return the result from its size-limited JSON response.
-def policy_query(port: int, rule: str, inputs: dict, *, timeout: float = 3) -> object:
+def policy_query(port: int, rule: str, inputs: dict, *, timeout: float | None = None) -> object:
+    if timeout is None:
+        timeout = limit("research", "opa_timeout_seconds")
+    max_kib = limit("a2a", "max_opa_response_kib")
+    counts = {key: limit("research", key) for key in PROVIDER_COUNTS}
+    inputs = {**inputs, "result_counts": counts}
     connection = HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         connection.request("POST", f"/v1/data/makita/{rule}", json.dumps({"input": inputs}),
@@ -140,9 +146,9 @@ def policy_query(port: int, rule: str, inputs: dict, *, timeout: float = 3) -> o
         response = connection.getresponse()
         if response.status != 200:
             raise ActionError(f"OPA decision endpoint returned HTTP {response.status}.")
-        body = response.read(MAX_OPA_BODY + 1)
-        if len(body) > MAX_OPA_BODY:
-            raise ActionError("OPA decision exceeded 64 KiB.")
+        body = response.read(max_kib * 1024 + 1)
+        if len(body) > max_kib * 1024:
+            raise ActionError(f"OPA decision exceeded {max_kib} KiB.")
         decision = json.loads(body)
     except (OSError, HTTPException, ValueError, RecursionError):
         raise ActionError("OPA decision unavailable or invalid. Check the local OPA service and policy.") from None
@@ -402,9 +408,9 @@ def search_results(text: str, port: int, *, api_key: str | None = None) -> str:
         if blocked and blocked_result(result, blocked):
             excluded += 1
             continue
-        if len(results) < 10:
-            result["title"] = result["title"][:300]
-            result["snippet"] = result["snippet"][:600]
+        if len(results) < limit("research", "max_search_results"):
+            result["title"] = result["title"][:limit("research", "max_search_title_chars")]
+            result["snippet"] = result["snippet"][:limit("research", "max_search_snippet_chars")]
             results.append(result)
     if not results and not excluded:
         raise ActionError("Brave Search returned web results without usable citations.")
@@ -427,7 +433,7 @@ def stock_symbols(text: str) -> list[dict]:
     if not isinstance(quotes, list):
         raise ActionError("Yahoo Finance returned an invalid symbol lookup response.")
     matches = []
-    for entry in quotes[:10]:
+    for entry in quotes[:limit("research", "max_stock_candidates")]:
         if not isinstance(entry, dict) or entry.get("quoteType") != "EQUITY":
             continue
         symbol = entry.get("symbol")
@@ -440,7 +446,8 @@ def stock_symbols(text: str) -> list[dict]:
         # Some leveraged funds also appear under EQUITY in the provider's results.
         if re.search(r"\b(?:ETF|ETN)\b", name, re.IGNORECASE):
             continue
-        matches.append({"symbol": symbol, "name": name[:160], "exchange": exchange[:60]})
+        matches.append({"symbol": symbol, "name": name[:limit("research", "max_stock_name_chars")],
+                        "exchange": exchange[:limit("research", "max_exchange_name_chars")]})
     return matches
 
 
@@ -488,7 +495,7 @@ def fetch(target: dict, addresses: list, *, opa_port: int, max_https_response_ki
                 connection.close()
         raise OSError("connection failed")
 
-    connection = HTTPSConnection(host, timeout=5)
+    connection = HTTPSConnection(host, timeout=limit("research", "https_timeout_seconds"))
     connection._create_connection = connect
     try:
         request_target = target["path"]
@@ -525,6 +532,14 @@ def fetch(target: dict, addresses: list, *, opa_port: int, max_https_response_ki
         text = data.decode("utf-8", errors="replace")
         if symbol_endpoint(target):
             return json.dumps({"equities": stock_symbols(text)}, ensure_ascii=False)
+        if host == "geocoding-api.open-meteo.com" and target["path"] == "/v1/search":
+            try:
+                payload = json.loads(text)
+            except (ValueError, RecursionError):
+                raise ActionError("Open-Meteo returned an invalid geocoding response.") from None
+            if isinstance(payload, dict) and isinstance(payload.get("results"), list):
+                payload["results"] = payload["results"][:limit("research", "max_geocoding_results")]
+                return json.dumps(payload, ensure_ascii=False)
         return text
     except (OSError, HTTPException):
         raise ActionError("Public HTTPS connection, TLS verification, or response read failed.") from None
@@ -559,6 +574,7 @@ def perform_action(url: str, session: PolicySession, invocation_id: str,
                    listing: ListingCheck | None = None) -> tuple[str, str]:
     action_id = str(uuid4())
     started = time.monotonic()
+    seconds = limit("research", "lookup_timeout_seconds")
     try:
         if session.role == "worker" or session.identity:
             if session.identity and not session.identity.caps:
@@ -574,15 +590,16 @@ def perform_action(url: str, session: PolicySession, invocation_id: str,
             "action_id": action_id, "run_id": session.run_id, "invocation_id": invocation_id,
             "role": session.role, "tool": QUERY_TOOL if "query" in target else TOOL,
             "method": "GET", "resource": target,
-            "expires_at_ns": time.time_ns() + ACTION_SECONDS * SECOND,
+            "expires_at_ns": time.time_ns() + seconds * SECOND,
         }
-        timeout = ACTION_SECONDS - (time.monotonic() - started)
+        timeout = seconds - (time.monotonic() - started)
         if session.identity:
             action["worker_token"] = session.identity.token
             action["expires_at_ns"] = min(action["expires_at_ns"], session.identity.expires_at_ns)
             timeout = min(timeout, session.identity.remaining())
         # Supervise the entire action, including OPA, DNS and reads, against one hard deadline.
         command = [sys.executable, "-B", str(Path(__file__).resolve()), "--execute", str(session.port)]
+        command.extend(["--limits", json.dumps(child_limits())])
         if session.max_https_response_kib is not None:
             command.extend(["--max-https-response-kib", str(session.max_https_response_kib)])
         result = subprocess.run(
@@ -631,7 +648,9 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute", type=int, required=True)
     parser.add_argument("--max-https-response-kib", type=int)
+    parser.add_argument("--limits", type=json.loads, default={})
     args = parser.parse_args()
+    configure_limits(args.limits)
     print(json.dumps(execute(args.execute, json.load(sys.stdin), max_https_response_kib=args.max_https_response_kib)))
 
 

@@ -135,7 +135,7 @@ python3 -B send_a2a.py --local 'Search the web for Python documentation. List th
 | Python 3.11+ with SSL and `tomllib` | The CLI, orchestrator, A2A client and listeners, broker, and tests. A2A uses the Python standard library. [Python downloads](https://www.python.org/downloads/) |
 | `PyJWT[crypto]>=2` | Signs and verifies delegated worker identities. The included `cryptography` dependency also provides AES-GCM for conversation storage. The installer offers `python3-jwt` and `python3-cryptography` for system Python or the PyJWT crypto extra in a virtual environment. |
 | Codex CLI | Cloud and local inference through `codex exec`. Persistent conversations use [Codex session resume](https://developers.openai.com/codex/noninteractive/#resume-a-non-interactive-session), tested with CLI 0.180.0. The standalone CLI installation is sufficient for this workflow. [Codex CLI](https://learn.chatgpt.com/docs/codex/cli) |
-| LM Studio desktop or the headless llmster runtime | The local Responses API at `127.0.0.1:1234`. Use a downloaded model that supports structured JSON through that API. agentMakita defaults to `openai/gpt-oss-20b`. Choose a model that fits your hardware and storage. [Codex integration](https://lmstudio.ai/docs/integrations/codex) · [Headless setup](https://lmstudio.ai/docs/developer/core/headless) |
+| LM Studio desktop or the headless llmster runtime | The local Responses API defaults to `127.0.0.1:1234`. Use a downloaded model that supports structured JSON through that API. agentMakita defaults to `openai/gpt-oss-20b`. Choose a model that fits your hardware and storage. [Codex integration](https://lmstudio.ai/docs/integrations/codex) · [Headless setup](https://lmstudio.ai/docs/developer/core/headless) |
 | Open Policy Agent 1.x | Evaluates the bundled Rego policies for source selection and authorizing brokered requests. It listens on `127.0.0.1:8181` by default. [OPA installation](https://www.openpolicyagent.org/docs#running-opa) |
 | `maxminddb` and a Country MMDB file | Local GeoIP destination-country lookups for the OPA policy. Install `maxminddb` in the Python environment you use to run agentMakita. The installer can use the APT package for system Python or pip in an active virtual environment. It offers DB-IP Country Lite, distributed under CC BY 4.0. [Manual GeoIP setup](#set-up-geoip-destination-lookups) · [IP geolocation by DB-IP](https://db-ip.com/) |
 | [Brave Search API key](#general-web-search) | Required only for general web search in either inference mode. |
@@ -169,6 +169,7 @@ flowchart TD
     orchestrator -->|Prompt and context| plan(["<b>Planner model</b><br/>--cloud → OpenAI<br/>--local → LM Studio"])
     plan -->|Direct answer| finish
     plan -->|Assignments| dispatch["<b>Local Python orchestrator</b><br/>Validate the plan and sign tasks"]
+    dispatch -.->|Validation feedback if revisions remain| plan
     dispatch -->|Loopback A2A| workers["<b>Local worker processes</b><br/>Run signed tasks in parallel"]
     workers -->|Task and guidance| infer(["<b>Worker model</b><br/>--cloud → OpenAI<br/>--local → LM Studio"])
     infer -->|Research URL| broker["<b>Local worker, broker and OPA</b><br/>Check the URL before DNS<br/>Check IPs before connecting"]
@@ -200,7 +201,7 @@ After validating the route, the orchestrator checks for a [saved conversation](#
 
 The mode stays the same through delegation and synthesis. The client refuses cloud requests on a local-only orchestrator before sending the prompt. An A2A request without cloud metadata uses local inference throughout. An empty or unavailable catalog still permits text tasks. The orchestrator reports which condition it encountered and skips research that needs missing capabilities.
 
-Research tasks must name at least one capability from the catalog. The default maximum is two distinct capabilities per identity. Text tasks must have an empty list. If a plan fails validation and the catalog is nonempty, the planner gets one revision with the validation errors. All planning calls for one request share a 180-second deadline, separate from the [worker lifetime](#set-the-worker-lifetime). If the revision times out or returns a malformed plan, the orchestrator keeps the supported assignments from the first plan. All sources share the [lookup budget for that identity](#short-lived-worker-identities).
+Research tasks must name at least one capability from the catalog. The default maximum is two distinct capabilities per identity. Text tasks must have an empty list. If a plan fails validation and the catalog is nonempty, the orchestrator sends the errors back to the planner. The [defaults](#runtime-limits) allow one revision and 180 seconds for all planning calls combined, separate from the [worker lifetime](#set-the-worker-lifetime). If a revision times out or returns a malformed plan, the orchestrator keeps the supported assignments from the previous plan. All sources share the [lookup budget for that identity](#short-lived-worker-identities).
 
 ### Request flows
 
@@ -208,7 +209,7 @@ Research tasks must name at least one capability from the catalog. The default m
 | --- | --- | --- |
 | 1 | Terminal → Text client | You enter or pipe in a prompt. |
 | 2 | Text client ↔ Orchestrator | The client checks the Agent Card and marks cloud requests. Local requests omit the cloud marker. The client includes a chat ID only when both sides enable memory and the request allows it. |
-| 3 | Orchestrator ↔ OPA and planner | Load any saved conversation for this mode and ID, read the worker catalog if lookups are enabled, use the selected mode’s planner to plan up to `max_workers` assignments and validate each one. The planner can revise once. A direct answer goes to step 8. |
+| 3 | Orchestrator ↔ OPA and planner | Load any saved conversation for this mode and ID, read the worker catalog if lookups are enabled, use the selected mode’s planner to plan up to `max_workers` assignments and validate each one. The planner can revise once by default. A direct answer goes to step 8. |
 | 4 | Orchestrator ↔ Workers | Set each deadline, confirm research capabilities and sign each accepted assignment. A worker verifies its identity before reporting its port. The orchestrator then sends the task, which the worker admits once. |
 | 5 | Workers ↔ Codex | Workers with signed capabilities can propose URLs for the local broker. Text-only workers answer from supplied information. |
 | 6 | Workers → Orchestrator | Workers return findings and diagnostics over A2A. The orchestrator stops each worker as it finishes. |
@@ -288,7 +289,7 @@ flowchart TD
     clock -->|Research| match("Worker model confirms grants<br/>against a fresh catalog?")
     match -->|No| skip["Skip assignment and report the gap"]
     match -->|Yes| sign
-    clock -->|Text only, no capabilities| sign["Sign one JWT per task with grants and attempt limit<br/>Pipe JWT and public key to worker"]
+    clock -->|Text only, no capabilities| sign["Sign one JWT per task with grants and attempt limit<br/>Pipe JWT, public key and numeric limits to worker"]
     sign --> startup("Worker verifies identity and expiry?")
     startup -->|No| fail["Reject before opening a port"]
     startup -->|Yes| bind["Open loopback port and receive A2A task"]
@@ -325,7 +326,7 @@ Local processes running as the same user remain trusted. Run `python3 -B -m unit
 
 ### Open Policy Agent (OPA) policies
 
-The local broker checks each proposed URL against [the Rego policy](policies/makita.rego) and [source catalog](policies/sources.json). Each attempt has up to 12 seconds and must finish before the worker identity expires. A denial, timeout, or missing decision stops the lookup. See [Reading an OPA denial](#reading-an-opa-denial) for the two points where OPA can stop a request and [When OPA filters search results](#when-opa-filters-search-results) for what happens after a search succeeds.
+The local broker checks each proposed URL against [the Rego policy](policies/makita.rego) and [source catalog](policies/sources.json). Each attempt has up to [12 seconds by default](#runtime-limits) and must finish before the worker identity expires. A denial, timeout, or missing decision stops the lookup. See [Reading an OPA denial](#reading-an-opa-denial) for the two points where OPA can stop a request and [When OPA filters search results](#when-opa-filters-search-results) for what happens after a search succeeds.
 
 ```mermaid
 ---
@@ -392,7 +393,7 @@ flowchart TD
     fetch -->|Search results| screen["Refresh list and unwrap links<br/>Drop blocked domains in URLs,<br/>titles or snippets"]
     screen -->|Policy unavailable| withhold["Withhold results"]
     screen -->|All usable results blocked| blocked["Report a policy block and counts"]
-    screen -->|Some or all allowed| allow["Return up to ten citations and report exclusions<br/>Never follow the links"]
+    screen -->|Some or all allowed| allow["Limit citations and report exclusions<br/>Never follow the links"]
 
     classDef stop fill:#ffefed,stroke:#b74236,color:#76231a
     class deny,withhold,blocked stop
@@ -633,7 +634,7 @@ These defaults restrict Codex shell commands and inherited shell variables. The 
 
 ## Shared defaults and personal overrides
 
-[model_defaults.toml](model_defaults.toml) ships with the repository. It sets the cloud and local models, the planner mode, the worker count and lifetime, the HTTPS response limit, and the ports for the orchestrator, standalone listener and OPA. Leave this file in place. Without a personal file, agentMakita reads these settings directly and creates no personal file. You still need the dependencies and access to the selected models.
+[model_defaults.toml](model_defaults.toml) ships with the repository. It sets the cloud and local models, the planner mode, the worker count and lifetime, the HTTPS response limit, [runtime limits](#runtime-limits) and service ports. Leave this file in place. Without a personal file, agentMakita reads these settings directly and creates no personal file. You still need the dependencies and access to the selected models.
 
 **Which file does the restart script use?** `./restart_makita.sh` and the Python entry points look for `~/.config/agentmakita/config.toml` first. If that file is absent, they use the Git-ignored `config.toml` beside `makita_config.py` in this checkout. Only one file supplies overrides. Passing `--config PATH` to a Python entry point selects that file explicitly.
 
@@ -718,6 +719,33 @@ The shared `mode = "local"` entries under `[orchestrator]`, `[workers.defaults]`
 
 Older files may contain `[a2a]` settings named `access_mode`, `web_search` or `shell_network_domains`. agentMakita ignores these fields. [OPA policy](policies/makita.rego) controls lookup permissions.
 
+### Runtime limits
+
+Add only the settings you need to the matching tables in your personal file. [config.example.toml](config.example.toml) lists the overrides. Use the same settings for the client and listener, especially for request size, chat names and timeouts. Restart affected listeners after editing. Workers inherit the orchestrator’s limits.
+
+| TOML table | Settings and defaults | What they control |
+| --- | --- | --- |
+| `[inference]` | `planner_timeout_seconds = 180`, `synthesizer_timeout_seconds = 180` | Total planning time, including revisions, and a separate budget for combining results. |
+| `[inference]` | `standalone_timeout_seconds = 180`, `one_off_timeout_seconds = 180` | Direct listener requests and `run_agent.py` respectively, including lookup attempts. |
+| `[orchestrator]` | `worker_startup_timeout_seconds = 10`, `worker_stop_timeout_seconds = 3` | Wait for a worker to report its port and for it to exit. Startup also counts against the [worker lifetime](#set-the-worker-lifetime). |
+| `[orchestrator]` | `max_plan_revisions = 1`, `max_worker_reply_chars = 12000` | Validation retries after the first plan and characters kept per worker reply for synthesis. |
+| `[research]` | `lookup_timeout_seconds = 12`, `https_timeout_seconds = 5`, `opa_timeout_seconds = 3` | Whole lookup, HTTPS socket and local OPA call. Neither socket timeout may exceed the lookup budget. |
+| `[research]` | `standalone_max_lookup_attempts = 2` | Attempts for standalone and one-off requests. Workers use the [signed identity limits](#short-lived-worker-identities). |
+| `[research]` | `max_search_results = 10`, `max_stock_candidates = 10`, `max_geocoding_results = 10` | Brave results, Yahoo candidates and Open-Meteo places. Each accepts 1–10. |
+| `[research]` | `max_search_title_chars = 300`, `max_search_snippet_chars = 600`, `max_stock_name_chars = 160`, `max_exchange_name_chars = 60` | Characters retained per field in broker results. |
+| `[a2a]` | `max_request_kib = 64`, `max_opa_response_kib = 64` | Encoded A2A request size and OPA decision size in KiB. |
+| `[a2a]` | `agent_card_timeout_seconds = 5`, `http_timeout_seconds = 10`, `request_timeout_buffer_seconds = 25` | Agent Card read, listener socket operations and extra client wait time. |
+| `[memory]` | `topic_min_keyword_length = 3`, `topic_min_keywords = 2`, `topic_max_shared_keywords = 0` | Minimum characters per keyword, minimum distinct keywords per prompt and maximum overlap for a [topic change](#automatic-conversation-resets). |
+| `[memory]` | `max_chat_name_length = 64` | Maximum characters in an [archive name](#archive-and-resume-a-conversation). Lowering this can prevent resuming longer names until you raise it again. |
+| `[infrastructure]` | `lm_studio_port = 1234`, `lm_studio_command_timeout_seconds = 30` | Local API port (1–65535) and time for each LM Studio server start or stop command. |
+| `[infrastructure]` | `service_startup_timeout_seconds = 30`, `service_probe_timeout_seconds = 2`, `service_poll_interval_seconds = 1` | Readiness window per service, probe timeout and delay between probes. Both probe settings must fit within the window. |
+| `[infrastructure]` | `listener_shutdown_timeout_seconds = 10` | Wait for a directly managed listener to stop during restart. |
+| `[infrastructure]` | `location_timeout_seconds = 30`, `location_poll_interval_ms = 250`, `location_process_timeout_seconds = 40` | Windows location fix, polling delay in milliseconds and PowerShell process timeout. The process timeout must exceed the fix timeout. |
+
+Use positive integers. Zero disables plan revisions, standalone lookups or the client buffer for the corresponding setting. Zero for `topic_max_shared_keywords` requires no overlap.
+
+The client adds its buffer to the larger of the standalone budget and the sum of planning, worker startup, one parallel worker lifetime, worker shutdown and synthesis. With the defaults this is **578 seconds**. Additional parallel workers do not multiply the wait.
+
 ### Set the HTTPS response limit
 
 The broker accepts up to **1024 KiB (1 MiB)** per public HTTPS response by default, including Brave Search responses. To allow up to 2 MiB per response, set a positive whole number of KiB in the `[a2a]` table of `~/.config/agentmakita/config.toml`. If the table already exists, add or update just the setting.
@@ -729,7 +757,7 @@ max_https_response_kib = 2048
 
 [Restart the affected orchestrator or standalone listener](#restart-individual-listeners) after changing this setting. Local and cloud workers inherit the orchestrator’s limit. One-off commands read the setting on each run. OPA needs no restart.
 
-The broker checks the body size in bytes before decoding text or parsing JSON. A body exactly at the limit passes the size check. If it exceeds the limit, the broker discards the body and reports the configured limit. Larger limits can increase model input. The separate 64 KiB limits for OPA decisions and A2A requests stay unchanged.
+The broker checks the body size in bytes before decoding text or parsing JSON. A body exactly at the limit passes the size check. If it exceeds the limit, the broker discards the body and reports the configured limit. Larger limits can increase model input. OPA decisions and A2A requests have [independent limits](#runtime-limits) of 64 KiB each by default.
 
 ### Set the worker lifetime
 
@@ -742,7 +770,7 @@ worker_timeout_seconds = 300
 
 Use a positive whole number of seconds. Remove the override to inherit the shared value again. Each parallel assignment has its own clock. If capability selection and startup take 20 seconds, a 300-second assignment has 280 seconds left for inference and lookups. The [signed identity](#worker-identity-lifecycle-and-trust-boundaries) carries that original deadline. The worker cannot renew it.
 
-Startup still has a 10-second limit. A worker needs more than 12 seconds remaining to start a lookup, and each lookup gets at most 12 seconds. Very short lifetimes can prevent research. The planner, synthesizer and standalone listener keep their separate 180-second inference limits.
+A worker must have more than one full lookup budget remaining to start a lookup. Very short lifetimes can prevent research. The [runtime limits](#runtime-limits) default to 10 seconds for startup, 12 seconds per lookup and 180 seconds each for planning, synthesis and standalone requests.
 
 ### Model IDs and defaults
 
@@ -882,7 +910,7 @@ lms load openai/gpt-oss-20b
 
 #### Start the LM Studio API
 
-In LM Studio desktop, start the local server on port `1234`. For headless LM Studio, run `lms server start --port 1234`. After the API starts, run the following command from the same shell environment as agentMakita. Copy the exact model ID from the response when configuring a model.
+In LM Studio desktop, start the local server on the default port `1234`. If you set [`lm_studio_port`](#runtime-limits), substitute that port in all LM Studio examples. For headless LM Studio, run `lms server start --port 1234`. After the API starts, run the following command from the same shell environment as agentMakita. Copy the exact model ID from the response when configuring a model.
 
 ```bash
 curl -fsS http://127.0.0.1:1234/v1/models
@@ -937,7 +965,7 @@ Both launch modes first check the [memory encryption key](#persistent-conversati
 
 The script then lists the running components it would restart and asks for confirmation. Enter `y` or `yes` to proceed. Pressing Enter, declining, or running without an interactive terminal when a restart needs confirmation cancels before any component is started or stopped. When all target components are stopped, the script starts them without asking.
 
-The script starts the LM Studio API on port `1234` using `lms.exe` or `lms`, restarting it if the API is already responding. It starts stopped OPA and agentMakita services, restarts running ones, and prints which action it takes for each component. It checks the local endpoints as they come up. The next request starts fresh orchestrator workers automatically.
+The script starts the LM Studio API on the configured port (default `1234`) using `lms.exe` or `lms`, restarting it if the API is already responding. It starts stopped OPA and agentMakita services, restarts running ones, and prints which action it takes for each component. It checks the local endpoints as they come up. The next request starts fresh orchestrator workers automatically.
 
 When a required agentMakita user unit is missing, the script creates a transient unit. On Linux and WSL it uses `ss` and `/proc` to identify existing listeners on the selected ports. If the port belongs to another application or checkout, the script exits before restarting any components.
 
@@ -1034,9 +1062,9 @@ named_conversations = true
 | `detect_topic_changes` | `false` | Start fresh when the local word comparison detects an unrelated prompt. |
 | `named_conversations` | `true` | Allow manual archive and resume commands. Set to `false` on either side to disable them for the CLI. |
 
-The three numeric limits accept nonnegative integers. Zero disables that limit. Before resuming an ordinary turn, the orchestrator checks the limits in table order. **Any one match starts a new thread.** Equality counts. Streaming progress reports the reason. No background timer deletes chats. The old snapshot remains until the new reply succeeds. Failed requests, `--no-memory` and archiving leave the count and timers unchanged. For older snapshots without counters, the orchestrator counts one exchange and uses the file modification time for both timestamps.
+The three reset limits in this table accept nonnegative integers. Zero disables that limit. Before resuming an ordinary turn, the orchestrator checks the limits in table order. **Any one match starts a new thread.** Equality counts. Streaming progress reports the reason. No background timer deletes chats. The old snapshot remains until the new reply succeeds. Failed requests, `--no-memory` and archiving leave the count and timers unchanged. For older snapshots without counters, the orchestrator counts one exchange and uses the file modification time for both timestamps.
 
-Topic detection compares only the previous and current user prompts locally, without an extra model call. It ignores case, short words and common English words. Both prompts must have at least two distinct keywords and no shared keyword. Follow-up cues such as “that”, “it” or “continue” keep the thread. This heuristic can split related prompts with different vocabulary or miss a topic change. Use `--new-chat` for an explicit boundary.
+Topic detection compares only the previous and current user prompts locally, without an extra model call. It ignores case, short words and common English words. With the [default thresholds](#runtime-limits), each prompt needs at least two distinct keywords of three or more characters and the prompts must share none. Follow-up cues such as “that”, “it” or “continue” keep the thread. This heuristic can split related prompts with different vocabulary or miss a topic change. Use `--new-chat` for an explicit boundary.
 
 #### Archive and resume a conversation
 
@@ -1050,7 +1078,7 @@ python3 -B send_a2a.py --local "Shorten it to one sentence."
 
 - `--archive-chat NAME` saves a separate copy of the last successful chat without a prompt or model call. The active chat stays in place. An empty chat or a duplicate name returns an error.
 - `--resume-chat NAME "prompt"` explicitly resumes the archived thread, skipping automatic resets for that turn. On success the result becomes active with one exchange and fresh timers. The archive stays at its original point, so you can resume it again. Archive your current work under another name first if you want to keep both.
-- Names are case-sensitive and scoped to the client ID, mode and port. Use 1–64 ASCII letters, digits, hyphens or underscores, starting with a letter or digit. Keep the `client` file and remember the names. A missing archive returns an error.
+- Names are case-sensitive and scoped to the client ID, mode and port. Use ASCII letters, digits, hyphens or underscores, starting with a letter or digit. The default length is 1–64 characters. Adjust [`max_chat_name_length`](#runtime-limits) on both client and listener. Keep the `client` file and remember the names. A missing archive returns an error.
 - Use one of `--new-chat`, `--no-memory`, `--archive-chat` or `--resume-chat` per call. Both sides must enable persistent memory and named conversations for archive and resume. Disabling either setting leaves saved files in place.
 
 #### Storage and A2A metadata
@@ -1121,6 +1149,8 @@ To turn off access to unlisted hosts, set `makita_allow_any_domain` to `false` a
 The catalog is the `makita_sources` object in [policies/sources.json](policies/sources.json). Each **source** has a unique ID and describes an allowed endpoint, its roles and the exact path and query patterns it accepts. A **capability** names the task a source can perform. For example, `yahoo_stock_quote` and `cnbc_stock_quote` are two sources for one capability, `stock_quote`. The [weights](#weighted-source-selection) put Yahoo first.
 
 The repository ships **13 configured source entries grouped into 12 capabilities**, plus the synthetic `any_https_domain` rule when `makita_allow_any_domain` is true. When worker lookups are enabled, both cloud and local planners see the enabled worker capabilities from the running OPA instance. A worker also needs the capability in its signed assignment. Standalone and one-off runs use the `standalone` catalog. Planners and synthesizers cannot fetch URLs themselves.
+
+The URLs below show default counts. For Brave, Yahoo symbol lookup and Open-Meteo geocoding, OPA substitutes the [configured result count](#runtime-limits) for `RESULT_COUNT` in both the advertised URL and the allowed query pattern. The broker also caps returned rows. When upgrading, reload [makita.rego](policies/makita.rego) and [sources.json](policies/sources.json) together. Later count changes take effect through the requesting process without editing OPA files.
 
 | Capability | Permitted HTTPS GET |
 | --- | --- |
@@ -1239,7 +1269,7 @@ The counts describe one search. They reveal no blocked URLs, titles or snippets 
 https://api.search.brave.com/res/v1/web/search?q=python+documentation&result_filter=web&text_decorations=false&count=10
 ```
 
-The broker reads `web.results` from JSON, [filters blocked country domains](#outbound-country-blocking) and returns up to ten titles, links and snippets. Snippets may be incomplete or stale. **Result links grant no access.** The broker never follows them automatically. Reading a result page requires a matching catalog entry, a fresh OPA decision and, for a worker, the corresponding signed capability.
+The broker reads `web.results` from JSON, [filters blocked country domains](#outbound-country-blocking) and returns up to [ten titles, links and snippets by default](#runtime-limits). Snippets may be incomplete or stale. **Result links grant no access.** The broker never follows them automatically. Reading a result page requires a matching catalog entry, a fresh OPA decision and, for a worker, the corresponding signed capability.
 
 #### Check whether search is active
 

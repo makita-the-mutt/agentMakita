@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 import jwt
 
-from makita_config import shared_defaults
+from makita_config import add_config_argument, configure_limits, load_config, shared_defaults
 
 ISSUER = "agentmakita:orchestrator"
 AUDIENCE = "agentmakita:worker"
@@ -212,6 +212,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-opa", type=int, metavar="PORT")
     parser.add_argument("--show-catalog", action="store_true", help="List OPA sources by agent role after verification")
+    add_config_argument(parser)
     args = parser.parse_args()
     if args.show_catalog and args.check_opa is None:
         parser.error("--show-catalog requires --check-opa")
@@ -219,6 +220,7 @@ if __name__ == "__main__":
         if args.check_opa is None:
             print(prepare_keys(KEY_DIR))
         else:
+            configure_limits(load_config(parser, args))
             count = check_opa(args.check_opa, signing_key(), show_catalog=args.show_catalog)
             print(f"OPA verified the worker signer. Available worker capabilities: {count}.")
             if not count:
