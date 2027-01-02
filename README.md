@@ -241,7 +241,7 @@ Each control applies at a different point in the workflow. The first four govern
 
 ### Short-lived worker identities
 
-The orchestrator reuses a signing key across restarts and issues a new signed token for each assignment. A worker verifies the token before opening a loopback port and accepts its assigned task only once.
+The orchestrator signs a fresh token (JWT) for each assignment. A worker verifies the token before opening a loopback port and accepts its assigned task only once. For research lookups, Open Policy Agent (OPA) independently verifies the token using the [public key in `verification.json`](#signing-key-lifecycle).
 
 **Two assignments mean two identities.** Even when both workers use the same model, each gets its own token, task and lookup budget. Only the one-assignment rule is fixed among the limits below.
 
@@ -278,18 +278,18 @@ config:
     padding: 10
 ---
 flowchart TD
-    setup("Signing files at restart?") -->|Neither exists| create["Generate a P-256 signing.pem<br/>Derive verification.json"]
+    setup("Signing files at restart?") -->|Neither exists| create["Generate private key in signing.pem<br/>Save public key in verification.json"]
     setup -->|Private key present| validate["Validate key pair and file access<br/>Rebuild missing public file"]
     setup -->|Public file only| stop["Stop restart and recover the key pair"]
     validate -->|Invalid| stop
     validate -->|Valid| trust
-    create --> trust{"OPA trusts key?"}
+    create --> trust{"Can OPA verify a test token<br/>with the public key from verification.json?"}
     trust -->|No| stop
     trust -->|Yes| clock["Start each assignment deadline<br/>180 seconds by default"]
     clock -->|Research| match("Worker model confirms grants<br/>against a fresh catalog?")
     match -->|No| skip["Skip assignment and report the gap"]
     match -->|Yes| sign
-    clock -->|Text only, no capabilities| sign["Sign one JWT per task with grants and attempt limit<br/>Pipe JWT, public key and numeric limits to worker"]
+    clock -->|Text only, no capabilities| sign["Orchestrator signs one JWT per task with signing.pem<br/>Pipes JWT, public key and numeric limits to worker"]
     sign --> startup("Worker verifies identity and expiry?")
     startup -->|No| fail["Reject before opening a port"]
     startup -->|Yes| bind["Open loopback port and receive A2A task"]
@@ -304,9 +304,16 @@ flowchart TD
 
 #### Signing key lifecycle
 
-The orchestrator reuses the same **P-256 signing key** across restarts in both local and cloud modes. The key has no automatic expiry or rotation. Each worker gets a fresh JWT that expires at its [worker deadline](#set-the-worker-lifetime).
+**One key pair serves many assignments.** In both local and cloud modes, agentMakita reuses the same local P-256 key pair across restarts. The keys have no automatic expiry or rotation. Each assignment gets a unique JWT that expires at its [worker deadline](#set-the-worker-lifetime).
 
-The restart script runs [worker_identity.py](worker_identity.py) as the orchestrator user. For manual setup, run `python3 -B worker_identity.py` as that user. The helper keeps both files outside the repository in `~/.local/share/agentmakita/identity/`. It creates the directory with mode `0700`.
+The restart script runs [worker_identity.py](worker_identity.py) to create or validate both files in `~/.local/share/agentmakita/identity/` (mode `0700`). No manual editing is needed.
+
+| File | Contents | How agentMakita uses it |
+| --- | --- | --- |
+| `signing.pem` | Private key, owner-only (`0600`) | The local orchestrator signs worker tokens with this key. Keep it secret and never load it into OPA. |
+| `verification.json` | Matching public key in the `makita_worker_public_key` field | OPA loads this file at startup to verify the worker token’s signature on each lookup. The public key cannot sign tokens. |
+
+The helper derives the public key from `signing.pem`. **`verification.json` contains no secrets or worker tokens.** For manual setup, run `python3 -B worker_identity.py` as the orchestrator user and pass the printed path to [OPA](#start-opa).
 
 **Recovery.** If only `verification.json` is missing, rerun the helper to rebuild it from `signing.pem`. If the private key is missing and the public file remains, restore the matching private key or rotate the pair. The public file cannot reconstruct the private key.
 
