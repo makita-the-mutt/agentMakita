@@ -147,41 +147,52 @@ python3 -B send_a2a.py --local 'Search the web for Python documentation. List th
 
 ## Workflow and architecture
 
-The client, orchestrator, workers, broker and OPA run locally. Each worker gets only the capabilities needed for its assignment. A request can include both research workers and text-only workers. The [Amazon vs Google example](#amazon-vs-google-stock-analysis) shows how the orchestrator splits independent lookups across workers.
+**The orchestrator and worker processes always run on your computer.** Python code manages the workflow, signs assignments and saves chats. These operations need no AI model. The local Codex CLI calls the planner, worker and synthesizer models in one mode for the entire request.
+
+- **`--cloud` (default)** uses OpenAI for all model calls. No local model is required. Prompts, resumed cloud context and research results can reach OpenAI.
+- **`--local`** uses LM Studio on your computer for all model calls. Public research can still contact external providers.
+
+In the diagram, blue boxes always run locally. Purple boxes show model calls. The orange box is an external data source.
 
 ```mermaid
 ---
 config:
   flowchart:
-    wrappingWidth: 280
-    rankSpacing: 32
-    nodeSpacing: 28
+    wrappingWidth: 300
+    rankSpacing: 30
+    nodeSpacing: 22
     padding: 10
 ---
 flowchart TD
-    client["Discover the A2A Agent Card"] --> route{"Mode available?"}
-    route -->|No| refuse["Stop before sending the prompt"]
-    route -->|Yes| load["Check chat options and select saved context<br/>when memory is enabled"]
-    load -->|Archive only| archive["Save a named copy locally<br/>Return without model calls"]
-    load -->|Prompt| plan["Read the OPA catalog if lookups are enabled<br/>Plan within the configured limits"]
-    plan --> choice{"Planner output?"}
-    choice -->|Direct answer| finish
-    choice -->|Tasks| check["Validate tasks and note gaps<br/>Allow one revision"]
-    check -->|None supported| gaps["Explain the gaps"] --> finish
-    check -->|Supported work| launch["Dispatch signed tasks in parallel<br/>Up to five workers by default"]
-    launch -->|Text only| text["Use supplied context"]
-    launch -->|Research| research["Use the local broker<br/>OPA checks before DNS<br/>and before connecting"]
-    text --> collect["Collect findings and failures<br/>Stop each worker"]
-    research -->|Evidence or denial| collect
-    collect --> combine["Synthesize without lookups"]
-    combine --> finish["Save the turn if enabled<br/>Encrypt by default"]
-    finish --> reply["Return answer and diagnostics"]
+    client["<b>Local client · send_a2a.py</b><br/>Check mode on the Agent Card"]
+    client -->|Loopback A2A| orchestrator["<b>Local Python orchestrator</b><br/>Load chat context and lookup rules<br/>No local model required"]
+    orchestrator -->|Prompt and context| plan(["<b>Planner model</b><br/>--cloud → OpenAI<br/>--local → LM Studio"])
+    plan -->|Direct answer| finish
+    plan -->|Assignments| dispatch["<b>Local Python orchestrator</b><br/>Validate the plan and sign tasks"]
+    dispatch -->|Loopback A2A| workers["<b>Local worker processes</b><br/>Run signed tasks in parallel"]
+    workers -->|Task and guidance| infer(["<b>Worker model</b><br/>--cloud → OpenAI<br/>--local → LM Studio"])
+    infer -->|Research URL| broker["<b>Local worker, broker and OPA</b><br/>Check the URL before DNS<br/>Check IPs before connecting"]
+    broker -->|Approved HTTPS| provider["<b>External research provider</b>"]
+    provider -->|Public data| broker
+    broker -->|Data or denial| infer
+    infer -->|Worker findings| collect["<b>Local Python orchestrator</b><br/>Collect results and stop workers"]
+    collect -->|Prompt and results| combine(["<b>Synthesizer model</b><br/>--cloud → OpenAI<br/>--local → LM Studio"])
+    combine -->|Combined answer| finish["<b>Local Python orchestrator</b><br/>Save the chat if enabled<br/>Return the answer to the client"]
 
-    classDef stop fill:#ffefed,stroke:#b74236,color:#76231a
-    classDef result fill:#e4f6ed,stroke:#257a51,color:#16472f
-    class refuse stop
-    class reply result
+    classDef machine fill:#e8f0ff,stroke:#37599b,color:#142c55
+    classDef model fill:#f3ebff,stroke:#7546a3,color:#42206a
+    classDef external fill:#fff3da,stroke:#a96818,color:#693e09
+    class client,orchestrator,dispatch,workers,broker,collect,finish machine
+    class plan,infer,combine model
+    class provider external
 ```
+
+The planner can assign both kinds of tasks in one request.
+
+- **Text tasks** use supplied context and model knowledge, such as comparing two stock prices you provide. Workers receive no lookup permissions.
+- **Research tasks** need outside evidence, such as [fetching current Amazon and Google stock prices](#amazon-vs-google-stock-analysis). Workers receive only the capabilities they need. OPA must authorize each public lookup, even with `--local`.
+
+See [Cloud and local inference](#cloud-and-local-inference) for the full exchange, including mode checks and archive requests that skip all model calls.
 
 ### How the planner checks lookup access
 
